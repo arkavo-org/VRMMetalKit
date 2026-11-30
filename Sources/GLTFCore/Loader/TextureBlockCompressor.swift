@@ -36,28 +36,17 @@ enum TextureBlockCompressor {
     static let blockBytes = 16
 
     static func supportsCompression(on device: MTLDevice) -> Bool {
-        if device.supportsBCTextureCompression { return true }
-        #if os(iOS) || os(visionOS)
-        return device.supportsFamily(.apple2)
-        #else
-        return false
-        #endif
+        device.supportsBCTextureCompression
     }
 
     static func preferredFormat(sRGB: Bool, device: MTLDevice) -> MTLPixelFormat? {
-        if device.supportsBCTextureCompression {
-            return sRGB ? .bc7_rgbaUnorm_srgb : .bc7_rgbaUnorm
-        }
-        #if os(iOS) || os(visionOS)
-        if device.supportsFamily(.apple2) {
-            return sRGB ? .astc_4x4_srgb : .astc_4x4_ldr
-        }
-        #endif
-        return nil
+        guard device.supportsBCTextureCompression else { return nil }
+        return sRGB ? .bc7_rgbaUnorm_srgb : .bc7_rgbaUnorm
     }
 
-    /// Direct unmipmapped straight-RGBA8 block compression (BC7 Mode 6 on BC-capable GPUs, ASTC 4x4 on iOS/visionOS)
-    /// without allocating an intermediate uncompressed `MTLTexture` or reading back `getBytes`.
+    /// BC7-encodes straight RGBA8 bytes for a single-level texture without first
+    /// allocating an uncompressed `MTLTexture` and reading it back. Returns `nil`
+    /// when the device cannot sample BC or the format is not RGBA8.
     static func makeCompressedSingleLevelTexture(
         straightBytes: UnsafeRawPointer,
         width: Int,
@@ -86,12 +75,7 @@ enum TextureBlockCompressor {
         guard let dest = device.makeTexture(descriptor: descriptor) else { return nil }
 
         let rgbaPtr = straightBytes.assumingMemoryBound(to: UInt8.self)
-        let encoded: Data
-        if destFormat == .astc_4x4_srgb || destFormat == .astc_4x4_ldr {
-            encoded = encodeASTC4x4LDR(rgba: rgbaPtr, width: width, height: height, bytesPerRow: bytesPerRow)
-        } else {
-            encoded = encodeBC7Mode6(rgba: rgbaPtr, width: width, height: height, bytesPerRow: bytesPerRow)
-        }
+        let encoded = encodeBC7Mode6(rgba: rgbaPtr, width: width, height: height, bytesPerRow: bytesPerRow)
         let blockBPR = ((width + blockSize - 1) / blockSize) * blockBytes
         encoded.withUnsafeBytes { buf in
             dest.replace(
@@ -104,7 +88,9 @@ enum TextureBlockCompressor {
         return dest
     }
 
-    /// Re-encodes an RGBA8 texture as BC7 (or ASTC 4x4 on iOS/visionOS devices without BC).
+    /// Re-encodes an RGBA8 texture as BC7. Returns `nil` when the device
+    /// cannot sample BC, the source is not RGBA8, or upload fails — callers
+    /// keep the uncompressed original.
     static func compress(_ source: MTLTexture, device: MTLDevice) -> MTLTexture? {
         let srgb: Bool
         switch source.pixelFormat {
@@ -127,7 +113,6 @@ enum TextureBlockCompressor {
         descriptor.storageMode = .shared
         guard let dest = device.makeTexture(descriptor: descriptor) else { return nil }
 
-        let useASTC = (destFormat == .astc_4x4_srgb || destFormat == .astc_4x4_ldr)
         var rgba = [UInt8](repeating: 0, count: source.width * source.height * 4)
         for level in 0..<source.mipmapLevelCount {
             let width = max(1, source.width >> level)
@@ -141,9 +126,12 @@ enum TextureBlockCompressor {
                 )
             }
             let encoded = rgba.withUnsafeBufferPointer { buf in
-                useASTC
-                    ? encodeASTC4x4LDR(rgba: buf.baseAddress!, width: width, height: height, bytesPerRow: width * 4)
-                    : encodeBC7Mode6(rgba: buf.baseAddress!, width: width, height: height, bytesPerRow: width * 4)
+                encodeBC7Mode6(
+                    rgba: buf.baseAddress!,
+                    width: width,
+                    height: height,
+                    bytesPerRow: width * 4
+                )
             }
             let bytesPerRow = ((width + blockSize - 1) / blockSize) * blockBytes
             encoded.withUnsafeBytes { buf in
@@ -156,126 +144,6 @@ enum TextureBlockCompressor {
             }
         }
         return dest
-    }
-
-    /// Fast ASTC 4x4 LDR encoder using void-extent blocks for uniform 4x4 tiles and 1-partition
-    /// 8-bit RGBA direct endpoints + 2-bit linear weights for textured tiles.
-    static func encodeASTC4x4LDR(
-        rgba: UnsafePointer<UInt8>,
-        width: Int,
-        height: Int,
-        bytesPerRow: Int
-    ) -> Data {
-        let blocksX = (width + blockSize - 1) / blockSize
-        let blocksY = (height + blockSize - 1) / blockSize
-        var out = Data(count: blocksX * blocksY * blockBytes)
-        out.withUnsafeMutableBytes { raw in
-            guard let dstBase = raw.baseAddress else { return }
-            withUnsafeTemporaryAllocation(of: SIMD4<Int32>.self, capacity: 16) { pxBuf in
-                let pixels = pxBuf.baseAddress!
-                for by in 0..<blocksY {
-                    let y0 = by * 4
-                    for bx in 0..<blocksX {
-                        let x0 = bx * 4
-                        for py in 0..<4 {
-                            let y = min(y0 + py, height - 1)
-                            let row = rgba + y * bytesPerRow
-                            for px in 0..<4 {
-                                let x = min(x0 + px, width - 1)
-                                let s = row + x * 4
-                                pixels[py * 4 + px] = SIMD4<Int32>(Int32(s[0]), Int32(s[1]), Int32(s[2]), Int32(s[3]))
-                            }
-                        }
-                        let p0 = pixels[0]
-                        var solid = true
-                        for i in 1..<16 where pixels[i] != p0 {
-                            solid = false
-                            break
-                        }
-                        let blockOffset = (by * blocksX + bx) * blockBytes
-                        if solid {
-                            // ASTC LDR constant-color void-extent block (bits 0..11 = 0xDFC, bits 12..63 = 0xFFFFFFFFFFFFF,
-                            // bits 64..127 = UNorm16 R, G, B, A replicated from 8-bit: c * 257).
-                            let lo: UInt64 = 0xFFFF_FFFF_FFFF_FDFC
-                            let r16 = UInt64(UInt16(p0.x) * 257)
-                            let g16 = UInt64(UInt16(p0.y) * 257)
-                            let b16 = UInt64(UInt16(p0.z) * 257)
-                            let a16 = UInt64(UInt16(p0.w) * 257)
-                            let hi: UInt64 = r16 | (g16 << 16) | (b16 << 32) | (a16 << 48)
-                            dstBase.storeBytes(of: lo.littleEndian, toByteOffset: blockOffset, as: UInt64.self)
-                            dstBase.storeBytes(of: hi.littleEndian, toByteOffset: blockOffset + 8, as: UInt64.self)
-                        } else {
-                            // ASTC 4x4 1-partition CEM=12 (direct RGBA LDR, 8 bytes = 64 bits endpoints at bits 17..80)
-                            // Weight grid: 4x4, weight range = [0..3] (2 bits/texel = 32 bits reversed from bit 127..96).
-                            // Block mode for 4x4 weights, R=2 (range 0..3, 2 bits): B=0, A=0, R_bits: bit4=0, bits2..3=10, bits0..1=10 -> 11-bit mode:
-                            // High precision=0 (bit9=0), D=0 (bit10=0), H=0, N=4(B=0 -> 4), M=4(A=0 -> 4):
-                            // Standard ASTC 2D blockmode layout (bits 0..10):
-                            // bits 0..1 != 00: R0 = bit4, R1 = bit0, R2 = bit1 => R = (R2<<2)|(R1<<1)|R0 = 0b010 (range 0..3, 2-bit weights) => bit0=1, bit1=0, bit4=0
-                            // bits 2..3 = 00 => B (bits 7..8), A (bits 5..6), D=bit10=0, H=bit9=0. For 4x4 grid (A=0, B=0 when N=B+4=4, M=A+2? Wait: in 00 case, M=A+2, N=B+4 => A=2, B=0 gives 4x4!).
-                            let blockMode: UInt64 = 0b0_0_00_10_0_00_01 // bit0=1, bits2..3=00, bit4=0, bits5..6=10(A=2->M=4), bits7..8=00(B=0->N=4), bit9=0(H=0), bit10=0(D=0)
-                            // Partitions = 1 -> bits 11..12 = 00; CEM = 12 (0b1100, LDR RGBA direct) -> bits 13..16 = 1100
-                            var lo: UInt64 = blockMode | (UInt64(12) << 13)
-
-                            var minC = p0
-                            var maxC = p0
-                            let axis = SIMD4<Int32>(77, 150, 29, 64)
-                            var minP = p0.x * axis.x + p0.y * axis.y + p0.z * axis.z + p0.w * axis.w
-                            var maxP = minP
-                            for i in 1..<16 {
-                                let c = pixels[i]
-                                let proj = c.x * axis.x + c.y * axis.y + c.z * axis.z + c.w * axis.w
-                                if proj < minP { minP = proj; minC = c }
-                                if proj > maxP { maxP = proj; maxC = c }
-                            }
-                            // CEM 12 direct ordering requires s0 <= s1 where s = r + g + b; if s0 > s1, swap so hardware uses direct mode (not blue-contraction)
-                            if (minC.x + minC.y + minC.z) > (maxC.x + maxC.y + maxC.z) {
-                                swap(&minC, &maxC)
-                            } else if (minC.x + minC.y + minC.z) == (maxC.x + maxC.y + maxC.z) {
-                                // Ensure strictly s0 < s1 unless equal; if equal, nudge maxC by 1 in G if <255 or minC down by 1 so blue-contraction doesn't trigger
-                                if maxC.y < 255 { maxC.y += 1 } else if minC.y > 0 { minC.y -= 1 }
-                            }
-                            // Pack 8 endpoint bytes (R0, R1, G0, G1, B0, B1, A0, A1) starting at bit 17 (64 bits: bits 17..80)
-                            let epBytes: UInt64 =
-                                UInt64(UInt8(clamping: minC.x)) |
-                                (UInt64(UInt8(clamping: maxC.x)) << 8) |
-                                (UInt64(UInt8(clamping: minC.y)) << 16) |
-                                (UInt64(UInt8(clamping: maxC.y)) << 24) |
-                                (UInt64(UInt8(clamping: minC.z)) << 32) |
-                                (UInt64(UInt8(clamping: maxC.z)) << 40) |
-                                (UInt64(UInt8(clamping: minC.w)) << 48) |
-                                (UInt64(UInt8(clamping: maxC.w)) << 56)
-                            lo |= (epBytes << 17)
-                            var hi: UInt64 = (epBytes >> 47) // bits 64..80 -> hi bits 0..16
-
-                            // Compute 16 2-bit weights (0, 21, 43, 64 -> quantized values 0..3) and reverse-bit-pack into bits 127..96 (hi bits 63..32)
-                            let dir = maxC &- minC
-                            let len2 = max(Int32(1), dir.x * dir.x + dir.y * dir.y + dir.z * dir.z + dir.w * dir.w)
-                            let invLen2 = 1.0 / Float(len2)
-                            var weightBitsForward: UInt32 = 0
-                            for i in 0..<16 {
-                                let d = pixels[i] &- minC
-                                let dot = d.x * dir.x + d.y * dir.y + d.z * dir.z + d.w * dir.w
-                                let t = min(1.0, max(0.0, Float(dot) * invLen2))
-                                let q = UInt32((t * 3.0).rounded()) & 0x3
-                                weightBitsForward |= (q << (i * 2))
-                            }
-                            // ASTC stores weight bitstream bit-reversed starting from bit 127 downward:
-                            var reversedWeights: UInt32 = 0
-                            var v = weightBitsForward
-                            for _ in 0..<32 {
-                                reversedWeights = (reversedWeights << 1) | (v & 1)
-                                v >>= 1
-                            }
-                            hi |= (UInt64(reversedWeights) << 32)
-
-                            dstBase.storeBytes(of: lo.littleEndian, toByteOffset: blockOffset, as: UInt64.self)
-                            dstBase.storeBytes(of: hi.littleEndian, toByteOffset: blockOffset + 8, as: UInt64.self)
-                        }
-                    }
-                }
-            }
-        }
-        return out
     }
 
     private struct SendablePointer<T>: @unchecked Sendable {

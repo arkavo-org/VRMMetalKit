@@ -233,26 +233,24 @@ public final class VMCDriver: @unchecked Sendable {
         }
         guard let humanoid = model.humanoid else { return false }
 
-        model.withLock {
-            ensureRestCache(for: model, humanoid: humanoid)
+        ensureRestCache(for: model, humanoid: humanoid)
 
-            var touched = false
-            for (bone, transform) in snapshot.bones {
-                guard let index = humanoid.getBoneNode(bone), index < model.nodes.count,
-                      let restWorld = restWorldRotations[bone] else { continue }
-                let node = model.nodes[index]
-                let delta = convention.convert(rotation: transform.rotation)
-                node.rotation = simd_normalize(node.initialRotation * restWorld.inverse * delta * restWorld)
-                if bone == .hips, appliesHipsPosition {
-                    node.translation = convention.convert(position: transform.position)
-                }
-                node.updateLocalMatrix()
-                touched = true
+        var touched = false
+        for (bone, transform) in snapshot.bones {
+            guard let index = humanoid.getBoneNode(bone), index < model.nodes.count,
+                  let restWorld = restWorldRotations[bone] else { continue }
+            let node = model.nodes[index]
+            let delta = convention.convert(rotation: transform.rotation)
+            node.rotation = simd_normalize(node.initialRotation * restWorld.inverse * delta * restWorld)
+            if bone == .hips, appliesHipsPosition {
+                node.translation = convention.convert(position: transform.position)
             }
+            node.updateLocalMatrix()
+            touched = true
+        }
 
-            if touched {
-                model.updateNodeTransformsHierarchyOnly()
-            }
+        if touched {
+            model.updateNodeTransformsHierarchyOnly()
         }
 
         if let controller {

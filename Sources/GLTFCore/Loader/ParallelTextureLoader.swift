@@ -53,14 +53,19 @@ public final class ParallelTextureLoader: @unchecked Sendable {
 
     private let maxConcurrentLoads: Int
 
-    /// When `true`, sRGB color textures are re-encoded as BC7 / ASTC 4x4 at load
+    /// When `true`, sRGB color textures are re-encoded as BC7 at load
     /// (``VRMLoadingOptimization/aggressiveTextureCompression``). Linear
     /// maps are never compressed.
     public var compressColorTextures: Bool = false
 
-    /// Optional decode-time cap on texture width/height (e.g., 1024 or 2048 for iOS memory budgets).
-    public var maxTextureDimension: Int? = nil
-
+    /// Creates a loader bound to a Metal device, parsed document, and buffer loader.
+    ///
+    /// - Parameters:
+    ///   - device: Metal device for `MTLTexture` allocation.
+    ///   - bufferLoader: ``BufferLoader`` used to resolve embedded image bytes.
+    ///   - document: The decoded ``GLTFDocument``.
+    ///   - baseURL: Directory used to resolve relative image URIs. External-file reads outside this directory are rejected.
+    ///   - maxConcurrentLoads: Maximum number of textures decoded and uploaded simultaneously (clamped to `>= 1`).
     public init(
         device: MTLDevice,
         bufferLoader: BufferLoader,
@@ -167,13 +172,6 @@ public final class ParallelTextureLoader: @unchecked Sendable {
     /// Uses the same bounded rolling window (`maxConcurrentLoads`) as
     /// ``loadTexturesParallel(indices:linearTextureIndices:progressCallback:)``
     /// while preserving strict error semantics matching sequential ``TextureLoader``.
-    private struct DeduplicatedTextureKey: Hashable, Sendable {
-        let sourceIndex: Int
-        let sRGB: Bool
-        let mipmapped: Bool
-        let alphaIsCoverage: Bool
-    }
-
     public func loadTexturesParallelThrowing(
         indices: [Int],
         linearTextureIndices: Set<Int>,
@@ -183,25 +181,16 @@ public final class ParallelTextureLoader: @unchecked Sendable {
         guard totalCount > 0 else { return [:] }
 
         // Deduplicate glTF texture slots that reference the exact same GLTFImage with identical upload flags.
-        var leaderByKey: [DeduplicatedTextureKey: Int] = [:]
+        var leaderByKey: [TextureLoader.DeduplicationKey: Int] = [:]
         var followersByLeader: [Int: [Int]] = [:]
         var uniqueIndices: [Int] = []
         uniqueIndices.reserveCapacity(totalCount)
 
         for textureIndex in indices {
-            if let gltfTex = document.textures?[safe: textureIndex],
-               let sourceIndex = gltfTex.source,
-               sourceIndex >= 0 {
-                let sRGB = !linearTextureIndices.contains(textureIndex)
-                let sampler = gltfTex.sampler.flatMap { document.samplers?[safe: $0] }
-                let mipmapped = TextureLoader.samplerRequestsMipmaps(sampler)
-                let alphaIsCoverage = sRGB && TextureLoader.textureAlphaIsCoverage(textureIndex, in: document)
-                let key = DeduplicatedTextureKey(
-                    sourceIndex: sourceIndex,
-                    sRGB: sRGB,
-                    mipmapped: mipmapped,
-                    alphaIsCoverage: alphaIsCoverage
-                )
+            if let key = TextureLoader.deduplicationKey(
+                forTextureAt: textureIndex,
+                sRGB: !linearTextureIndices.contains(textureIndex),
+                in: document) {
                 if let existingLeader = leaderByKey[key] {
                     followersByLeader[existingLeader, default: []].append(textureIndex)
                     continue
@@ -378,7 +367,7 @@ public final class ParallelTextureLoader: @unchecked Sendable {
     }
     
     private func createTexture(from imageData: Data, textureIndex: Int, sRGB: Bool, mipmapped: Bool, alphaIsCoverage: Bool) async throws -> MTLTexture? {
-        guard let cgImage = TextureUploader.decodeImage(from: imageData, maxDimension: maxTextureDimension) else {
+        guard let cgImage = TextureUploader.decodeImage(from: imageData) else {
             throw GLTFError.invalidImageData(
                 textureIndex: textureIndex,
                 reason: "Failed to decode image data",

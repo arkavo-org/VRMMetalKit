@@ -215,7 +215,6 @@ internal enum VRMResourceLoader {
                         maxConcurrentLoads: min(4, indicesToDecode.count)
                     )
                     parallelLoader.compressColorTextures = compressColorTextures
-                    parallelLoader.maxTextureDimension = context?.options.maxTextureDimension
 
                     let preloadedCount = textureCount - indicesToDecode.count
                     let texProgress: (@Sendable (Int, Int) -> Void)?
@@ -242,6 +241,9 @@ internal enum VRMResourceLoader {
                 } else {
                     let textureLoader = TextureLoader(device: device, bufferLoader: bufferLoader, document: document, baseURL: baseURL)
                     textureLoader.compressColorTextures = compressColorTextures
+                    // Same image dedupe as ParallelTextureLoader, so both paths
+                    // produce the same texture identities.
+                    var decodedByKey: [TextureLoader.DeduplicationKey: MTLTexture] = [:]
                     for (offset, textureIndex) in indicesToDecode.enumerated() {
                         try await context?.checkCancellation()
                         await context?.updateProgress(
@@ -250,8 +252,14 @@ internal enum VRMResourceLoader {
                         )
 
                         let isLinear = allLinearTextureIndices.contains(textureIndex)
+                        let key = TextureLoader.deduplicationKey(forTextureAt: textureIndex, sRGB: !isLinear, in: document)
+                        if let key, let shared = decodedByKey[key] {
+                            resolvedMTLTextures[textureIndex] = shared
+                            continue
+                        }
                         if let mtlTexture = try await textureLoader.loadTexture(at: textureIndex, sRGB: !isLinear) {
                             resolvedMTLTextures[textureIndex] = mtlTexture
+                            if let key { decodedByKey[key] = mtlTexture }
                         }
                     }
                 }
@@ -564,8 +572,12 @@ internal enum VRMResourceLoader {
     static func sanitizeAllMeshJoints(nodes: [VRMNode], meshes: [VRMMesh], skins: [VRMSkin]) {
         guard !skins.isEmpty else { return }
 
+        struct SanitizedBuffer: Hashable {
+            let buffer: ObjectIdentifier
+            let maxJointIndex: Int
+        }
         var totalSanitized = 0
-        var sanitizedBufferPairs = Set<String>()
+        var sanitizedBufferPairs = Set<SanitizedBuffer>()
         for node in nodes {
             guard let meshIndex = node.mesh,
                   meshIndex < meshes.count,
@@ -583,7 +595,7 @@ internal enum VRMResourceLoader {
             for (primIndex, primitive) in mesh.primitives.enumerated() {
                 if let attrBuf = primitive.attributeBuffer {
                     let bufID = ObjectIdentifier(attrBuf)
-                    let key = "\(bufID.hashValue):\(maxJointIndex)"
+                    let key = SanitizedBuffer(buffer: bufID, maxJointIndex: maxJointIndex)
                     if !sanitizedBufferPairs.insert(key).inserted {
                         if let updatedSize = paletteByBuffer[bufID] {
                             primitive.requiredPaletteSize = updatedSize

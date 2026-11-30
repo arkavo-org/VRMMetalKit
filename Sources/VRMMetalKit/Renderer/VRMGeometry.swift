@@ -327,12 +327,8 @@ public final class VRMPrimitive: @unchecked Sendable {
     public internal(set) var morphPositionsSoA: MTLBuffer?
     /// Per-(target, 64-vertex block) physical block map (`0xFFFFFFFF` = all-zero block).
     internal var morphBlockMapBuffer: MTLBuffer?
-    /// Unused in 2.0 (retained as `nil` property for diagnostics); morph compute operates on positions.
-    public internal(set) var morphNormalsSoA: MTLBuffer? = nil
     /// Zero-allocation alias of ``vertexBuffer`` (`VRMPositionVertex` is already 16-byte `SIMD3<Float>`).
     public var basePositionsBuffer: MTLBuffer? { vertexBuffer }
-    /// Unused in 2.0 (retained as `nil` property for diagnostics).
-    public internal(set) var baseNormalsBuffer: MTLBuffer? = nil
 
     /// Local-space AABB minimum corner of base positions (pre-skinning, pre-morph). Set by ``load(from:document:device:bufferLoader:retainCPUMorphDeltas:)``.
     public var localMin: SIMD3<Float> = SIMD3<Float>(repeating: 0)
@@ -1105,8 +1101,6 @@ public final class VRMPrimitive: @unchecked Sendable {
         packedBlocks: [VRMPackedMorphDelta],
         device: MTLDevice
     ) {
-        morphNormalsSoA = nil
-        baseNormalsBuffer = nil
         morphBlocksPerTarget = blocksPerTarget
         morphPhysicalBlockCount = physBlockCount
         uploadedMorphTargetCount = morphCount
@@ -1300,8 +1294,6 @@ public final class VRMPrimitive: @unchecked Sendable {
         copy.morphTargets = morphTargets
         copy.morphPositionsSoA = morphPositionsSoA
         copy.morphBlockMapBuffer = morphBlockMapBuffer
-        copy.morphNormalsSoA = nil
-        copy.baseNormalsBuffer = nil
         copy.localMin = localMin
         copy.localMax = localMax
         copy.isHidden = isHidden

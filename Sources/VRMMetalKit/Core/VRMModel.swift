@@ -177,8 +177,6 @@ public final class VRMModel: VRMSceneContent, @unchecked Sendable {
                     appendIfNew(primitive.indexBuffer)
                     appendIfNew(primitive.morphPositionsSoA)
                     appendIfNew(primitive.morphBlockMapBuffer)
-                    appendIfNew(primitive.morphNormalsSoA)
-                    appendIfNew(primitive.baseNormalsBuffer)
                     appendIfNew(primitive.firstPersonHiddenFlagsBuffer)
                 }
             }
@@ -468,7 +466,6 @@ public final class VRMModel: VRMSceneContent, @unchecked Sendable {
                 if let l = primitive.attributeBuffer?.length { byteLengths.append(l) }
                 if let l = primitive.indexBuffer?.length { byteLengths.append(l) }
                 if let l = primitive.morphPositionsSoA?.length { byteLengths.append(l) }
-                if let l = primitive.morphNormalsSoA?.length { byteLengths.append(l) }
             }
         }
         model.estimatedHostBufferBytes = try checkedSumBufferBytes(byteLengths, limit: limits.maxTotalBufferBytes)
@@ -1370,11 +1367,16 @@ public final class VRMModel: VRMSceneContent, @unchecked Sendable {
     private var cachedTopoNodeCount: Int = -1
     private var cachedTopoHierarchyRev: UInt64 = .max
     private var cachedTopoModelRev: UInt64 = .max
+    // Guards only the cached schedule above. `updateNodeTransforms()` is public and
+    // callable without the model lock, as in 1.x, so the schedule cannot rely on it.
+    private let topoScheduleLock = NSLock()
 
     @inline(__always)
     internal func updateNodeTransformsHierarchyOnly() {
         let count = nodes.count
         guard count > 0 else { return }
+        topoScheduleLock.lock()
+        defer { topoScheduleLock.unlock() }
         let hierRev = VRMNode.parentHierarchyRevision.load(ordering: .relaxed)
         if cachedTopoNodeCount != count
             || cachedTopoHierarchyRev != hierRev

@@ -81,7 +81,7 @@ public struct ActiveMorph {
 ///
 /// ### Active set and dispatch policy
 /// Every dispatch reads the active set: when the set is empty,
-/// ``applyMorphsCompute(basePositions:deltaPositions:outputPositions:vertexCount:morphCount:commandBuffer:)``
+/// `applyMorphsCompute(basePositions:deltaPositions:outputPositions:vertexCount:morphCount:commandBuffer:)`
 /// blit-copies base positions into the output (so the output is always
 /// well-defined). When the set is non-empty, the
 /// `morph_accumulate_positions` kernel reads the SoA delta buffer and
@@ -117,7 +117,7 @@ public final class VRMMorphTargetSystem {
     internal var cachedPositionBufferCount: Int { morphedPositionRings.count }
     internal var cachedNormalBufferCount: Int { morphedNormalBuffers.count }
 
-    /// The precompiled `morph_accumulate_positions` compute pipeline state used by ``applyMorphsCompute(basePositions:deltaPositions:outputPositions:vertexCount:morphCount:commandBuffer:)``.
+    /// The precompiled `morph_accumulate_positions` compute pipeline state used by `applyMorphsCompute(basePositions:deltaPositions:outputPositions:vertexCount:morphCount:commandBuffer:)`.
     public var morphAccumulatePipelineState: MTLComputePipelineState?
     /// Precompiled 64-vertex block-sparse `morph_accumulate_positions_block_sparse` pipeline state.
     public var morphAccumulateBlockSparsePipelineState: MTLComputePipelineState?
@@ -204,7 +204,7 @@ public final class VRMMorphTargetSystem {
     /// Copies up to ``VRMConstants/Rendering/maxMorphTargets`` values from `weights` into the dense weights buffer.
     ///
     /// Used by legacy single-pass shader paths; the compute path in
-    /// ``applyMorphsCompute(basePositions:deltaPositions:outputPositions:vertexCount:morphCount:commandBuffer:)``
+    /// `applyMorphsCompute(basePositions:deltaPositions:outputPositions:vertexCount:morphCount:commandBuffer:)`
     /// reads ``getActiveSetBuffer()`` instead.
     public func updateMorphWeights(_ weights: [Float]) {
         guard let buffer = morphWeightsBuffer else { return }
@@ -497,7 +497,7 @@ public final class VRMMorphTargetSystem {
     ///   set is empty, the active-set buffer or pipeline state is missing, or
     ///   (DEBUG builds only) the delta buffer is smaller than
     ///   `morphCount * vertexCount` requires.
-    public func applyMorphsCompute(
+    func applyMorphsCompute(
         encoder: MTLComputeCommandEncoder,
         basePositions: MTLBuffer,
         deltaPositions: MTLBuffer,  // SoA layout: [morph0[v0..vN], morph1[v0..vN], ...]
@@ -582,7 +582,7 @@ public final class VRMMorphTargetSystem {
     ///   encoded; `false` when encoder creation failed, the pipeline state
     ///   is missing, or (DEBUG builds only) the delta buffer is smaller
     ///   than `morphCount * vertexCount` requires.
-    public func applyMorphsCompute(
+    func applyMorphsCompute(
         basePositions: MTLBuffer,
         deltaPositions: MTLBuffer,  // SoA layout: [morph0[v0..vN], morph1[v0..vN], ...]
         outputPositions: MTLBuffer,

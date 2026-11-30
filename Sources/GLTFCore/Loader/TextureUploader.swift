@@ -124,19 +124,8 @@ public enum TextureUploader {
     /// ImageIO worker with no QoS class (a priority inversion the Thread
     /// Performance Checker flags). Decoding here keeps the work on the
     /// caller's thread at the caller's QoS.
-    static func decodeImage(from data: Data, maxDimension: Int? = nil) -> CGImage? {
+    static func decodeImage(from data: Data) -> CGImage? {
         guard let imageSource = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
-        if let maxDim = maxDimension, maxDim > 0 {
-            let thumbOptions: [CFString: Any] = [
-                kCGImageSourceCreateThumbnailFromImageAlways: true,
-                kCGImageSourceCreateThumbnailWithTransform: true,
-                kCGImageSourceShouldCacheImmediately: true,
-                kCGImageSourceThumbnailMaxPixelSize: maxDim
-            ]
-            if let thumb = CGImageSourceCreateThumbnailAtIndex(imageSource, 0, thumbOptions as CFDictionary) {
-                return thumb
-            }
-        }
         let options = [kCGImageSourceShouldCacheImmediately: true] as CFDictionary
         return CGImageSourceCreateImageAtIndex(imageSource, 0, options)
     }

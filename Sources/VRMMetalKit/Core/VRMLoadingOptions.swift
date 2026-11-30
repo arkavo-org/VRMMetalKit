@@ -341,10 +341,6 @@ public struct VRMLoadingOptions: Sendable {
     /// Set to `true` when downstream code needs to inspect the raw parsed glTF document.
     public let retainGLTFDocument: Bool
 
-    /// Optional decode-time cap on texture width and height in pixels (e.g., `1024` or `2048` on iOS).
-    /// `nil` (the default) decodes textures at their authored resolution for exact fidelity.
-    public let maxTextureDimension: Int?
-
     /// Creates loading options.
     ///
     /// - Parameters:
@@ -359,7 +355,6 @@ public struct VRMLoadingOptions: Sendable {
     ///   - preloadedTextures: Optional in-memory texture overrides keyed by glTF texture index (default: empty).
     ///   - retainCPUMorphDeltas: Keep CPU morph-delta arrays after GPU SoA upload (default: false).
     ///   - retainGLTFDocument: Keep the parsed `GLTFDocument` AST on `VRMModel.gltf` after load (default: false).
-    ///   - maxTextureDimension: Decode-time cap on texture width/height in pixels; `nil` keeps authored resolution (default: nil).
     public init(
         progressCallback: (@Sendable (VRMLoadingProgress) -> Void)? = nil,
         progressUpdateInterval: TimeInterval = 0.1,
@@ -369,8 +364,7 @@ public struct VRMLoadingOptions: Sendable {
         limits: VRMLoaderLimits = .default,
         preloadedTextures: [Int: VRMPreloadedTexture] = [:],
         retainCPUMorphDeltas: Bool = false,
-        retainGLTFDocument: Bool = false,
-        maxTextureDimension: Int? = nil
+        retainGLTFDocument: Bool = false
     ) {
         self.progressCallback = progressCallback
         self.progressUpdateInterval = progressUpdateInterval
@@ -381,7 +375,6 @@ public struct VRMLoadingOptions: Sendable {
         self.preloadedTextures = preloadedTextures
         self.retainCPUMorphDeltas = retainCPUMorphDeltas
         self.retainGLTFDocument = retainGLTFDocument
-        self.maxTextureDimension = maxTextureDimension
     }
     
     /// Default options: no progress callback, cancellation enabled, ``VRMLoadingOptimization/default`` optimizations.

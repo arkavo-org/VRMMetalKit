@@ -323,10 +323,8 @@ public final class VRMModelEditor {
                 primitive.firstPersonHiddenFlagsBuffer = nil
             }
             if !primitive.morphTargets.isEmpty {
-                primitive.baseNormalsBuffer = nil
                 primitive.morphPositionsSoA = nil
                 primitive.morphBlockMapBuffer = nil
-                primitive.morphNormalsSoA = nil
                 primitive.morphBlocksPerTarget = 0
                 primitive.morphPhysicalBlockCount = 0
                 primitive.uploadedMorphTargetCount = 0
