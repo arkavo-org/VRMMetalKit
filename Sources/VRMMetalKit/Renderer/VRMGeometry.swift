@@ -1043,6 +1043,7 @@ public final class VRMPrimitive: @unchecked Sendable {
         )
     }
 
+    /// Create Structure-of-Arrays morph buffers for efficient GPU compute
     private func createSoAMorphBuffers(device: MTLDevice) {
         let morphCount = morphTargets.count
         guard morphCount > 0, vertexCount > 0 else { return }

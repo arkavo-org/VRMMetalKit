@@ -1947,6 +1947,12 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
         encoderStateCache.setDepthBias(encoder, bias * sign, slopeScale: slopeScale * sign, clamp: clamp * sign)
     }
 
+    private enum DrawExecutionMode {
+        case full(MTLRenderPassDescriptor)
+        case computeOnly(UnsafeMutablePointer<MTLComputeCommandEncoder?>)
+        case renderIntoShared(MTLRenderCommandEncoder)
+    }
+
     /// Thread-safe offscreen draw for headless rendering and render loops that
     /// don't run on the main actor (e.g. a CompositorServices frame loop on
     /// visionOS). Passes the viewport size explicitly from `colorTexture`
@@ -1962,12 +1968,6 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
     ///   assumes one thread issues frames. "Any thread" means "any one thread",
     ///   the same expectation `MTKViewDelegate.draw(in:)` carries, minus the
     ///   main-actor pin.
-    private enum DrawExecutionMode {
-        case full(MTLRenderPassDescriptor)
-        case computeOnly(UnsafeMutablePointer<MTLComputeCommandEncoder?>)
-        case renderIntoShared(MTLRenderCommandEncoder)
-    }
-
     public func drawOffscreen(to colorTexture: MTLTexture, depth: MTLTexture, commandBuffer: MTLCommandBuffer, renderPassDescriptor: MTLRenderPassDescriptor) {
         drawCore(
             viewport: .explicit(CGSize(width: colorTexture.width, height: colorTexture.height)),
@@ -4572,11 +4572,6 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
 
     // MARK: - MToon Outline Rendering
 
-    /// Opaque-only depth prepass (experimental, gated by ``RendererConfig/enableDepthPrepass``).
-    /// Writes depth for opaque, non-face geometry using the position-only depth
-    /// pipelines so the fragment-bound main pass can early-Z reject occluded
-    /// fragments. Uses raw encoder calls and resets the encoder state cache on
-    /// exit so the main loop re-binds cleanly. Returns true if it issued draws.
     @inline(__always)
     private func bindMaterialUniforms(
         encoder: MTLRenderCommandEncoder,
@@ -4631,6 +4626,11 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
         return byteOffset
     }
 
+    /// Opaque-only depth prepass (experimental, gated by ``RendererConfig/enableDepthPrepass``).
+    /// Writes depth for opaque, non-face geometry using the position-only depth
+    /// pipelines so the fragment-bound main pass can early-Z reject occluded
+    /// fragments. Uses raw encoder calls and resets the encoder state cache on
+    /// exit so the main loop re-binds cleanly. Returns true if it issued draws.
     @discardableResult
     private func renderDepthPrepass(
         encoder: MTLRenderCommandEncoder,
@@ -4791,6 +4791,18 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
         return texture
     }
 
+    /// Issues the inverted hull for a material whose outline is merged into its
+    /// color draw. The hull reuses the color draw's pipeline and every binding
+    /// it just made; only the material uniforms, the depth-stencil state, the
+    /// cull mode and the depth bias differ.
+    ///
+    /// It is a separate draw rather than a second instance because Metal binds
+    /// one depth-stencil state per draw: the hull must test `.lessEqual` and
+    /// never write, exactly as the dedicated outline pass does, while the color
+    /// draw keeps whatever depth policy its alpha mode / face category chose.
+    /// Every following state is re-bound by the next loop iteration, and the
+    /// encoder ends right after the dedicated outline pass, so nothing here
+    /// needs restoring.
     @discardableResult
     private func encodeMergedOutlineHull(
         encoder: MTLRenderCommandEncoder,

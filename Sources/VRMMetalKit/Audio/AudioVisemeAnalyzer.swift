@@ -102,13 +102,21 @@ public struct VisemeFrame: Sendable, Equatable {
 public final class AudioVisemeAnalyzer: @unchecked Sendable {
 
     public struct Config: Sendable, Equatable {
+        /// Sample rate of the incoming PCM in Hz.
         public var sampleRate: Double
+        /// Analysis window in samples. 1024 at 48 kHz is about 21 ms.
         public var windowSize: Int
+        /// RMS amplitude below which the frame is treated as silence.
         public var noiseGate: Float
+        /// RMS amplitude at which ``VisemeFrame/volume`` reaches 1.
         public var fullScaleRMS: Float
+        /// Exponent applied to the normalised loudness; values below 1 open the mouth sooner on quiet speech.
         public var volumeCurve: Float
+        /// Softmax sharpness for viseme scoring. Higher values pick a single viseme more decisively.
         public var sharpness: Float
+        /// Frequency band searched for the first formant.
         public var f1Band: ClosedRange<Float>
+        /// Frequency band searched for the second formant.
         public var f2Band: ClosedRange<Float>
 
         public init(
@@ -132,6 +140,7 @@ public final class AudioVisemeAnalyzer: @unchecked Sendable {
         }
     }
 
+    /// Canonical (F1, F2) pairs in Hz for the five VRM visemes.
     public static let formantPrototypes: [VRMExpressionPreset: SIMD2<Float>] = [
         .aa: SIMD2<Float>(730, 1090),
         .ih: SIMD2<Float>(270, 2290),
@@ -150,6 +159,7 @@ public final class AudioVisemeAnalyzer: @unchecked Sendable {
         SIMD2<Float>(570, 840)
     )
 
+    /// The five visemes this analyser emits.
     public static let visemes: [VRMExpressionPreset] = [.aa, .ih, .ou, .ee, .oh]
 
     public let config: Config

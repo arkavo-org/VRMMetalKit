@@ -1844,6 +1844,11 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
         }
     }
 
+    private var cachedContactModelID: ObjectIdentifier?
+    private var cachedContactSpringRevision: UInt64 = .max
+    private var cachedContactHierarchyRevision: UInt64 = .max
+    private var cachedContactLocalColliders: [VRMCollider] = []
+
     /// Pure world-space snapshot of this avatar's skeleton-derived body contact
     /// set (torso + upper arms + head + thigh capsules, plus up to 8 authored
     /// body colliders). Reuses the world-transform idiom of
@@ -1852,11 +1857,6 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
     /// system's integrate without perturbing the subsequent frame (design §2.2).
     /// `groupMask` is left 0 (untagged); the receiving sink assigns the foreign
     /// group bit.
-    private var cachedContactModelID: ObjectIdentifier?
-    private var cachedContactSpringRevision: UInt64 = .max
-    private var cachedContactHierarchyRevision: UInt64 = .max
-    private var cachedContactLocalColliders: [VRMCollider] = []
-
     func contactColliderSnapshot(model: VRMModel) -> ForeignColliderSnapshot {
         let modelID = ObjectIdentifier(model)
         let hierarchyRev = VRMNode.parentHierarchyRevision.load(ordering: .relaxed)

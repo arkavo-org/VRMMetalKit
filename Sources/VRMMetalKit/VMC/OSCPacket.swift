@@ -287,6 +287,7 @@ struct OSCReader {
         cursor < end ? buffer[cursor] : nil
     }
 
+    /// A reader over the next `count` bytes; advances this reader past them.
     mutating func subreader(count: Int) -> OSCReader {
         let sub = OSCReader(buffer: buffer, fullData: fullData, start: cursor, end: cursor + count)
         cursor += count

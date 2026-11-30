@@ -1355,13 +1355,6 @@ public final class VRMModel: VRMSceneContent, @unchecked Sendable {
         springBoneGlobalParams?.numPlanes = 0
     }
 
-    /// Recalculates world transforms for all nodes based on their local transforms.
-    ///
-    /// Call this after modifying node local transforms (translation, rotation, scale)
-    /// to propagate changes through the hierarchy. This is automatically called
-    /// during animation updates.
-    ///
-    /// - Complexity: O(n) where n is the number of nodes.
     private var cachedTopoNodes: ContiguousArray<VRMNode> = []
     private var cachedTopoParentSlots: ContiguousArray<Int32> = []
     private var cachedTopoNodeCount: Int = -1
@@ -1426,6 +1419,13 @@ public final class VRMModel: VRMSceneContent, @unchecked Sendable {
         cachedTopoModelRev = topologyRevision
     }
 
+    /// Recalculates world transforms for all nodes based on their local transforms.
+    ///
+    /// Call this after modifying node local transforms (translation, rotation, scale)
+    /// to propagate changes through the hierarchy. This is automatically called
+    /// during animation updates.
+    ///
+    /// - Complexity: O(n) where n is the number of nodes.
     public func updateNodeTransforms() {
         updateNodeTransformsHierarchyOnly()
         updateAttachmentWorldTransformsLocked()

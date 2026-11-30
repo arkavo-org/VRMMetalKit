@@ -117,24 +117,6 @@ public final class TextureLoader {
                                        alphaIsCoverage: sRGB && Self.textureAlphaIsCoverage(index, in: document))
     }
 
-    /// Whether a texture's alpha channel is coverage — i.e. whether the mip
-    /// chain should weight RGB by alpha (see ``TextureMipUploader``).
-    ///
-    /// True iff some material binds the texture as `baseColorTexture` with
-    /// `alphaMode` `MASK` or `BLEND` — the only slot where glTF gives alpha
-    /// coverage semantics. `OPAQUE` base color ignores alpha by spec, and
-    /// metallic-roughness / occlusion / normal / emissive carry data (or
-    /// nothing) in alpha, so weighting by it would bias or erase real
-    /// channels. Materials that don't state `alphaMode` are `OPAQUE`
-    /// (spec default). A texture nobody binds as base color — including
-    /// extension-only slots such as MToon's shade/matcap/rim maps — filters
-    /// independently. (VRoid often binds one image as both base color and
-    /// MToon shade; it is then weighted, which is harmless: the shade map's
-    /// alpha is unused and the two are sampled at the same UVs, where the
-    /// base color's alpha already governs visibility.) Only the glTF
-    /// `alphaMode` is consulted — a VRM 0.x material that states its
-    /// transparency solely in `materialProperties` degrades to independent
-    /// filtering, i.e. GPU-mipgen behavior, never data loss.
     /// Identity of one decoded upload: glTF textures that reference the same image
     /// with the same color space, mip policy and alpha handling decode to identical
     /// texels and can share one `MTLTexture`.
@@ -157,6 +139,24 @@ public final class TextureLoader {
             alphaIsCoverage: sRGB && textureAlphaIsCoverage(index, in: document))
     }
 
+    /// Whether a texture's alpha channel is coverage — i.e. whether the mip
+    /// chain should weight RGB by alpha (see ``TextureMipUploader``).
+    ///
+    /// True iff some material binds the texture as `baseColorTexture` with
+    /// `alphaMode` `MASK` or `BLEND` — the only slot where glTF gives alpha
+    /// coverage semantics. `OPAQUE` base color ignores alpha by spec, and
+    /// metallic-roughness / occlusion / normal / emissive carry data (or
+    /// nothing) in alpha, so weighting by it would bias or erase real
+    /// channels. Materials that don't state `alphaMode` are `OPAQUE`
+    /// (spec default). A texture nobody binds as base color — including
+    /// extension-only slots such as MToon's shade/matcap/rim maps — filters
+    /// independently. (VRoid often binds one image as both base color and
+    /// MToon shade; it is then weighted, which is harmless: the shade map's
+    /// alpha is unused and the two are sampled at the same UVs, where the
+    /// base color's alpha already governs visibility.) Only the glTF
+    /// `alphaMode` is consulted — a VRM 0.x material that states its
+    /// transparency solely in `materialProperties` degrades to independent
+    /// filtering, i.e. GPU-mipgen behavior, never data loss.
     public static func textureAlphaIsCoverage(_ index: Int, in document: GLTFDocument) -> Bool {
         for material in document.materials ?? [] {
             guard material.pbrMetallicRoughness?.baseColorTexture?.index == index else { continue }

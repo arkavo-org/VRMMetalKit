@@ -20,25 +20,6 @@ import simd
 
 // MARK: - ARKit Face Blend Shapes
 
-/// Face blend shape data from ARKit, representing facial expression weights.
-///
-/// This type is transport-agnostic and can be populated from any source that provides
-/// ARKit-compatible blend shape data (USB-C, Wi-Fi, NFC, recorded files).
-///
-/// ## Usage
-///
-/// ```swift
-/// let blendShapes = ARKitFaceBlendShapes(
-///     timestamp: CACurrentMediaTime(),
-///     shapes: [
-///         ARKitFaceBlendShapes.eyeBlinkLeft: 1.0,
-///         ARKitFaceBlendShapes.eyeBlinkRight: 1.0,
-///         ARKitFaceBlendShapes.jawOpen: 0.5
-///     ]
-/// )
-/// ```
-///
-/// - Note: All weights are in the range [0, 1] where 0 is neutral and 1 is fully expressed.
 // MARK: - Typed ARKit Blend Shape Identifier (2.0)
 
 /// Strongly-typed ordinal identifier for all 52 ARKit facial blend shapes (`0..<52`),
@@ -91,6 +72,25 @@ public enum ARKitBlendShape: Int, CaseIterable, Sendable, Codable {
     }
 }
 
+/// Face blend shape data from ARKit, representing facial expression weights.
+///
+/// This type is transport-agnostic and can be populated from any source that provides
+/// ARKit-compatible blend shape data (USB-C, Wi-Fi, NFC, recorded files).
+///
+/// ## Usage
+///
+/// ```swift
+/// let blendShapes = ARKitFaceBlendShapes(
+///     timestamp: CACurrentMediaTime(),
+///     shapes: [
+///         ARKitFaceBlendShapes.eyeBlinkLeft: 1.0,
+///         ARKitFaceBlendShapes.eyeBlinkRight: 1.0,
+///         ARKitFaceBlendShapes.jawOpen: 0.5
+///     ]
+/// )
+/// ```
+///
+/// - Note: All weights are in the range [0, 1] where 0 is neutral and 1 is fully expressed.
 public struct ARKitFaceBlendShapes: Sendable, Codable {
     /// Timestamp when this data was captured (in seconds since reference date)
     public let timestamp: TimeInterval

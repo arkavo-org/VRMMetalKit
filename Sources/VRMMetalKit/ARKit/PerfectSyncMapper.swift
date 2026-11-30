@@ -87,6 +87,13 @@ public struct PerfectSyncMapper: Sendable {
     private let cachedMatchedDirectMouthKeys: [String]
     private let hasOpaquePartialClosures: Bool
 
+    /// Initialize with capability, name mapping, and optional fallback mapper.
+    ///
+    /// - Parameters:
+    ///   - capability: The model's Perfect Sync capability level
+    ///   - nameMapping: Mapping from ARKit names to model's expression names
+    ///   - fallbackMapper: Mapper to use for composite expressions (default: `.default`)
+    ///   - sharedBindGroups: Optional groups of expression names sharing a morph bind
     public init(
         capability: PerfectSyncCapability,
         nameMapping: [String: String] = [:],
