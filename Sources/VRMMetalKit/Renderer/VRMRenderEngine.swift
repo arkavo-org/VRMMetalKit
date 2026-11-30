@@ -18,13 +18,16 @@ import Foundation
 @preconcurrency import Metal
 import simd
 
-/// Shared multi-avatar VRM 2.0 render engine for macOS, iOS, and visionOS.
+/// Draws any number of ``VRMInstance`` avatars into one render pass.
 ///
-/// `VRMRenderEngine` coordinates ``VRMAsset`` residency sets on a shared `MTLCommandQueue`
-/// and batches all active ``VRMInstance`` avatars into a single `MTLComputeCommandEncoder`
-/// (SpringBone XPBD + 0-lag GPU skinning writeback + block-sparse morphs + pre-skinning)
-/// followed by a single `MTLRenderCommandEncoder` per view — eliminating `N - 1` MSAA
-/// tile-to-DRAM `.store`/`.load` flushes in crowd and multi-character scenes.
+/// The engine keeps one `VRMRenderer` per instance (created on first use) and encodes a frame
+/// with ``VRMRenderer/drawComposite(renderers:to:depth:commandBuffer:renderPassDescriptor:)``:
+/// every avatar's SpringBone, morph and pre-skinning compute work in one compute encoder, then
+/// all avatars in one render encoder. For stereo (visionOS) rendering of a single avatar, use
+/// `renderer(for:)` and ``VRMRenderer/encodeCompositorViews(commandBuffer:views:)``.
+///
+/// ``registerAsset(_:)`` attaches the asset's residency set to ``commandQueue``; it applies to
+/// command buffers the host makes from that queue.
 public final class VRMRenderEngine {
     /// Metal device driving this engine.
     public let device: MTLDevice
@@ -102,7 +105,8 @@ public final class VRMRenderEngine {
         renderer.simulationDeltaTime = instance.simulationDeltaTime
     }
 
-    /// Encodes all `instances` into a single shared compute pass and a single shared render pass.
+    /// Encodes all `instances` into one compute pass and one render pass on `commandBuffer`.
+    /// Attachments and load/store actions come from `renderPassDescriptor` unchanged.
     public func encodeFrame(
         instances: [VRMInstance],
         to colorTexture: MTLTexture,
@@ -130,49 +134,5 @@ public final class VRMRenderEngine {
             commandBuffer: commandBuffer,
             renderPassDescriptor: renderPassDescriptor
         )
-    }
-
-    /// Encodes all `instances` across stereo / multi-view visionOS compositor targets,
-    /// simulating physics, morphs, and pre-skinning once and rasterizing one shared pass per view.
-    public func encodeCompositorViews(
-        instances: [VRMInstance],
-        views: [CompositorViewTarget],
-        commandBuffer: MTLCommandBuffer,
-        skipPreDrawTransformUpdate: Bool = false
-    ) {
-        guard !instances.isEmpty, !views.isEmpty else { return }
-        if instances.count == 1 {
-            let r = renderer(for: instances[0])
-            r.skipPreDrawTransformUpdate = skipPreDrawTransformUpdate
-            r.encodeCompositorViews(commandBuffer: commandBuffer, views: views)
-            return
-        }
-        for (viewIdx, view) in views.enumerated() {
-            var renderers: [VRMRenderer] = []
-            renderers.reserveCapacity(instances.count)
-            for instance in instances {
-                let r = renderer(for: instance)
-                r.viewMatrix = view.viewMatrix
-                r.projectionMatrix = view.projectionMatrix
-                r.skipPreDrawTransformUpdate = skipPreDrawTransformUpdate || viewIdx > 0
-                if viewIdx > 0 {
-                    r.simulationDeltaTime = 0
-                }
-                renderers.append(r)
-            }
-            VRMRenderer.drawComposite(
-                renderers: renderers,
-                to: view.colorTexture,
-                depth: view.depthTexture,
-                commandBuffer: commandBuffer,
-                renderPassDescriptor: view.renderPassDescriptor
-            )
-            if viewIdx > 0 {
-                for instance in instances {
-                    let r = renderer(for: instance)
-                    r.simulationDeltaTime = instance.simulationDeltaTime
-                }
-            }
-        }
     }
 }

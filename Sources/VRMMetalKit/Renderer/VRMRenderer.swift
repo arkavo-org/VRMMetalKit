@@ -1976,11 +1976,17 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
     }
 
     /// Renders multiple avatars into a single shared render pass on `commandBuffer`,
-    /// fusing all avatars' SpringBone, morph, and pre-skinning compute dispatches into
+    /// encoding every avatar's SpringBone, morph, and pre-skinning compute work into
     /// one `MTLComputeCommandEncoder` followed by one `MTLRenderCommandEncoder`.
     ///
-    /// Eliminates `N - 1` intermediate MSAA color/depth `.store` + `.load` DRAM flushes
-    /// in multi-avatar scenes while preserving on-chip Apple TBDR tile residency.
+    /// Compared with one `drawOffscreen` pass per avatar (`.load`/`.store` between
+    /// them), this avoids `N - 1` intermediate MSAA color/depth stores and loads.
+    /// Avatars are drawn far-to-near by hips view-space depth so translucent parts
+    /// of different avatars blend back to front.
+    ///
+    /// Like ``drawOffscreen(to:depth:commandBuffer:renderPassDescriptor:)``, the
+    /// attachments, load actions and store actions come from `renderPassDescriptor`
+    /// unchanged; `colorTexture` only sizes the viewport.
     public static func drawComposite(
         renderers: [VRMRenderer],
         to colorTexture: MTLTexture,
@@ -1991,12 +1997,7 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
         let active = renderers.filter { $0.model != nil }
         guard !active.isEmpty else { return }
 
-        let useMSAAResolve = renderPassDescriptor.colorAttachments[0].resolveTexture != nil && colorTexture.sampleCount > 1
         if active.count == 1 {
-            renderPassDescriptor.colorAttachments[0].loadAction = .clear
-            renderPassDescriptor.depthAttachment.loadAction = .clear
-            renderPassDescriptor.colorAttachments[0].storeAction = useMSAAResolve ? .multisampleResolve : .store
-            renderPassDescriptor.depthAttachment.storeAction = .dontCare
             active[0].drawOffscreen(
                 to: colorTexture,
                 depth: depthTexture,
@@ -2032,18 +2033,14 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
         }
         sharedComputeEncoder?.endEncoding()
 
-        renderPassDescriptor.colorAttachments[0].texture = colorTexture
-        renderPassDescriptor.depthAttachment.texture = depthTexture
-        renderPassDescriptor.colorAttachments[0].loadAction = .clear
-        renderPassDescriptor.depthAttachment.loadAction = .clear
-        renderPassDescriptor.colorAttachments[0].storeAction = useMSAAResolve ? .multisampleResolve : .store
-        renderPassDescriptor.depthAttachment.storeAction = .dontCare
-
         guard let sharedRenderEncoder = commandBuffer.makeRenderCommandEncoder(descriptor: renderPassDescriptor) else {
+            // The compute pass is already encoded and will run when the caller
+            // commits, so release each held in-flight slot only after the GPU is done.
             for r in ordered {
                 r.compositorDeferCompletion = false
                 if r.compositorHeldSlot {
-                    r.inflightSemaphore.signal()
+                    let semaphore = r.inflightSemaphore
+                    commandBuffer.addCompletedHandler { _ in semaphore.signal() }
                     r.compositorHeldSlot = false
                 }
             }

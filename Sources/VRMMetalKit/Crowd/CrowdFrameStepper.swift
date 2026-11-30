@@ -314,10 +314,17 @@ public final class CrowdFrameStepper {
 
     /// Phase 3: composite every avatar into `color`/`depth` in one shared compute pass
     /// and one shared render pass (keeping MSAA color/depth on-chip in tile memory
-    /// across all avatars and resolving once at the end of the pass).
+    /// across all avatars and resolving once at the end of the pass). The pass
+    /// clears color and depth, resolves color into the descriptor's resolve texture
+    /// when one is set (stores it otherwise), and discards depth.
     @MainActor
     public func drawComposite(color: MTLTexture, depth: MTLTexture,
                               commandBuffer: MTLCommandBuffer, renderPassDescriptor: MTLRenderPassDescriptor) {
+        let resolves = renderPassDescriptor.colorAttachments[0].resolveTexture != nil
+        renderPassDescriptor.colorAttachments[0].loadAction = .clear
+        renderPassDescriptor.depthAttachment.loadAction = .clear
+        renderPassDescriptor.colorAttachments[0].storeAction = resolves ? .multisampleResolve : .store
+        renderPassDescriptor.depthAttachment.storeAction = .dontCare
         VRMRenderer.drawComposite(
             renderers: avatars.map(\.renderer),
             to: color,

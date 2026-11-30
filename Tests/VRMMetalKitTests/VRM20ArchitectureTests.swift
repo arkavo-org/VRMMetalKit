@@ -21,49 +21,10 @@ import simd
 
 final class VRM20ArchitectureTests: XCTestCase {
 
-    func testVRMSkeletonTopologicalOrderAndLinearFKMatchesVRMNode() {
-        let hips = VRMNode(index: 0, name: "Hips", translation: [0, 1.0, 0])
-        let spine = VRMNode(index: 1, name: "Spine", translation: [0, 0.3, 0])
-        let head = VRMNode(index: 2, name: "Head", translation: [0, 0.4, 0])
-        hips.children = [spine]
-        spine.parent = hips
-        spine.children = [head]
-        head.parent = spine
-        hips.updateWorldTransform()
-
-        let humanoid = VRMHumanoid()
-        humanoid.humanBones = [
-            .hips: .init(node: 0),
-            .spine: .init(node: 1),
-            .head: .init(node: 2)
-        ]
-
-        // Intentionally pass nodes in reverse order to verify topological sorting.
-        var skeleton = VRMSkeleton(nodes: [head, spine, hips], humanoid: humanoid)
-        XCTAssertEqual(skeleton.count, 3)
-        for i in 0..<skeleton.count {
-            XCTAssertLessThan(skeleton.parentIndex[i], Int32(i))
-        }
-
-        let rotSpine = simd_quatf(angle: 0.35, axis: simd_normalize(SIMD3<Float>(1, 0.5, 0)))
-        let rotHead = simd_quatf(angle: -0.25, axis: SIMD3<Float>(0, 1, 0))
-        spine.rotation = rotSpine
-        head.rotation = rotHead
-        hips.updateWorldTransform()
-
-        skeleton.setRotation(rotSpine, for: .spine)
-        skeleton.setRotation(rotHead, for: .head)
-        skeleton.propagateWorldTransforms()
-
-        let headSlot = skeleton.slot(for: .head)!
-        for col in 0..<4 {
-            for row in 0..<4 {
-                XCTAssertEqual(
-                    skeleton.worldMatrices[headSlot][col][row],
-                    head.worldMatrix[col][row],
-                    accuracy: 1e-5
-                )
-            }
+    func testHumanoidBoneOrdinalMatchesAllCasesOrder() {
+        XCTAssertEqual(VRMHumanoidBone.allCases.count, VRMHumanoidBone.boneCount)
+        for (index, bone) in VRMHumanoidBone.allCases.enumerated() {
+            XCTAssertEqual(bone.ordinal, index, "\(bone)")
         }
     }
 

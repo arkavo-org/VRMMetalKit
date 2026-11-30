@@ -18,23 +18,20 @@ import Foundation
 import Metal
 import simd
 
-/// Lightweight per-avatar runtime state spawned from a shared ``VRMAsset``.
+/// One avatar spawned from a shared ``VRMAsset``.
 ///
-/// Multiple `VRMInstance` objects share 100% of their ``VRMAsset``'s immutable GPU textures,
-/// vertex streams, index buffers, and 64-vertex block-sparse morph targets, while keeping
-/// independent skeletal pose (``skeleton``), facial expression weights (``expressionController``),
-/// eye gaze (``lookAtController``), world placement (``worldTransform``), and SpringBone state.
+/// The instance shares the asset's textures and its vertex, index and morph-delta buffers.
+/// Its pose (``runtimeModel`` nodes), expression weights (``expressionController``), gaze
+/// (``lookAtController``) and SpringBone state are its own. Place and animate it exactly as a
+/// 1.x `VRMModel`: set root node transforms on ``runtimeModel`` and drive it with an
+/// `AnimationPlayer`. Render it with ``VRMRenderEngine`` or by loading ``runtimeModel`` into a
+/// `VRMRenderer`; that renderer's per-frame buffers (joint palettes, morph outputs,
+/// pre-skinned vertices, material uniforms) are per instance too.
 public final class VRMInstance: @unchecked Sendable {
     /// Shared GPU blueprint backing this avatar instance.
     public let asset: VRMAsset
 
-    /// Flat topological SoA skeleton for cache-linear pose updates.
-    public var skeleton: VRMSkeleton
-
-    /// World-space placement matrix applied to root bones during ``propagateSkeletonTransforms()``.
-    public var worldTransform: simd_float4x4 = matrix_identity_float4x4
-
-    /// Shallow copy-on-write runtime model sharing GPU buffers and textures with ``asset``.
+    /// The instance's model: its own nodes, skins and materials over the asset's shared GPU buffers and textures.
     public let runtimeModel: VRMModel
 
     /// Per-instance expression controller for preset and custom blend shapes.
@@ -55,7 +52,6 @@ public final class VRMInstance: @unchecked Sendable {
     /// Creates a new avatar instance backed by `asset`.
     public init(asset: VRMAsset, enableSpringBone: Bool = true) throws {
         self.asset = asset
-        self.skeleton = asset.skeletonTemplate
         self.enableSpringBone = enableSpringBone
         let cloned = try asset.blueprintModel.cloneInstanceModel(
             device: asset.device,
@@ -89,22 +85,5 @@ public final class VRMInstance: @unchecked Sendable {
     /// Sets a custom VRM expression weight (`0...1`) on this instance.
     public func setExpression(_ name: String, weight: Float) {
         expressionController.setCustomExpressionWeight(name, weight: weight)
-    }
-
-    /// Evaluates linear forward kinematics on ``skeleton`` using ``worldTransform`` and publishes
-    /// the resulting matrices to ``runtimeModel``'s nodes without recursive tree traversal.
-    public func propagateSkeletonTransforms() {
-        skeleton.propagateWorldTransforms(rootTransform: worldTransform)
-        runtimeModel.withLock {
-            skeleton.applyToNodes(runtimeModel.nodes)
-            runtimeModel.updateAttachmentWorldTransformsLocked()
-        }
-    }
-
-    /// Synchronizes ``skeleton`` from ``runtimeModel`` after external `AnimationPlayer`, ARKit, or VMC updates.
-    public func syncSkeletonFromRuntimeModel() {
-        runtimeModel.withLock {
-            skeleton.syncFromNodes(runtimeModel.nodes, rootTransform: matrix_identity_float4x4)
-        }
     }
 }

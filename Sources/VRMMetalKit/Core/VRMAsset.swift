@@ -18,13 +18,18 @@ import Foundation
 @preconcurrency import Metal
 import simd
 
-/// Immutable, thread-safe VRM 2.0 GPU blueprint that can be shared across any number of ``VRMInstance`` avatars.
+/// A loaded VRM used as a template for any number of ``VRMInstance`` avatars.
 ///
-/// `VRMAsset` separates static GPU resources (40-byte packed vertex streams, 64-vertex block-sparse
-/// morph buffers, compressed/lossless textures, humanoid metadata, and a topological ``VRMSkeleton``
-/// template) from per-avatar runtime state (``VRMInstance``). It also builds and commits a Metal
-/// `MTLResidencySet` over all asset buffers and textures so ``VRMRenderEngine`` can make an entire
-/// crowd resident at queue submission time without per-draw resource tracking overhead.
+/// Instances share the asset's vertex, index and morph-delta buffers and its textures, so N
+/// avatars of one VRM cost one copy of that GPU data instead of N. Everything an avatar
+/// animates (nodes, skins, materials, expression and gaze state, joint palettes, morph
+/// outputs, SpringBone buffers) is per instance.
+///
+/// Treat the template as read-only once instances exist: edits to it (for example through
+/// ``VRMModelEditor`` or `VRMPrimitive.sanitizeJoints`) are visible to every instance that
+/// shares the edited buffer. The asset also builds an `MTLResidencySet` over its GPU
+/// allocations; it applies to command buffers made from a queue it is attached to (see
+/// ``VRMRenderEngine/registerAsset(_:)``).
 public final class VRMAsset: @unchecked Sendable {
     /// Metal device that owns this asset's GPU buffers and textures.
     public let device: MTLDevice
@@ -34,9 +39,6 @@ public final class VRMAsset: @unchecked Sendable {
 
     /// Author, license, and usage metadata parsed from the VRM file.
     public let meta: VRMMeta
-
-    /// Topological SoA bind-pose skeleton template cloned into each ``VRMInstance``.
-    public let skeletonTemplate: VRMSkeleton
 
     /// Union local-space AABB across all meshes in the asset.
     public let localBounds: (min: SIMD3<Float>, max: SIMD3<Float>)
@@ -73,7 +75,6 @@ public final class VRMAsset: @unchecked Sendable {
         self.blueprintModel = blueprintModel
         self.specVersion = blueprintModel.specVersion
         self.meta = blueprintModel.meta
-        self.skeletonTemplate = VRMSkeleton(nodes: blueprintModel.nodes, humanoid: blueprintModel.humanoid)
         self.localBounds = blueprintModel.withLock { blueprintModel.modelLocalBoundsLocked() }
 
         let gpuResources = Self.collectStaticGPUResources(from: blueprintModel)
@@ -105,8 +106,7 @@ public final class VRMAsset: @unchecked Sendable {
         commandQueue.removeResidencySet(residencySet)
     }
 
-    /// Spawns a lightweight `< 2 MiB` runtime ``VRMInstance`` sharing all immutable GPU meshes,
-    /// morph delta buffers, and textures from this asset.
+    /// Creates an avatar that shares this asset's vertex, index and morph-delta buffers and textures.
     public func makeInstance(enableSpringBone: Bool = true) throws -> VRMInstance {
         try VRMInstance(asset: self, enableSpringBone: enableSpringBone)
     }
