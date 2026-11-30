@@ -973,7 +973,7 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
         repeating: [:],
         count: VRMConstants.Rendering.maxBufferedFrames
     )
-    private var activePreSkinnedBuffers: [PreSkinStreamKey: MTLBuffer] = [:]
+    private(set) var activePreSkinnedBuffers: [PreSkinStreamKey: MTLBuffer] = [:]
     private var compositorPreSkinnedBuffers: [PreSkinStreamKey: MTLBuffer] = [:]
     private var morphDispatchEpoch: UInt64 = 0
 
@@ -1792,7 +1792,7 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
         sharedEncoder: inout MTLComputeCommandEncoder?
     ) -> [PreSkinStreamKey: MTLBuffer] {
         activePreSkinnedBuffers.removeAll(keepingCapacity: true)
-        guard !disableSkinning,
+        guard config.enableComputePreSkinning, !disableSkinning,
               let pipeline = skinnedDeformPipelineState,
               let jointBuffer = skinningSystem?.getJointMatricesBuffer() else {
             return [:]
@@ -1976,7 +1976,7 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
     }
 
     /// Renders multiple avatars into a single shared render pass on `commandBuffer`,
-    /// encoding every avatar's SpringBone, morph, and pre-skinning compute work into
+    /// encoding every avatar's SpringBone, morph, and (opt-in) pre-skinning compute work into
     /// one `MTLComputeCommandEncoder` followed by one `MTLRenderCommandEncoder`.
     ///
     /// Compared with one `drawOffscreen` pass per avatar (`.load`/`.store` between

@@ -22,7 +22,8 @@ import simd
 ///
 /// The engine keeps one `VRMRenderer` per instance (created on first use) and encodes a frame
 /// with ``VRMRenderer/drawComposite(renderers:to:depth:commandBuffer:renderPassDescriptor:)``:
-/// every avatar's SpringBone, morph and pre-skinning compute work in one compute encoder, then
+/// every avatar's SpringBone and morph compute work (and pre-skinning, when
+/// ``RendererConfig/enableComputePreSkinning`` is on) in one compute encoder, then
 /// all avatars in one render encoder. For stereo (visionOS) rendering of a single avatar, use
 /// `renderer(for:)` and ``VRMRenderer/encodeCompositorViews(commandBuffer:views:)``.
 ///

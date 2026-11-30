@@ -42,6 +42,7 @@ final class APICleanupAndSendableTests: XCTestCase {
             alphaToCoverageForMASK: true,
             synchronousSpringBone: true,
             dualQuaternionSkinning: true,
+            enableComputePreSkinning: true,
             enablePipelineArchive: true,
             pipelineArchiveDirectory: archiveDir,
             enableMToonFunctionConstants: false,
@@ -71,6 +72,7 @@ final class APICleanupAndSendableTests: XCTestCase {
         XCTAssertTrue(config.alphaToCoverageForMASK)
         XCTAssertTrue(config.synchronousSpringBone)
         XCTAssertTrue(config.dualQuaternionSkinning)
+        XCTAssertTrue(config.enableComputePreSkinning)
         XCTAssertTrue(config.enablePipelineArchive)
         XCTAssertEqual(config.pipelineArchiveDirectory, archiveDir)
         XCTAssertFalse(config.enableMToonFunctionConstants)

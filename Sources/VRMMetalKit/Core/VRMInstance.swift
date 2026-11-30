@@ -26,7 +26,7 @@ import simd
 /// 1.x `VRMModel`: set root node transforms on ``runtimeModel`` and drive it with an
 /// `AnimationPlayer`. Render it with ``VRMRenderEngine`` or by loading ``runtimeModel`` into a
 /// `VRMRenderer`; that renderer's per-frame buffers (joint palettes, morph outputs,
-/// pre-skinned vertices, material uniforms) are per instance too.
+/// pre-skinned vertices when enabled, material uniforms) are per instance too.
 public final class VRMInstance: @unchecked Sendable {
     /// Shared GPU blueprint backing this avatar instance.
     public let asset: VRMAsset

@@ -651,10 +651,12 @@ extension VRMRenderer {
                 vrmLog("[SKINNED PSO] Created skinned depth-prepass pipeline successfully")
             }
 
-            skinnedDeformPipelineState = try? VRMPipelineCache.shared.getComputePipelineState(
-                device: device,
-                functionName: "skinned_deform_stream"
-            )
+            if config.enableComputePreSkinning {
+                skinnedDeformPipelineState = try? VRMPipelineCache.shared.getComputePipelineState(
+                    device: device,
+                    functionName: "skinned_deform_stream"
+                )
+            }
         } catch {
             vrmLogError(
                 "[VRMRenderer] Skinned MToon pipeline setup failed — skinned meshes will not draw. " +
