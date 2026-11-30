@@ -143,7 +143,11 @@ static inline void vrm_skin(float3 basePosition,
         skinnedNormal = (skinMatrix * float4(baseNormal, 0.0)).xyz;
     }
 
-    if (length_squared(skinnedPosition.xyz) > 2500.0f) {
+    // Detect NaN/Inf or extreme skinned positions and fall back to original.
+    bool posHasNaN = any(isnan(skinnedPosition.xyz)) || any(isinf(skinnedPosition.xyz));
+    bool posHasExtreme = length(skinnedPosition.xyz) > 50.0;
+    bool normalHasNaN = any(isnan(skinnedNormal)) || any(isinf(skinnedNormal));
+    if (posHasNaN || posHasExtreme || normalHasNaN) {
         skinnedPosition = float4(basePosition, 1.0);
         skinnedNormal = baseNormal;
     }

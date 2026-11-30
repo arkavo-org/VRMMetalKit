@@ -73,7 +73,6 @@ public final class VRMSkinningSystem {
     // Each renderer in-flight slot owns its palette until GPU completion.
     private var paletteBuffers: [MTLBuffer] = []
     private var paletteSlot = 0
-    private var cpuShadowPalette: [float4x4] = []
     private var skinSlots: [ObjectIdentifier: SkinSlot] = [:]
     private var orderedSkinIDs: [ObjectIdentifier] = []
     private var lastLayoutRevision: UInt64? = nil
@@ -194,7 +193,6 @@ public final class VRMSkinningSystem {
 
         let paddedMatrixCount = totalMatrixCount + VRMConstants.Animation.maxJointCount
         ensureIdentityJointMatricesBuffer(matrixCount: paddedMatrixCount, matrixSize: matrixSize)
-        cpuShadowPalette = [float4x4](repeating: matrix_identity_float4x4, count: max(1, paddedMatrixCount))
 
         let totalBufferSize = paddedMatrixCount * matrixSize
         let newBuffers = (0..<frameCount).compactMap { slot -> MTLBuffer? in
@@ -254,14 +252,12 @@ public final class VRMSkinningSystem {
 
         guard slot.dirty else {
             if slot.paletteVersions[paletteSlot] != slot.version {
+                let source = paletteBuffers[slot.latestPaletteSlot]
                 let copyCount = min(slot.jointCount, skin.joints.count)
-                if copyCount > 0, slot.matrixOffset + copyCount <= cpuShadowPalette.count {
-                    cpuShadowPalette.withUnsafeBufferPointer { shadow in
-                        buffer.contents().advanced(by: slot.bufferByteOffset).copyMemory(
-                            from: shadow.baseAddress!.advanced(by: slot.matrixOffset),
-                            byteCount: copyCount * MemoryLayout<float4x4>.stride
-                        )
-                    }
+                if copyCount > 0 {
+                    buffer.contents().advanced(by: slot.bufferByteOffset).copyMemory(
+                        from: source.contents().advanced(by: slot.bufferByteOffset),
+                        byteCount: copyCount * MemoryLayout<float4x4>.stride)
                 }
                 slot.paletteVersions[paletteSlot] = slot.version
             }
@@ -288,9 +284,6 @@ public final class VRMSkinningSystem {
            orderedSkinIDs[testSkinIndex] == id {
             for i in 0..<slot.jointCount {
                 pointer[i] = matrix_identity_float4x4
-                if slot.matrixOffset + i < cpuShadowPalette.count {
-                    cpuShadowPalette[slot.matrixOffset + i] = matrix_identity_float4x4
-                }
             }
             return
         }
@@ -298,46 +291,27 @@ public final class VRMSkinningSystem {
         lastUpdatedSkinID = id
         debugFrameCount += 1
 
-        cpuShadowPalette.withUnsafeMutableBufferPointer { shadow in
-            let shadowBase = shadow.baseAddress
-            skin.joints.withUnsafeBufferPointer { joints in
-                skin.inverseBindMatrices.withUnsafeBufferPointer { ibms in
-                    for index in 0..<count {
-                        let skinMatrix = joints[index].worldMatrix * ibms[index]
-                        let diagValid = skinMatrix[0][0].isFinite
-                            && skinMatrix[1][1].isFinite
-                            && skinMatrix[2][2].isFinite
-                            && skinMatrix[3][3].isFinite
-                        let resolved = diagValid ? skinMatrix : matrix_identity_float4x4
-                        pointer[index] = resolved
-                        if let shadowBase, slot.matrixOffset + index < shadow.count {
-                            shadowBase[slot.matrixOffset + index] = resolved
-                        }
-                    }
+        skin.joints.withUnsafeBufferPointer { joints in
+            skin.inverseBindMatrices.withUnsafeBufferPointer { ibms in
+                for index in 0..<count {
+                    let skinMatrix = joints[index].worldMatrix * ibms[index]
+                    let diagValid = skinMatrix[0][0].isFinite
+                        && skinMatrix[1][1].isFinite
+                        && skinMatrix[2][2].isFinite
+                        && skinMatrix[3][3].isFinite
+                    pointer[index] = diagValid ? skinMatrix : matrix_identity_float4x4
                 }
             }
-            if count < slot.jointCount {
-                for index in count..<slot.jointCount {
-                    pointer[index] = matrix_identity_float4x4
-                    if let shadowBase, slot.matrixOffset + index < shadow.count {
-                        shadowBase[slot.matrixOffset + index] = matrix_identity_float4x4
-                    }
-                }
+        }
+        if count < slot.jointCount {
+            for index in count..<slot.jointCount {
+                pointer[index] = matrix_identity_float4x4
             }
         }
     }
 
     internal func skinPaletteVersion(for skin: VRMSkin) -> UInt64 {
         skinSlots[ObjectIdentifier(skin)]?.version ?? 0
-    }
-
-    internal func bumpSkinPaletteVersion(for skin: VRMSkin) {
-        let id = ObjectIdentifier(skin)
-        guard var slot = skinSlots[id] else { return }
-        slot.version &+= 1
-        slot.paletteVersions[paletteSlot] = slot.version
-        slot.latestPaletteSlot = paletteSlot
-        skinSlots[id] = slot
     }
 
     /// Returns the selected frame's palette, or `nil` if setup did not allocate the ring.

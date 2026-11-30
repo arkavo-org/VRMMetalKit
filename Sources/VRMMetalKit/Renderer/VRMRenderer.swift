@@ -2403,6 +2403,17 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
                 performanceTracker?.beginPhase(.springBone)
                 updateSpringBoneForces(deltaTime: clampedDeltaTime)
 
+                // Run GPU physics simulation. In the default (async) path every
+                // substep is encoded into the renderer's shared compute encoder on
+                // its own command buffer, so there are no extra makeCommandBuffer +
+                // commit round trips per frame. `writeBonesToNodes` then consumes the
+                // snapshot the addCompletedHandler populated for the *previous*
+                // frame — a one-frame physics lag during fast head motion (#267).
+                //
+                // When `config.synchronousSpringBone` is set, spring-bone runs in its
+                // own command buffer that we commit and wait on here, so the snapshot
+                // populated by the completion handler is for *this* frame before
+                // writeBonesToNodes consumes it.
                 if let springBoneCompute = springBoneComputeSystem {
                     springBoneCompute.performanceTracker = performanceTracker
                     if config.synchronousSpringBone {
@@ -2421,9 +2432,10 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
                                 frameBufferSlot: currentUniformBufferIndex
                             )
                         }
-                        if !config.skipCPUSpringBoneReadback {
-                            springBoneCompute.writeBonesToNodes(model: model)
-                        }
+                        // `writeBonesToNodes` propagates every mutated chain node and
+                        // its descendants directly, so a second full-skeleton walk over
+                        // untouched bones is redundant.
+                        springBoneCompute.writeBonesToNodes(model: model)
                     }
                     performanceTracker?.recordSleepingBones(springBoneCompute.sleepingBoneCount)
                 }
@@ -2455,22 +2467,6 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
                 }
                 for skin in allSkins {
                     skinningSystem?.updateJointMatrices(for: skin)
-                }
-                if hasActiveSpringBone,
-                   !config.synchronousSpringBone,
-                   let springBoneCompute = springBoneComputeSystem,
-                   let skinSys = skinningSystem {
-                    withActiveComputeEncoder { sharedComputeEncoder in
-                        springBoneCompute.encodeGPUSkinningWriteback(
-                            commandBuffer: commandBuffer,
-                            sharedEncoder: &sharedComputeEncoder,
-                            model: model,
-                            skinningSystem: skinSys,
-                            allSkins: allSkins,
-                            frameBufferSlot: currentUniformBufferIndex,
-                            forceWhenSleeping: config.skipCPUSpringBoneReadback
-                        )
-                    }
                 }
                 performanceTracker?.endPhase(.skinPalette)
                 skinningSystem?.markAllSkinsUpdated(frameNumber: frameCounter)
