@@ -24,7 +24,7 @@ final class APICleanupAndSendableTests: XCTestCase {
     // MARK: - #12: RendererConfig Full Init Parity & Runtime Knobs
 
     func testRendererConfigInitParityCoversAllProperties() {
-        let archiveDir = URL(fileURLWithPath: "/tmp/vrm-archive-test")
+        let archiveDir = FileManager.default.temporaryDirectory.appendingPathComponent("vrm-archive-test")
         let config = RendererConfig(
             strict: .warn,
             colorPixelFormat: .rgba16Float,
