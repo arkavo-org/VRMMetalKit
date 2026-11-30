@@ -5241,7 +5241,9 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
     /// Returns an `MTLRenderPassDescriptor` configured to draw into the renderer's MSAA color texture.
     ///
     /// The descriptor sets `loadAction = .clear` and `storeAction = .multisampleResolve`,
-    /// so Metal automatically resolves to the drawable when the encoder ends.
+    /// so Metal automatically resolves to the drawable when the encoder ends. On Apple
+    /// GPUs the MSAA texture is memoryless: keep `.multisampleResolve` (a store action
+    /// that keeps the samples, such as `.store`, is invalid).
     ///
     /// - Returns: A configured descriptor, or `nil` when MSAA is disabled or the multisample texture has not been allocated.
     public func getMultisampleRenderPassDescriptor() -> MTLRenderPassDescriptor? {
@@ -5261,11 +5263,11 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
         return descriptor
     }
     
-    /// Returns a placeholder `MTLRenderPassDescriptor` for an explicit MSAA resolve pass.
+    /// Returns an empty `MTLRenderPassDescriptor`.
     ///
-    /// Most callers do not need this: when ``getMultisampleRenderPassDescriptor()``
-    /// is used, Metal resolves automatically on encoder end. This method exists
-    /// for hosts that perform a separate blit/resolve pass.
+    /// Resolve happens inside the pass from ``getMultisampleRenderPassDescriptor()``.
+    /// A separate resolve pass cannot read the renderer's MSAA texture, which is
+    /// memoryless on Apple GPUs.
     public func getResolveRenderPassDescriptor() -> MTLRenderPassDescriptor? {
         // For now, return a basic descriptor - actual resolve happens automatically
         // when using .multisampleResolve store action

@@ -2,7 +2,7 @@
 
 This guide covers everything that changes between **1.2.x** and **2.0**: API breaks, behaviour that changes without a compile error, and APIs removed with no replacement. If you are on 1.3.x or 1.4.0, the items marked **[1.3/1.4]** describe a different delta for you than for 1.2.x users; everything else applies to both. If you are on a 2.0 beta, read [Changes since 2.0.0-beta.4](#changes-since-200-beta4) first.
 
-2.0 keeps one rule for performance work: **default output stays correct and, where the tests can check it, byte-identical to 1.x.** Lossy or approximate trade-offs are opt-in. The [Default behaviour changes](#default-behaviour-changes) section lists every place where default output still differs, and why.
+2.0 changes default rendering on purpose in a few places (spec-driven material order, MToon fixes, VRM 0.x thumbs); [Default behaviour changes](#default-behaviour-changes) lists them all. The performance work in the final release follows one rule: **it must not change default output.** Lossy or approximate trade-offs are opt-in, and the golden render tests stay byte-identical to the previous 2.0 beta. The one exception is item 2 in that list.
 
 ## Quick checklist
 
@@ -86,6 +86,7 @@ Most projects hit only these:
 - **Removed from `VRMRenderer`:** `outlineWidth` (use `outlineScale = oldOutlineWidth / 0.02`), `drawOffscreenHeadless` (use `drawOffscreen`; same parameters, callable from any one thread), `disableAutoMaterialOverrides` (inverse of `RendererConfig.legacyMaterialHeuristics`), `animationState` and `disableLegacyAnimation` (use `AnimationPlayer` / `AnimationLayerCompositor`), and the no-op `resetSpringBone()`.
 - **`ResourceIndices.skinDataBuffer` is removed.** New constants: `occlusionTexture = 8`, `finishMapTexture = 9`.
 - **`MToonMaterialUniforms` is 592 bytes** (`MetalSizeConstants.mtoonMaterialSize`). Shaders that mirror the struct must be updated.
+- **The renderer's MSAA color texture is memoryless on Apple GPUs** (it falls back to private storage on Intel Macs and simulators). A pass built from `getMultisampleRenderPassDescriptor()` must keep its `.multisampleResolve` store action; a separate resolve pass cannot read the samples.
 - **Skinning runs once per frame in a compute pass.** Skinned vertices (with morphs applied) are written to a per-frame buffer, and the depth prepass, color pass, outlines and every stereo view read it instead of re-skinning in each vertex stage. Nothing to change in your code; see [Default behaviour changes](#default-behaviour-changes) for the edge-pixel difference this causes.
 - **New: `VRMRenderer.drawComposite(renderers:to:depth:commandBuffer:renderPassDescriptor:)`** draws several avatars in one compute pass plus one render pass. Like `drawOffscreen`, it takes attachments and load/store actions from your descriptor unchanged.
 - **`CrowdFrameStepper.drawComposite`** now renders every avatar in that single pass (1.x used one pass per avatar with `.load`/`.store` between them). It still clears, resolves color into the descriptor's resolve texture when one is set, and discards depth. Avatars are drawn far to near.
@@ -101,10 +102,11 @@ let dancers = try (0..<4).map { _ in try asset.makeInstance() }
 
 for (i, dancer) in dancers.enumerated() {
     // Place and animate instances exactly like a 1.x VRMModel.
-    if let root = dancer.runtimeModel.nodes.first(where: { $0.parent == nil }) {
-        root.translation.x = Float(i) * 1.2
-        root.updateLocalMatrix()
+    let model = dancer.runtimeModel
+    for root in model.nodes where root.parent == nil {
+        root.translation.x += Float(i) * 1.2
     }
+    model.updateNodeTransforms()
 }
 
 // Per frame, with a render pass descriptor you configured (clear, store/resolve):
@@ -165,7 +167,7 @@ All new in 2.0: `VRMCosmeticAsset`, attachments (`VRMModel.attach`, `attachSkinn
 These compile unchanged but behave differently.
 
 1. **Spec-driven rendering.** `RendererConfig.legacyMaterialHeuristics` defaults to `false`: no material-name heuristics for face/eye/body ordering, no forced double-sided faces, no skin MASK→OPAQUE demotion, no non-MToon face white-albedo override. Draw order is OPAQUE, MASK, BLEND+ZWrite, BLEND, with per-view transparent sorting. `RendererConfig(legacyMaterialHeuristics: true)` restores 1.x.
-2. **Skinning in a compute pass** changes a handful of silhouette pixels. The math is the same as the 1.x vertex-stage skinning, but the GPU compiler contracts floating-point operations differently in a compute kernel, so skinned positions can differ in the last bit. On the AvatarSample_U reference render (1024×1024, 4× MSAA) that moves 29 edge pixels; every other pixel is byte-identical to 1.x, and the MToon golden tests are byte-identical.
+2. **Skinning in a compute pass** changes a handful of silhouette pixels. The math is the same as the vertex-stage skinning it replaces, but the GPU compiler contracts floating-point operations differently in a compute kernel, so skinned positions can differ in the last bit. Against the previous 2.0 beta, the AvatarSample_U reference render (1024×1024, 4× MSAA) differs in 29 edge pixels and is otherwise byte-identical; the MToon golden tests are byte-identical.
 3. **ARKit body smoothing works.** In 1.x, `SkeletonFilterManager.updateRotation` fed a constant into the filter, so rotation smoothing switched itself off after about 20 frames. It now filters the quaternion (hemisphere-aligned, renormalized). With `ARKitBodyDriver`'s default rotation EMA (α = 0.2) that adds roughly 4–5 frames of smoothing lag; lower the filter strength in `SkeletonSmoothingConfig` if you relied on unsmoothed tracking.
 4. **`renderer.disableSkinning` and `renderer.disableMorphs` take effect.** Both were declared but never read in 1.x.
 5. **Crowd compositing is one pass, far to near.** `CrowdFrameStepper` used array order with one pass per avatar; overlapping translucent parts of different avatars now blend back to front.
@@ -191,11 +193,23 @@ These compile unchanged but behave differently.
 
 ## Changes since 2.0.0-beta.4
 
-- `VRMAttributeVertex` layout changed (64 bytes; see [Scene types](#scene-types)).
-- `morphPositionsSoA` is block-sparse; `morphNormalsSoA` and `baseNormalsBuffer` are removed; `basePositionsBuffer` aliases `vertexBuffer`; the dense `applyMorphsCompute` overloads are internal.
-- `getOrCreateMorphedPositionBuffer(for:vertexCount:)` gained `frameSlot:`.
+Everything below landed after the `2.0.0-beta.4` tag. Details are in the sections above.
+
+**API cleanup and core types (#501, #503, #504):**
+- `VRMRenderer.config` is immutable; runtime knobs moved onto the renderer; `RendererConfig` gained nine init parameters and is `Sendable` ([Rendering](#rendering)).
+- Removed: `outlineWidth`, `drawOffscreenHeadless`, `animationState`, `disableLegacyAnimation`, `resetSpringBone()`, the `groupIndex` collider API, `PerfectSyncCapability.detectCapabilityOnly`, the no-op `VRMLoadingOptimization` bits, `MorphTargetShader`/`SkinnedShader`, `ResourceIndices.skinDataBuffer`.
+- `VRMModel.load` overloads take a non-optional `options:` and no `limits:` ([Loading](#loading)).
+- `VRMModel.gltf` is optional and released after load; `VRMModel.make(...)`; structural arrays are read-only and edited through `VRMModelEditor` ([Scene types](#scene-types)).
+- Core classes are `final`; `VRMMToonMaterial` is a class; `VRMMaterial.alphaMode` is `VRMAlphaMode`; `zWriteEnabled`/`blendMode` removed ([Materials and MToon](#materials-and-mtoon)).
+- `AnimationLayer` conformers implement `evaluate(into:)` ([Animation](#animation)).
+- `VRMNode.localRotation` removed; `localMatrix`/`worldMatrix` read-only; `VRMPrimitive` GPU buffers read-only; AoS morph buffers removed; CPU morph deltas released after upload.
+- `GLTFDocument` memberwise initializers and direct `GLTFDocumentBuilder`; `VRMTextureLayerStack.encodeApply`/`applyAsync`/`makeTexture(rgba8Data:)`.
+
+**Performance release:**
+- `VRMAttributeVertex` layout changed (64 bytes).
+- `morphPositionsSoA` is block-sparse; `morphNormalsSoA` and `baseNormalsBuffer` are removed; `basePositionsBuffer` aliases `vertexBuffer`; the dense `applyMorphsCompute` overloads are internal; `getOrCreateMorphedPositionBuffer(for:vertexCount:)` gained `frameSlot:`.
 - New: `VRMAsset`, `VRMInstance`, `VRMRenderEngine`, `VRMRenderer.drawComposite`, `ARKitBlendShape`, `VRMVisemeWeights`, `TextureLoader.deduplicationKey`, `BufferLoader.clearAccessorCaches()`, `VRMHumanoidBone.ordinal`.
-- Behaviour: compute pre-skinning, ARKit rotation smoothing, `disableSkinning`/`disableMorphs`, single-pass crowd compositing, parallel mesh loading by default, texture dedupe (items 2–9 above).
+- Behaviour: compute pre-skinning, ARKit rotation smoothing, `disableSkinning`/`disableMorphs`, single-pass crowd compositing, parallel mesh loading by default, texture dedupe, memoryless MSAA (items 2–9 in [Default behaviour changes](#default-behaviour-changes)).
 
 ## Performance
 
