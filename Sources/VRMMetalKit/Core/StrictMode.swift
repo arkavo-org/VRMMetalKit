@@ -272,6 +272,15 @@ public struct RendererConfig: Sendable {
     /// and unmodified authored material properties).
     public var legacyMaterialHeuristics: Bool = false
 
+    /// Performance option: when `true` AND GPU SpringBone skinning writeback is active,
+    /// ``VRMRenderer`` skips updating CPU `VRMNode` rotations/worldMatrices from
+    /// SpringBone snapshots for single-link or root-anchored chains when the host
+    /// does not inspect spring `VRMNode.worldPosition` on the CPU.
+    ///
+    /// Default `false` preserves full CPU `VRMNode.worldPosition` / `rotation`
+    /// synchronization alongside 0-lag GPU skinning writeback.
+    public var skipCPUSpringBoneReadback: Bool = false
+
     /// Whether any opt-in surface extension is enabled, which compiles the
     /// extension code into this renderer's MToon pipelines.
     var surfaceExtensionsEnabled: Bool {
@@ -307,7 +316,8 @@ public struct RendererConfig: Sendable {
         contactShadowScale: Float = 1.15,
         enableSSAO: Bool = false,
         ssaoStrength: Float = 0.6,
-        legacyMaterialHeuristics: Bool = false
+        legacyMaterialHeuristics: Bool = false,
+        skipCPUSpringBoneReadback: Bool = false
     ) {
         self.strict = strict
         self.colorPixelFormat = colorPixelFormat
@@ -337,6 +347,7 @@ public struct RendererConfig: Sendable {
         self.enableSSAO = enableSSAO
         self.ssaoStrength = ssaoStrength
         self.legacyMaterialHeuristics = legacyMaterialHeuristics
+        self.skipCPUSpringBoneReadback = skipCPUSpringBoneReadback
     }
 }
 

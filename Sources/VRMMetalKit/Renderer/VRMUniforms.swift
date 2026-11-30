@@ -124,7 +124,36 @@ struct Uniforms {
 
     var viewportSize: SIMD2<Float> {
         get { SIMD2<Float>(viewportSize_packed.x, viewportSize_packed.y) }
-        set { viewportSize_packed = SIMD4<Float>(newValue.x, newValue.y, 0.0, 0.0) }
+        set {
+            viewportSize_packed.x = newValue.x
+            viewportSize_packed.y = newValue.y
+        }
+    }
+
+    var cameraWorldPosition: SIMD3<Float> {
+        get { SIMD3<Float>(viewportSize_packed.z, viewportSize_packed.w, nearPlane_packed.z) }
+        set {
+            viewportSize_packed.z = newValue.x
+            viewportSize_packed.w = newValue.y
+            nearPlane_packed.z = newValue.z
+            nearPlane_packed.w = 1.0
+        }
+    }
+
+    @inline(__always)
+    static func extractCameraWorldPosition(from viewMatrix: matrix_float4x4) -> SIMD3<Float> {
+        let c0 = SIMD3<Float>(viewMatrix.columns.0.x, viewMatrix.columns.0.y, viewMatrix.columns.0.z)
+        let c1 = SIMD3<Float>(viewMatrix.columns.1.x, viewMatrix.columns.1.y, viewMatrix.columns.1.z)
+        let c2 = SIMD3<Float>(viewMatrix.columns.2.x, viewMatrix.columns.2.y, viewMatrix.columns.2.z)
+        let t  = SIMD3<Float>(viewMatrix.columns.3.x, viewMatrix.columns.3.y, viewMatrix.columns.3.z)
+        if abs(simd_length_squared(c0) - 1.0) < 1e-3 &&
+           abs(simd_length_squared(c1) - 1.0) < 1e-3 &&
+           abs(simd_length_squared(c2) - 1.0) < 1e-3 {
+            let rT = simd_transpose(simd_float3x3(c0, c1, c2))
+            return -(rT * t)
+        }
+        let inv = viewMatrix.inverse
+        return SIMD3<Float>(inv.columns.3.x, inv.columns.3.y, inv.columns.3.z)
     }
 
     var nearPlane: Float {

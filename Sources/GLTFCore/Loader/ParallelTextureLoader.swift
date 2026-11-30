@@ -47,26 +47,20 @@
 /// the returned map is keyed by source texture index. A Metal device is required.
 public final class ParallelTextureLoader: @unchecked Sendable {
     private let device: MTLDevice
-    private let textureLoader: MTKTextureLoader
     private let bufferLoader: BufferLoader
     private let document: GLTFDocument
     private let baseURL: URL?
 
     private let maxConcurrentLoads: Int
 
-    /// When `true`, sRGB color textures are re-encoded as BC7 at load
+    /// When `true`, sRGB color textures are re-encoded as BC7 / ASTC 4x4 at load
     /// (``VRMLoadingOptimization/aggressiveTextureCompression``). Linear
     /// maps are never compressed.
     public var compressColorTextures: Bool = false
 
-    /// Creates a loader bound to a Metal device, parsed document, and buffer loader.
-    ///
-    /// - Parameters:
-    ///   - device: Metal device for `MTLTexture` allocation.
-    ///   - bufferLoader: ``BufferLoader`` used to resolve embedded image bytes.
-    ///   - document: The decoded ``GLTFDocument``.
-    ///   - baseURL: Directory used to resolve relative image URIs. External-file reads outside this directory are rejected.
-    ///   - maxConcurrentLoads: Maximum number of textures decoded and uploaded simultaneously (clamped to `>= 1`).
+    /// Optional decode-time cap on texture width/height (e.g., 1024 or 2048 for iOS memory budgets).
+    public var maxTextureDimension: Int? = nil
+
     public init(
         device: MTLDevice,
         bufferLoader: BufferLoader,
@@ -75,7 +69,6 @@ public final class ParallelTextureLoader: @unchecked Sendable {
         maxConcurrentLoads: Int = 4
     ) {
         self.device = device
-        self.textureLoader = MTKTextureLoader(device: device)
         self.bufferLoader = bufferLoader
         self.document = document
         self.baseURL = baseURL
@@ -174,23 +167,63 @@ public final class ParallelTextureLoader: @unchecked Sendable {
     /// Uses the same bounded rolling window (`maxConcurrentLoads`) as
     /// ``loadTexturesParallel(indices:linearTextureIndices:progressCallback:)``
     /// while preserving strict error semantics matching sequential ``TextureLoader``.
+    private struct DeduplicatedTextureKey: Hashable, Sendable {
+        let sourceIndex: Int
+        let sRGB: Bool
+        let mipmapped: Bool
+        let alphaIsCoverage: Bool
+    }
+
     public func loadTexturesParallelThrowing(
         indices: [Int],
         linearTextureIndices: Set<Int>,
         progressCallback: (@Sendable (Int, Int) -> Void)? = nil
     ) async throws -> [Int: MTLTexture] {
         let totalCount = indices.count
+        guard totalCount > 0 else { return [:] }
+
+        // Deduplicate glTF texture slots that reference the exact same GLTFImage with identical upload flags.
+        var leaderByKey: [DeduplicatedTextureKey: Int] = [:]
+        var followersByLeader: [Int: [Int]] = [:]
+        var uniqueIndices: [Int] = []
+        uniqueIndices.reserveCapacity(totalCount)
+
+        for textureIndex in indices {
+            if let gltfTex = document.textures?[safe: textureIndex],
+               let sourceIndex = gltfTex.source,
+               sourceIndex >= 0 {
+                let sRGB = !linearTextureIndices.contains(textureIndex)
+                let sampler = gltfTex.sampler.flatMap { document.samplers?[safe: $0] }
+                let mipmapped = TextureLoader.samplerRequestsMipmaps(sampler)
+                let alphaIsCoverage = sRGB && TextureLoader.textureAlphaIsCoverage(textureIndex, in: document)
+                let key = DeduplicatedTextureKey(
+                    sourceIndex: sourceIndex,
+                    sRGB: sRGB,
+                    mipmapped: mipmapped,
+                    alphaIsCoverage: alphaIsCoverage
+                )
+                if let existingLeader = leaderByKey[key] {
+                    followersByLeader[existingLeader, default: []].append(textureIndex)
+                    continue
+                }
+                leaderByKey[key] = textureIndex
+            }
+            uniqueIndices.append(textureIndex)
+        }
+
+        let uniqueCount = uniqueIndices.count
         var results: [Int: MTLTexture] = [:]
-        var loaded = 0
+        results.reserveCapacity(totalCount)
+        var completedTotal = 0
         let concurrencyLimit = max(1, maxConcurrentLoads)
 
         try await withThrowingTaskGroup(of: (Int, MTLTexture?).self) { group in
             let reporter = CoalescedProgressReporter(total: totalCount, callback: progressCallback)
             var nextIndex = 0
 
-            while nextIndex < min(concurrencyLimit, totalCount) {
+            while nextIndex < min(concurrencyLimit, uniqueCount) {
                 try Task.checkCancellation()
-                let textureIndex = indices[nextIndex]
+                let textureIndex = uniqueIndices[nextIndex]
                 nextIndex += 1
                 let isLinear = linearTextureIndices.contains(textureIndex)
                 group.addTask { [weak self] in
@@ -201,15 +234,19 @@ public final class ParallelTextureLoader: @unchecked Sendable {
             }
 
             for try await (index, texture) in group {
-                loaded += 1
+                let followers = followersByLeader[index] ?? []
+                completedTotal += 1 + followers.count
                 if let texture {
                     results[index] = texture
+                    for follower in followers {
+                        results[follower] = texture
+                    }
                 }
-                await reporter.reportIfNeeded(completed: loaded)
+                await reporter.reportIfNeeded(completed: completedTotal)
 
-                if nextIndex < totalCount {
+                if nextIndex < uniqueCount {
                     try Task.checkCancellation()
-                    let textureIndex = indices[nextIndex]
+                    let textureIndex = uniqueIndices[nextIndex]
                     nextIndex += 1
                     let isLinear = linearTextureIndices.contains(textureIndex)
                     group.addTask { [weak self] in
@@ -341,7 +378,7 @@ public final class ParallelTextureLoader: @unchecked Sendable {
     }
     
     private func createTexture(from imageData: Data, textureIndex: Int, sRGB: Bool, mipmapped: Bool, alphaIsCoverage: Bool) async throws -> MTLTexture? {
-        guard let cgImage = TextureUploader.decodeImage(from: imageData) else {
+        guard let cgImage = TextureUploader.decodeImage(from: imageData, maxDimension: maxTextureDimension) else {
             throw GLTFError.invalidImageData(
                 textureIndex: textureIndex,
                 reason: "Failed to decode image data",

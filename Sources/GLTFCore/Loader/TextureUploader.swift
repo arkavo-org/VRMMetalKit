@@ -124,62 +124,52 @@ public enum TextureUploader {
     /// ImageIO worker with no QoS class (a priority inversion the Thread
     /// Performance Checker flags). Decoding here keeps the work on the
     /// caller's thread at the caller's QoS.
-    static func decodeImage(from data: Data) -> CGImage? {
+    static func decodeImage(from data: Data, maxDimension: Int? = nil) -> CGImage? {
         guard let imageSource = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+        if let maxDim = maxDimension, maxDim > 0 {
+            let thumbOptions: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceShouldCacheImmediately: true,
+                kCGImageSourceThumbnailMaxPixelSize: maxDim
+            ]
+            if let thumb = CGImageSourceCreateThumbnailAtIndex(imageSource, 0, thumbOptions as CFDictionary) {
+                return thumb
+            }
+        }
         let options = [kCGImageSourceShouldCacheImmediately: true] as CFDictionary
         return CGImageSourceCreateImageAtIndex(imageSource, 0, options)
     }
 
-    /// Decodes `cgImage` and uploads it as a straight-alpha texture.
-    ///
-    /// - Parameters:
-    ///   - cgImage: Decoded image, typically from `CGImageSource`.
-    ///   - pixelFormat: `.rgba8Unorm` or `.rgba8Unorm_srgb`.
-    ///   - device: Device to allocate on.
-    ///   - mipmapped: Build a full mip chain (the glTF sampler's call — see
-    ///     ``TextureLoader/samplerRequestsMipmaps(_:)``). Level 0 stores the
-    ///     decoded bytes either way; see ``TextureMipUploader`` for how the
-    ///     chain keeps straight alpha without transparent-texel bleed.
-    ///   - alphaIsCoverage: When building a chain, weight RGB by alpha
-    ///     (base color of a MASK/BLEND material — see
-    ///     ``TextureLoader/textureAlphaIsCoverage(_:in:)``); otherwise
-    ///     every channel filters independently. Ignored without a chain.
-    ///   - blockCompress: When `true` and the device can sample BC,
-    ///     re-encode the uploaded RGBA8 as BC7 (issue #359). Linear
-    ///     callers should leave this off.
-    /// - Returns: A texture holding the straight-alpha image, or `nil` if
-    ///   both the straight decode and the premultiplied fallback fail.
     static func makeTexture(cgImage: CGImage,
                             pixelFormat: MTLPixelFormat,
                             device: MTLDevice,
                             mipmapped: Bool = false,
                             alphaIsCoverage: Bool = false,
                             blockCompress: Bool = false) -> MTLTexture? {
-        let texture: MTLTexture?
         if let decoded = makeTextureFromStraightDecode(cgImage: cgImage,
                                                        pixelFormat: pixelFormat,
                                                        device: device,
                                                        mipmapped: mipmapped,
-                                                       alphaIsCoverage: alphaIsCoverage) {
-            texture = decoded
-        } else {
-            vrmLog("[TextureUploader] Straight decode unavailable for this image; falling back to premultiplied context")
-            texture = makeTextureFromPremultipliedContext(cgImage: cgImage,
-                                                          pixelFormat: pixelFormat,
-                                                          device: device,
-                                                          mipmapped: mipmapped,
-                                                          alphaIsCoverage: alphaIsCoverage)
+                                                       alphaIsCoverage: alphaIsCoverage,
+                                                       blockCompress: blockCompress) {
+            return decoded
         }
-        return finalize(texture, blockCompress: blockCompress, device: device)
+        vrmLog("[TextureUploader] Straight decode unavailable for this image; falling back to premultiplied context")
+        let fallback = makeTextureFromPremultipliedContext(cgImage: cgImage,
+                                                           pixelFormat: pixelFormat,
+                                                           device: device,
+                                                           mipmapped: mipmapped,
+                                                           alphaIsCoverage: alphaIsCoverage)
+        return finalize(fallback, blockCompress: blockCompress, device: device)
     }
 
-    /// Decodes directly into unpremultiplied RGBA8888, so the stored bytes
-    /// are the bytes the source image holds.
     private static func makeTextureFromStraightDecode(cgImage: CGImage,
                                                       pixelFormat: MTLPixelFormat,
                                                       device: MTLDevice,
                                                       mipmapped: Bool,
-                                                      alphaIsCoverage: Bool) -> MTLTexture? {
+                                                      alphaIsCoverage: Bool,
+                                                      blockCompress: Bool) -> MTLTexture? {
         guard var format = vImage_CGImageFormat(
             bitsPerComponent: 8,
             bitsPerPixel: 32,
@@ -195,14 +185,27 @@ public enum TextureUploader {
         guard status == kvImageNoError, let data = buffer.data else { return nil }
         defer { free(data) }
 
-        return upload(straightBytes: data,
-                      width: Int(buffer.width),
-                      height: Int(buffer.height),
-                      bytesPerRow: buffer.rowBytes,
-                      pixelFormat: pixelFormat,
-                      device: device,
-                      mipmapped: mipmapped,
-                      alphaIsCoverage: alphaIsCoverage)
+        if blockCompress && !mipmapped,
+           let direct = TextureBlockCompressor.makeCompressedSingleLevelTexture(
+               straightBytes: data,
+               width: Int(buffer.width),
+               height: Int(buffer.height),
+               bytesPerRow: buffer.rowBytes,
+               pixelFormat: pixelFormat,
+               device: device
+           ) {
+            return direct
+        }
+
+        let uploaded = upload(straightBytes: data,
+                              width: Int(buffer.width),
+                              height: Int(buffer.height),
+                              bytesPerRow: buffer.rowBytes,
+                              pixelFormat: pixelFormat,
+                              device: device,
+                              mipmapped: mipmapped,
+                              alphaIsCoverage: alphaIsCoverage)
+        return finalize(uploaded, blockCompress: blockCompress, device: device)
     }
 
     /// Draws into a premultiplied bitmap context and unpremultiplies, for

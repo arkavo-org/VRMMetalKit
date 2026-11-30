@@ -236,7 +236,8 @@ public struct VRMLoadingOptimization: OptionSet, Sendable {
     /// while preserving strict error propagation.
     public static let `default`: VRMLoadingOptimization = [
         .skipVerboseLogging,
-        .parallelTextureLoading
+        .parallelTextureLoading,
+        .parallelMeshLoading
     ]
 
     /// Most aggressive optimization preset. Trades some image quality for shortest load time.
@@ -340,20 +341,10 @@ public struct VRMLoadingOptions: Sendable {
     /// Set to `true` when downstream code needs to inspect the raw parsed glTF document.
     public let retainGLTFDocument: Bool
 
-    /// Creates loading options.
-    ///
-    /// - Parameters:
-    ///   - progressCallback: Called periodically with loading progress. Runs on MainActor.
-    ///   - progressUpdateInterval: Minimum seconds between progress updates (default: 0.1).
-    ///   - enableCancellation: Whether to check for Task cancellation at phase
-    ///     boundaries (default: true). Primitive decodes throw
-    ///     `CancellationError` regardless of this flag.
-    ///   - optimizations: Performance optimizations to apply (default: .default).
-    ///   - augmentSpringBoneColliders: Synthesize bone-derived colliders additive to authored ones (default: true).
-    ///   - limits: Configurable memory and structural quotas enforced during load (default: `.default`).
-    ///   - preloadedTextures: Optional in-memory texture overrides keyed by glTF texture index (default: empty).
-    ///   - retainCPUMorphDeltas: Keep CPU morph-delta arrays after GPU SoA upload (default: false).
-    ///   - retainGLTFDocument: Keep the parsed `GLTFDocument` AST on `VRMModel.gltf` after load (default: false).
+    /// Optional decode-time cap on texture width and height in pixels (e.g., `1024` or `2048` on iOS).
+    /// `nil` (the default) decodes textures at their authored resolution for exact fidelity.
+    public let maxTextureDimension: Int?
+
     public init(
         progressCallback: (@Sendable (VRMLoadingProgress) -> Void)? = nil,
         progressUpdateInterval: TimeInterval = 0.1,
@@ -363,7 +354,8 @@ public struct VRMLoadingOptions: Sendable {
         limits: VRMLoaderLimits = .default,
         preloadedTextures: [Int: VRMPreloadedTexture] = [:],
         retainCPUMorphDeltas: Bool = false,
-        retainGLTFDocument: Bool = false
+        retainGLTFDocument: Bool = false,
+        maxTextureDimension: Int? = nil
     ) {
         self.progressCallback = progressCallback
         self.progressUpdateInterval = progressUpdateInterval
@@ -374,6 +366,7 @@ public struct VRMLoadingOptions: Sendable {
         self.preloadedTextures = preloadedTextures
         self.retainCPUMorphDeltas = retainCPUMorphDeltas
         self.retainGLTFDocument = retainGLTFDocument
+        self.maxTextureDimension = maxTextureDimension
     }
     
     /// Default options: no progress callback, cancellation enabled, ``VRMLoadingOptimization/default`` optimizations.

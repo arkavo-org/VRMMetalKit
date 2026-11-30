@@ -556,8 +556,6 @@ public final class VRMLookAtController {
             node.updateLocalMatrix()
             node.updateWorldTransform()
         }
-
-        model.updateNodeTransforms()
     }
 
     // MARK: - Expression Application

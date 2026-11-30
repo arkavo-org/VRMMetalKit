@@ -69,8 +69,7 @@ extension VRMRenderer: MTKViewDelegate {
             commandBuffer.present(drawable)
         }
 
-        // Add comprehensive error handler for debugging
-        commandBuffer.addCompletedHandler { [weak self] cb in
+        commandBuffer.addCompletedHandler { cb in
             if cb.status == .error {
                 vrmLog("[VRMRenderer] ❌ METAL ERROR: Command buffer failed!")
                 if let error = cb.error {
@@ -83,31 +82,6 @@ extension VRMRenderer: MTKViewDelegate {
                         }
                     }
                     #endif
-                }
-                // Log additional debug info
-                if let model = self?.model {
-                    var totalPrimitives = 0
-                    var maxMorphs = 0
-                    for mesh in model.meshes {
-                        totalPrimitives += mesh.primitives.count
-                        for prim in mesh.primitives {
-                            maxMorphs = max(maxMorphs, prim.morphTargets.count)
-                        }
-                    }
-                    vrmLog("[VRMRenderer] ❌ Model stats: \(totalPrimitives) primitives, max \(maxMorphs) morphs per primitive")
-                }
-            } else if cb.status == .completed {
-                // Success - log occasionally for complex models
-                if let frameCounter = self?.frameCounter, frameCounter % 300 == 0 {
-                    if let model = self?.model {
-                        var totalPrimitives = 0
-                        for mesh in model.meshes {
-                            totalPrimitives += mesh.primitives.count
-                        }
-                        if totalPrimitives > 50 {
-                            vrmLog("[VRMRenderer] ✅ Frame \(frameCounter): Successfully rendered \(totalPrimitives) primitives")
-                        }
-                    }
                 }
             }
         }

@@ -135,6 +135,15 @@ public final class BufferLoader: @unchecked Sendable {
         self.preloadedData = data
     }
 
+    /// Releases memoized decoded accessor arrays once mesh and skin construction finishes,
+    /// lowering peak resident memory before physics collider fitting and GPU post-processing.
+    public func clearAccessorCaches() {
+        accessorCacheLock.lock()
+        floatAccessorCache.removeAll(keepingCapacity: false)
+        uint32AccessorCache.removeAll(keepingCapacity: false)
+        accessorCacheLock.unlock()
+    }
+
     // MARK: - Accessor Loading
 
     /// Decodes a glTF accessor into a flat array of `T` scalars, applying any sparse overrides.

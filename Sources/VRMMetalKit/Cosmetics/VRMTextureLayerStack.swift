@@ -14,6 +14,7 @@
 // limitations under the License.
 //
 
+import Accelerate
 import Foundation
 import CoreGraphics
 import ImageIO
@@ -167,14 +168,42 @@ private struct CosmeticLayerParamsCPU {
     var rectSize: SIMD2<Float>
     var uvOffset: SIMD2<Float>
     var uvScale: SIMD2<Float>
-    var uvRotation: Float
+    var cosNegRot: Float
     var opacity: Float
     var blendMode: UInt32
     var decodeLayerSRGB: UInt32
     var finishMetallic: Float
     var finishRoughness: Float
     var hasFinish: UInt32
+    var sinNegRot: Float
+
+    static let empty = CosmeticLayerParamsCPU(
+        tint: .zero,
+        rectMin: .zero,
+        rectSize: .zero,
+        uvOffset: .zero,
+        uvScale: SIMD2<Float>(1, 1),
+        cosNegRot: 1,
+        opacity: 0,
+        blendMode: 0,
+        decodeLayerSRGB: 0,
+        finishMetallic: 0,
+        finishRoughness: 1,
+        hasFinish: 0,
+        sinNegRot: 0
+    )
+}
+
+private struct CosmeticFusedStackParamsCPU {
+    var base: CosmeticBaseCopyParamsCPU
+    var layerCount: UInt32
+    var encodeSRGB: UInt32
     var pad0: UInt32 = 0
+    var pad1: UInt32 = 0
+    var layer0: CosmeticLayerParamsCPU = .empty
+    var layer1: CosmeticLayerParamsCPU = .empty
+    var layer2: CosmeticLayerParamsCPU = .empty
+    var layer3: CosmeticLayerParamsCPU = .empty
 }
 
 private struct CosmeticFinalizeParamsCPU {
@@ -214,6 +243,7 @@ public final class VRMTextureLayerStack: @unchecked Sendable {
     private let compositeLayerPipeline: MTLComputePipelineState
     private let compositeFinishPipeline: MTLComputePipelineState
     private let finalizeOutputPipeline: MTLComputePipelineState
+    private let fusedColorStackPipeline: MTLComputePipelineState?
     private let defaultCommandQueue: MTLCommandQueue?
 
     // Working float16 linear ping-pong canvases + per-target triple-buffered mipmapped output rings
@@ -296,6 +326,7 @@ public final class VRMTextureLayerStack: @unchecked Sendable {
         self.compositeLayerPipeline = try makePipeline("cosmetic_composite_layer")
         self.compositeFinishPipeline = try makePipeline("cosmetic_composite_finish")
         self.finalizeOutputPipeline = try makePipeline("cosmetic_finalize_output")
+        self.fusedColorStackPipeline = try? makePipeline("cosmetic_fused_color_stack")
     }
 
     // MARK: - Zero-Disk In-Memory Image Decoding (TDF-Ready)
@@ -345,17 +376,16 @@ public final class VRMTextureLayerStack: @unchecked Sendable {
             throw VRMCosmeticError.imageDecodingFailed(context: "CGContext rasterization failed for \(label ?? "layer")")
         }
 
-        // Unpremultiply RGB so alpha blending in CosmeticComposite.metal sees straight alpha.
-        let pixelCount = width * height
-        for i in 0..<pixelCount {
-            let base = i * 4
-            let a = rgba[base + 3]
-            if a > 0 && a < 255 {
-                let inv = 255.0 / Float(a)
-                rgba[base]     = UInt8(min(255, Int((Float(rgba[base]) * inv).rounded())))
-                rgba[base + 1] = UInt8(min(255, Int((Float(rgba[base + 1]) * inv).rounded())))
-                rgba[base + 2] = UInt8(min(255, Int((Float(rgba[base + 2]) * inv).rounded())))
-            }
+        // Unpremultiply RGB via Accelerate vImage SIMD so alpha blending sees straight alpha.
+        rgba.withUnsafeMutableBytes { ptr in
+            guard let baseAddress = ptr.baseAddress else { return }
+            var buf = vImage_Buffer(
+                data: baseAddress,
+                height: vImagePixelCount(height),
+                width: vImagePixelCount(width),
+                rowBytes: bytesPerRow
+            )
+            _ = vImageUnpremultiplyData_RGBA8888(&buf, &buf, vImage_Flags(kvImageNoFlags))
         }
 
         let pixelFormat: MTLPixelFormat = sRGB ? .rgba8Unorm_srgb : .rgba8Unorm
@@ -524,13 +554,9 @@ public final class VRMTextureLayerStack: @unchecked Sendable {
             throw VRMCosmeticError.invalidCanvasSize(width: resolvedWidth, height: resolvedHeight)
         }
 
-        let workingCanvases: (a: MTLTexture, b: MTLTexture)
-        if useDedicatedCanvases {
-            workingCanvases = try makeWorkingCanvases(width: resolvedWidth, height: resolvedHeight)
-        } else {
-            try ensureWorkingCanvases(width: resolvedWidth, height: resolvedHeight)
-            workingCanvases = (canvasA!, canvasB!)
-        }
+        let hasFinishLayers = visibleLayers.contains { $0.finish != nil }
+        let canFuseColorStack = visibleLayers.count <= 4 && fusedColorStackPipeline != nil
+
         let outTexture = try acquireOutputTexture(
             width: resolvedWidth,
             height: resolvedHeight,
@@ -551,42 +577,80 @@ public final class VRMTextureLayerStack: @unchecked Sendable {
         }
         encoder.label = "VRM Cosmetic Composite"
 
-        // --- Color pass ---
-        var src = workingCanvases.a
-        var dst = workingCanvases.b
-
-        var copyParams = CosmeticBaseCopyParamsCPU(
+        let copyParams = CosmeticBaseCopyParamsCPU(
             solidColor: solidBaseColor,
             baseMultiplier: SIMD4<Float>(1, 1, 1, 1),
             hasBaseTexture: baseTexture != nil ? 1 : 0,
             decodeBaseSRGB: 0
         )
-        encoder.setComputePipelineState(copyBasePipeline)
-        encoder.setTexture(baseTexture ?? dummy, index: 0)
-        encoder.setTexture(src, index: 1)
-        encoder.setBytes(&copyParams, length: MemoryLayout<CosmeticBaseCopyParamsCPU>.stride, index: 0)
-        dispatch2D(encoder: encoder, pipeline: copyBasePipeline, width: resolvedWidth, height: resolvedHeight)
 
-        for layer in visibleLayers {
-            var layerParams = makeLayerParams(for: layer)
-            encoder.setComputePipelineState(compositeLayerPipeline)
-            encoder.setTexture(src, index: 0)
-            encoder.setTexture(layer.texture, index: 1)
-            encoder.setTexture(dst, index: 2)
-            encoder.setBytes(&layerParams, length: MemoryLayout<CosmeticLayerParamsCPU>.stride, index: 0)
-            dispatch2D(encoder: encoder, pipeline: compositeLayerPipeline, width: resolvedWidth, height: resolvedHeight)
-            swap(&src, &dst)
+        var workingCanvases: (a: MTLTexture, b: MTLTexture)? = nil
+        func getWorkingCanvases() throws -> (a: MTLTexture, b: MTLTexture) {
+            if let existing = workingCanvases { return existing }
+            let resolved: (a: MTLTexture, b: MTLTexture)
+            if useDedicatedCanvases {
+                resolved = try makeWorkingCanvases(width: resolvedWidth, height: resolvedHeight)
+            } else {
+                try ensureWorkingCanvases(width: resolvedWidth, height: resolvedHeight)
+                resolved = (canvasA!, canvasB!)
+            }
+            workingCanvases = resolved
+            return resolved
         }
 
-        var finalizeColor = CosmeticFinalizeParamsCPU(encodeSRGB: sRGB ? 1 : 0)
-        encoder.setComputePipelineState(finalizeOutputPipeline)
-        encoder.setTexture(src, index: 0)
-        encoder.setTexture(outWriteView, index: 1)
-        encoder.setBytes(&finalizeColor, length: MemoryLayout<CosmeticFinalizeParamsCPU>.stride, index: 0)
-        dispatch2D(encoder: encoder, pipeline: finalizeOutputPipeline, width: resolvedWidth, height: resolvedHeight)
+        // --- Color pass ---
+        if canFuseColorStack, let fusedPipeline = fusedColorStackPipeline {
+            var fusedParams = CosmeticFusedStackParamsCPU(
+                base: copyParams,
+                layerCount: UInt32(visibleLayers.count),
+                encodeSRGB: sRGB ? 1 : 0
+            )
+            if visibleLayers.count > 0 { fusedParams.layer0 = makeLayerParams(for: visibleLayers[0]) }
+            if visibleLayers.count > 1 { fusedParams.layer1 = makeLayerParams(for: visibleLayers[1]) }
+            if visibleLayers.count > 2 { fusedParams.layer2 = makeLayerParams(for: visibleLayers[2]) }
+            if visibleLayers.count > 3 { fusedParams.layer3 = makeLayerParams(for: visibleLayers[3]) }
+
+            encoder.setComputePipelineState(fusedPipeline)
+            encoder.setTexture(baseTexture ?? dummy, index: 0)
+            encoder.setTexture(visibleLayers.count > 0 ? visibleLayers[0].texture : dummy, index: 1)
+            encoder.setTexture(visibleLayers.count > 1 ? visibleLayers[1].texture : dummy, index: 2)
+            encoder.setTexture(visibleLayers.count > 2 ? visibleLayers[2].texture : dummy, index: 3)
+            encoder.setTexture(visibleLayers.count > 3 ? visibleLayers[3].texture : dummy, index: 4)
+            encoder.setTexture(outWriteView, index: 5)
+            encoder.setBytes(&fusedParams, length: MemoryLayout<CosmeticFusedStackParamsCPU>.stride, index: 0)
+            dispatch2D(encoder: encoder, pipeline: fusedPipeline, width: resolvedWidth, height: resolvedHeight)
+        } else {
+            let canvases = try getWorkingCanvases()
+            var src = canvases.a
+            var dst = canvases.b
+            var mutableCopy = copyParams
+
+            encoder.setComputePipelineState(copyBasePipeline)
+            encoder.setTexture(baseTexture ?? dummy, index: 0)
+            encoder.setTexture(src, index: 1)
+            encoder.setBytes(&mutableCopy, length: MemoryLayout<CosmeticBaseCopyParamsCPU>.stride, index: 0)
+            dispatch2D(encoder: encoder, pipeline: copyBasePipeline, width: resolvedWidth, height: resolvedHeight)
+
+            for layer in visibleLayers {
+                var layerParams = makeLayerParams(for: layer)
+                encoder.setComputePipelineState(compositeLayerPipeline)
+                encoder.setTexture(src, index: 0)
+                encoder.setTexture(layer.texture, index: 1)
+                encoder.setTexture(dst, index: 2)
+                encoder.setBytes(&layerParams, length: MemoryLayout<CosmeticLayerParamsCPU>.stride, index: 0)
+                dispatch2D(encoder: encoder, pipeline: compositeLayerPipeline, width: resolvedWidth, height: resolvedHeight)
+                swap(&src, &dst)
+            }
+
+            var finalizeColor = CosmeticFinalizeParamsCPU(encodeSRGB: sRGB ? 1 : 0)
+            encoder.setComputePipelineState(finalizeOutputPipeline)
+            encoder.setTexture(src, index: 0)
+            encoder.setTexture(outWriteView, index: 1)
+            encoder.setBytes(&finalizeColor, length: MemoryLayout<CosmeticFinalizeParamsCPU>.stride, index: 0)
+            dispatch2D(encoder: encoder, pipeline: finalizeOutputPipeline, width: resolvedWidth, height: resolvedHeight)
+        }
 
         // --- Optional per-pixel finish pass (G=roughness, B=metallic) ---
-        let hasFinishLayers = visibleLayers.contains { $0.finish != nil }
         var finishTexture: MTLTexture? = nil
 
         if hasFinishLayers {
@@ -595,8 +659,9 @@ public final class VRMTextureLayerStack: @unchecked Sendable {
                 height: resolvedHeight,
                 bindingKey: bindingKey
             )
-            src = workingCanvases.a
-            dst = workingCanvases.b
+            let canvases = try getWorkingCanvases()
+            var src = canvases.a
+            var dst = canvases.b
 
             let solidRoughness = max(0, min(1, baseFinishRoughnessFactor ?? 1.0))
             let solidMetallic = max(0, min(1, baseFinishMetallicFactor ?? 0.0))
@@ -1105,19 +1170,21 @@ public final class VRMTextureLayerStack: @unchecked Sendable {
         } else {
             rect = .full
         }
+        let negRot = -layer.uvRotation
         return CosmeticLayerParamsCPU(
             tint: layer.tint,
             rectMin: rect.origin,
             rectSize: rect.size,
             uvOffset: layer.uvOffset,
             uvScale: layer.uvScale,
-            uvRotation: layer.uvRotation,
+            cosNegRot: cos(negRot),
             opacity: max(0, min(1, layer.opacity)),
             blendMode: layer.blendMode.rawValue,
             decodeLayerSRGB: 0,
             finishMetallic: layer.finish?.metallic ?? 0,
             finishRoughness: layer.finish?.roughness ?? 1,
-            hasFinish: layer.finish != nil ? 1 : 0
+            hasFinish: layer.finish != nil ? 1 : 0,
+            sinNegRot: sin(negRot)
         )
     }
 

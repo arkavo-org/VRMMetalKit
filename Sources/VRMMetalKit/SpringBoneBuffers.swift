@@ -72,6 +72,8 @@ public final class SpringBoneBuffers: @unchecked Sendable {
     /// removes both (VMK#396) — the same treatment `animatedRootPositions`
     /// already had from #278.
     static let substepSlots = VRMConstants.Physics.maxSubstepsPerFrame
+    static let maxBufferedFrames = VRMConstants.Rendering.maxBufferedFrames
+    static let totalDynamicSlots = substepSlots * maxBufferedFrames
 
     /// `constant`-address-space bindings require 256-byte aligned offsets.
     private static let bufferOffsetAlignment = 256
@@ -85,6 +87,7 @@ public final class SpringBoneBuffers: @unchecked Sendable {
     private(set) var bindDirectionsStride: Int = 0
     private(set) var sphereColliderStride: Int = 0
     private(set) var capsuleColliderStride: Int = 0
+    private(set) var planeColliderStride: Int = 0
 
     var numBones: Int = 0
     var numSpheres: Int = 0
@@ -158,29 +161,30 @@ public final class SpringBoneBuffers: @unchecked Sendable {
         }
         restLengths = device.makeBuffer(length: restLengthSize, options: [.storageModeShared])
         restLengths?.label = "SpringBone RestLengths"
-        // One slot per substep for the three host-rewritten regions (VMK#396).
         bindDirectionsStride = bonePosSize > 0 ? Self.alignedStride(bonePosSize) : 0
         sphereColliderStride = sphereColliderSize > 0 ? Self.alignedStride(sphereColliderSize) : 0
         capsuleColliderStride = capsuleColliderSize > 0 ? Self.alignedStride(capsuleColliderSize) : 0
+        planeColliderStride = planeColliderSize > 0 ? Self.alignedStride(planeColliderSize) : 0
 
-        bindDirections = device.makeBuffer(length: max(bindDirectionsStride * Self.substepSlots, 1),
-                                           options: [.storageModeShared])  // SIMD3<Float> per bone, per substep
+        bindDirections = device.makeBuffer(length: max(bindDirectionsStride * Self.totalDynamicSlots, 1),
+                                           options: [.storageModeShared])
         bindDirections?.label = "SpringBone BindDirections"
 
         if sphereCapacity > 0 {
-            sphereColliders = device.makeBuffer(length: sphereColliderStride * Self.substepSlots,
+            sphereColliders = device.makeBuffer(length: sphereColliderStride * Self.totalDynamicSlots,
                                                 options: [.storageModeShared])
             sphereColliders?.label = "SpringBone SphereColliders"
         }
 
         if capsuleCapacity > 0 {
-            capsuleColliders = device.makeBuffer(length: capsuleColliderStride * Self.substepSlots,
+            capsuleColliders = device.makeBuffer(length: capsuleColliderStride * Self.totalDynamicSlots,
                                                  options: [.storageModeShared])
             capsuleColliders?.label = "SpringBone CapsuleColliders"
         }
 
         if numPlanes > 0 {
-            planeColliders = device.makeBuffer(length: planeColliderSize, options: [.storageModeShared])
+            planeColliders = device.makeBuffer(length: planeColliderStride * Self.totalDynamicSlots,
+                                               options: [.storageModeShared])
             planeColliders?.label = "SpringBone PlaneColliders"
         }
     }
@@ -256,7 +260,7 @@ public final class SpringBoneBuffers: @unchecked Sendable {
         // Not a per-substep write, so it must land in every substep slot —
         // otherwise substeps past the first read whatever the previous frame
         // left there (VMK#396).
-        for slot in 0..<Self.substepSlots {
+        for slot in 0..<Self.totalDynamicSlots {
             let ptr = base.advanced(by: slot * bindDirectionsStride)
                 .bindMemory(to: SIMD3<Float>.self, capacity: numBones)
             for i in 0..<numBones { ptr[i] = validated[i] }
@@ -271,7 +275,7 @@ public final class SpringBoneBuffers: @unchecked Sendable {
 
         if let buffer = sphereColliders, numSpheres > 0 {
             let bytes = MemoryLayout<SphereCollider>.stride * numSpheres
-            for slot in 0..<Self.substepSlots {
+            for slot in 0..<Self.totalDynamicSlots {
                 buffer.contents().advanced(by: slot * sphereColliderStride)
                     .copyMemory(from: colliders, byteCount: bytes)
             }
@@ -286,7 +290,7 @@ public final class SpringBoneBuffers: @unchecked Sendable {
 
         if let buffer = capsuleColliders, numCapsules > 0 {
             let bytes = MemoryLayout<CapsuleCollider>.stride * numCapsules
-            for slot in 0..<Self.substepSlots {
+            for slot in 0..<Self.totalDynamicSlots {
                 buffer.contents().advanced(by: slot * capsuleColliderStride)
                     .copyMemory(from: colliders, byteCount: bytes)
             }
@@ -300,7 +304,11 @@ public final class SpringBoneBuffers: @unchecked Sendable {
         }
 
         if let buffer = planeColliders, numPlanes > 0 {
-            buffer.contents().copyMemory(from: colliders, byteCount: MemoryLayout<PlaneCollider>.stride * numPlanes)
+            let bytes = MemoryLayout<PlaneCollider>.stride * numPlanes
+            for slot in 0..<Self.totalDynamicSlots {
+                buffer.contents().advanced(by: slot * planeColliderStride)
+                    .copyMemory(from: colliders, byteCount: bytes)
+            }
         }
     }
 
@@ -309,21 +317,26 @@ public final class SpringBoneBuffers: @unchecked Sendable {
     public func setPlaneColliders(_ colliders: [PlaneCollider]) {
         let newCount = colliders.count
 
-        // Reallocate buffer if count changed
         if newCount != numPlanes {
             numPlanes = newCount
             if newCount > 0 {
-                let size = MemoryLayout<PlaneCollider>.stride * newCount
-                planeColliders = device.makeBuffer(length: size, options: [.storageModeShared])
+                let rawSize = MemoryLayout<PlaneCollider>.stride * newCount
+                planeColliderStride = Self.alignedStride(rawSize)
+                planeColliders = device.makeBuffer(length: planeColliderStride * Self.totalDynamicSlots,
+                                                   options: [.storageModeShared])
                 planeColliders?.label = "SpringBone PlaneColliders (dynamic)"
             } else {
+                planeColliderStride = 0
                 planeColliders = nil
             }
         }
 
-        // Copy data to buffer
         guard newCount > 0, let buffer = planeColliders else { return }
-        buffer.contents().copyMemory(from: colliders, byteCount: MemoryLayout<PlaneCollider>.stride * newCount)
+        let bytes = MemoryLayout<PlaneCollider>.stride * newCount
+        for slot in 0..<Self.totalDynamicSlots {
+            buffer.contents().advanced(by: slot * planeColliderStride)
+                .copyMemory(from: colliders, byteCount: bytes)
+        }
     }
 
     func getCurrentPositions() -> [SIMD3<Float>] {

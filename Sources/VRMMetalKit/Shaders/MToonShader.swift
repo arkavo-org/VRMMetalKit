@@ -204,7 +204,13 @@ public struct MToonMaterialUniforms: Sendable {
     /// `KHR_texture_transform` offset, Y component.
     public var textureTransformOffsetY: Float = 0.0
     /// `KHR_texture_transform` rotation in radians.
-    public var textureTransformRotation: Float = 0.0
+    public var textureTransformRotation: Float = 0.0 {
+        didSet {
+            baseColorCos = cos(textureTransformRotation)
+            baseColorSin = sin(textureTransformRotation)
+            baseColorTrigValid = 1.0
+        }
+    }
     /// `KHR_texture_transform` scale, X component.
     public var textureTransformScaleX: Float = 1.0
 
@@ -245,9 +251,9 @@ public struct MToonMaterialUniforms: Sendable {
     /// authored width only; the renderer sets it from
     /// ``VRMRenderer/outlineMinimumPixels``.
     public var outlineMinPixels: Float = 0.0
-    var _extensionPad1: Float = 0.0
-    var _extensionPad2: Float = 0.0
-    var _extensionPad3: Float = 0.0
+    var baseColorCos: Float = 1.0
+    var baseColorSin: Float = 0.0
+    var baseColorTrigValid: Float = 1.0
 
     // Blocks 17-34: KHR_texture_transform of every texture except baseColor,
     // as affine rows: uv' = (dot(row0.xyz, (u, v, 1)), dot(row1.xyz, (u, v, 1))).
@@ -312,6 +318,10 @@ public struct MToonMaterialUniforms: Sendable {
     ) -> (row0: SIMD4<Float>, row1: SIMD4<Float>) {
         guard let transform else {
             return ([1, 0, 0, 0], [0, 1, 0, 0])
+        }
+        if transform.rotation == 0 {
+            return ([transform.scale.x, 0, transform.offset.x, 0],
+                    [0, transform.scale.y, transform.offset.y, 0])
         }
         let c = cos(transform.rotation)
         let s = sin(transform.rotation)
@@ -412,6 +422,9 @@ public struct MToonMaterialUniforms: Sendable {
             self.textureTransformRotation = transform.rotation
             self.textureTransformScaleX = transform.scale.x
             self.textureTransformScaleY = transform.scale.y
+            self.baseColorCos = cos(transform.rotation)
+            self.baseColorSin = sin(transform.rotation)
+            self.baseColorTrigValid = 1.0
         }
         (shadeMultiplyUvRow0, shadeMultiplyUvRow1) = Self.textureTransformRows(mtoon.shadeMultiplyTextureTransform)
         (shadingShiftUvRow0, shadingShiftUvRow1) = Self.textureTransformRows(mtoon.shadingShiftTextureTransform)

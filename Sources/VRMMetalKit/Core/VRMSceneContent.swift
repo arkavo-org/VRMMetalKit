@@ -217,27 +217,14 @@ public final class VRMModelEditor {
             }
             newVB.label = existingVB.label
 
-            var newBasePos: MTLBuffer? = nil
-            if let existingBase = primitive.basePositionsBuffer {
-                guard let allocated = positions.withUnsafeBytes({ bytes in
-                    targetDevice.makeBuffer(bytes: bytes.baseAddress!, length: bytes.count, options: .storageModeShared)
-                }) else {
-                    throw VRMError.invalidEdit("Failed to allocate replacement morph base positions buffer (\(positions.count) vertices)")
-                }
-                allocated.label = existingBase.label
-                newBasePos = allocated
-            }
-
             var lo = positions[0]
             var hi = positions[0]
             for p in positions {
                 lo = simd_min(lo, p)
                 hi = simd_max(hi, p)
             }
+            primitive.morphStreamHandle = VRMMorphStreamHandle()
             primitive.vertexBuffer = newVB
-            if let newBasePos {
-                primitive.basePositionsBuffer = newBasePos
-            }
             primitive.localMin = lo
             primitive.localMax = hi
         }
@@ -336,10 +323,12 @@ public final class VRMModelEditor {
                 primitive.firstPersonHiddenFlagsBuffer = nil
             }
             if !primitive.morphTargets.isEmpty {
-                primitive.basePositionsBuffer = nil
                 primitive.baseNormalsBuffer = nil
                 primitive.morphPositionsSoA = nil
+                primitive.morphBlockMapBuffer = nil
                 primitive.morphNormalsSoA = nil
+                primitive.morphBlocksPerTarget = 0
+                primitive.morphPhysicalBlockCount = 0
                 primitive.uploadedMorphTargetCount = 0
                 primitive.uploadedMorphVertexCount = 0
                 if !sanitizedVertices.isEmpty {
@@ -347,27 +336,6 @@ public final class VRMModelEditor {
                 }
             }
             topologyDirty = true
-        } else {
-            if let existingBasePos = primitive.basePositionsBuffer, !sanitizedVertices.isEmpty {
-                let positions = sanitizedVertices.map(\.position)
-                guard let newBasePos = positions.withUnsafeBytes({ bytes in
-                    targetDevice.makeBuffer(bytes: bytes.baseAddress!, length: bytes.count, options: .storageModeShared)
-                }) else {
-                    throw VRMError.invalidEdit("Failed to allocate replacement morph base positions buffer")
-                }
-                newBasePos.label = existingBasePos.label
-                primitive.basePositionsBuffer = newBasePos
-            }
-            if let existingBaseNorm = primitive.baseNormalsBuffer, !sanitizedVertices.isEmpty {
-                let normals = sanitizedVertices.map(\.normal)
-                guard let newBaseNorm = normals.withUnsafeBytes({ bytes in
-                    targetDevice.makeBuffer(bytes: bytes.baseAddress!, length: bytes.count, options: .storageModeShared)
-                }) else {
-                    throw VRMError.invalidEdit("Failed to allocate replacement morph base normals buffer")
-                }
-                newBaseNorm.label = existingBaseNorm.label
-                primitive.baseNormalsBuffer = newBaseNorm
-            }
         }
 
         if let first = sanitizedVertices.first {

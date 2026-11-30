@@ -464,12 +464,57 @@ public final class SkeletonFilterManager {
         }
     }
 
-    private var positionFilters: [String: Vec3FilterState] = [:]
-    private var rotationFilters: [String: any SmoothingFilterProtocol] = [:]
-    private var scaleFilters: [String: Vec3FilterState] = [:]
+    private struct QuatFilterState {
+        var x: any SmoothingFilterProtocol
+        var y: any SmoothingFilterProtocol
+        var z: any SmoothingFilterProtocol
+        var w: any SmoothingFilterProtocol
+        var lastOutput: simd_quatf
 
-    // Store previous quaternions for SLERP interpolation
-    private var previousRotations: [String: simd_quatf] = [:]
+        init(filterType: SmoothingFilter) {
+            var fx = filterType.makeFilter()
+            var fy = filterType.makeFilter()
+            var fz = filterType.makeFilter()
+            var fw = filterType.makeFilter()
+            let identity = simd_quatf(ix: 0, iy: 0, iz: 0, r: 1)
+            if case .none = filterType {
+                // Passthrough requires no priming.
+            } else {
+                _ = fx.update(0.0)
+                _ = fy.update(0.0)
+                _ = fz.update(0.0)
+                _ = fw.update(1.0)
+            }
+            self.x = fx
+            self.y = fy
+            self.z = fz
+            self.w = fw
+            self.lastOutput = identity
+        }
+
+        mutating func update(_ rotation: simd_quatf) -> simd_quatf {
+            var v = rotation.vector
+            if simd_dot(lastOutput.vector, v) < 0 {
+                v = -v
+            }
+            let filtered = SIMD4<Float>(
+                x.update(v.x),
+                y.update(v.y),
+                z.update(v.z),
+                w.update(v.w)
+            )
+            let lenSq = simd_length_squared(filtered)
+            let normalized = lenSq > 1e-12
+                ? simd_quatf(vector: filtered * (1.0 / sqrt(lenSq)))
+                : simd_quatf(vector: v)
+            lastOutput = normalized
+            return normalized
+        }
+    }
+
+    private var positionFilters: [String: Vec3FilterState] = [:]
+    private var rotationFilters: [String: QuatFilterState] = [:]
+    private var scaleFilters: [String: Vec3FilterState] = [:]
 
     private let config: SkeletonSmoothingConfig
 
@@ -516,39 +561,9 @@ public final class SkeletonFilterManager {
     /// - Filter: ~3-5 cycles (EMA) or ~15-20 cycles (Kalman)
     /// - Total: ~15-35 cycles per joint
     public func updateRotation(joint: String, rotation: simd_quatf) -> simd_quatf {
-        // Initialize filter on first use
-        if rotationFilters[joint] == nil {
-            var filter = config.rotationFilter.makeFilter()
-            // Prime blend factor at 0 so the first smoothed update lerps partway to the target
-            _ = filter.update(0.0)
-            rotationFilters[joint] = filter
-        }
-
-        // Get previous rotation (or use identity if first frame)
-        let previous = previousRotations[joint] ?? simd_quatf(ix: 0, iy: 0, iz: 0, r: 1)
-
-        // Ensure quaternions are on same hemisphere (shortest path)
-        // If dot product is negative, negate one quaternion to take shorter arc
-        var adjustedRotation = rotation
-        let dot = simd_dot(previous.vector, rotation.vector)
-        if dot < 0 {
-            adjustedRotation = simd_quatf(vector: -rotation.vector)
-        }
-
-        // Apply filter to interpolation parameter
-        // Filter outputs value in [0, 1] where:
-        // - 0 = use previous rotation (maximum smoothing)
-        // - 1 = use new rotation (no smoothing)
-        var filter = rotationFilters[joint]!
-        let t = filter.update(1.0)
-        rotationFilters[joint] = filter
-
-        // SLERP between previous and new rotation
-        let smoothed = simd_slerp(previous, adjustedRotation, t)
-
-        // Store for next frame
-        previousRotations[joint] = smoothed
-
+        var state = rotationFilters[joint] ?? QuatFilterState(filterType: config.rotationFilter)
+        let smoothed = state.update(rotation)
+        rotationFilters[joint] = state
         return smoothed
     }
 
@@ -557,7 +572,6 @@ public final class SkeletonFilterManager {
         positionFilters.removeValue(forKey: joint)
         rotationFilters.removeValue(forKey: joint)
         scaleFilters.removeValue(forKey: joint)
-        previousRotations.removeValue(forKey: joint)
     }
 
     /// Reset all filters
@@ -565,6 +579,5 @@ public final class SkeletonFilterManager {
         positionFilters.removeAll()
         rotationFilters.removeAll()
         scaleFilters.removeAll()
-        previousRotations.removeAll()
     }
 }

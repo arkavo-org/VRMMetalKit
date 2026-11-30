@@ -140,16 +140,31 @@ public final class VMCDriver: @unchecked Sendable {
     // MARK: - Receiving
 
     public func receive(_ packet: OSCPacket) {
-        for message in packet.messages {
-            receive(message)
+        lock.lock()
+        defer { lock.unlock() }
+        let now = Date().timeIntervalSinceReferenceDate
+        receivePacketLocked(packet, now: now)
+    }
+
+    private func receivePacketLocked(_ packet: OSCPacket, now: TimeInterval) {
+        switch packet {
+        case .message(let m):
+            receiveMessageLocked(m, now: now)
+        case .bundle(let b):
+            for element in b.elements {
+                receivePacketLocked(element, now: now)
+            }
         }
     }
 
     public func receive(_ message: OSCMessage) {
         lock.lock()
         defer { lock.unlock() }
+        receiveMessageLocked(message, now: Date().timeIntervalSinceReferenceDate)
+    }
+
+    private func receiveMessageLocked(_ message: OSCMessage, now: TimeInterval) {
         _messageCount += 1
-        let now = Date().timeIntervalSinceReferenceDate
         let args = message.arguments
 
         switch message.address {
@@ -180,7 +195,7 @@ public final class VMCDriver: @unchecked Sendable {
 
         case "/VMC/Ext/Blend/Apply":
             _frame.blendShapes = pendingBlendShapes
-            pendingBlendShapes = [:]
+            pendingBlendShapes.removeAll(keepingCapacity: true)
             _frame.receivedAt = now
 
         case "/VMC/Ext/OK":
@@ -218,25 +233,25 @@ public final class VMCDriver: @unchecked Sendable {
         }
         guard let humanoid = model.humanoid else { return false }
 
-        ensureRestCache(for: model, humanoid: humanoid)
+        model.withLock {
+            ensureRestCache(for: model, humanoid: humanoid)
 
-        var touched = false
-        for (bone, transform) in snapshot.bones {
-            guard let index = humanoid.getBoneNode(bone), index < model.nodes.count,
-                  let restWorld = restWorldRotations[bone] else { continue }
-            let node = model.nodes[index]
-            let delta = convention.convert(rotation: transform.rotation)
-            node.rotation = simd_normalize(node.initialRotation * restWorld.inverse * delta * restWorld)
-            if bone == .hips, appliesHipsPosition {
-                node.translation = convention.convert(position: transform.position)
+            var touched = false
+            for (bone, transform) in snapshot.bones {
+                guard let index = humanoid.getBoneNode(bone), index < model.nodes.count,
+                      let restWorld = restWorldRotations[bone] else { continue }
+                let node = model.nodes[index]
+                let delta = convention.convert(rotation: transform.rotation)
+                node.rotation = simd_normalize(node.initialRotation * restWorld.inverse * delta * restWorld)
+                if bone == .hips, appliesHipsPosition {
+                    node.translation = convention.convert(position: transform.position)
+                }
+                node.updateLocalMatrix()
+                touched = true
             }
-            node.updateLocalMatrix()
-            touched = true
-        }
 
-        if touched {
-            for node in model.nodes where node.parent == nil {
-                node.updateWorldTransform()
+            if touched {
+                model.updateNodeTransformsHierarchyOnly()
             }
         }
 

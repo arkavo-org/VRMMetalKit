@@ -506,6 +506,10 @@ public final class PerformanceTracker {
         phaseFrameTotals.removeAll()
         frameOpen = false
         phaseSamples.removeAll()
+        frameTimesRingIndex = 0
+        gpuTimesRingIndex = 0
+        cpuFrameTimesRingIndex = 0
+        phaseSampleRingIndices.removeAll()
     }
 
     private func percentile(_ sortedArray: [Double], _ percentile: Double) -> Double {
@@ -522,30 +526,47 @@ public final class PerformanceTracker {
 
     // MARK: - Sorted window maintenance
 
+    private var frameTimesRingIndex: Int = 0
+    private var gpuTimesRingIndex: Int = 0
+    private var cpuFrameTimesRingIndex: Int = 0
+    private var phaseSampleRingIndices: [Phase: Int] = [:]
+
     private func appendFrameTime(_ time: Double) {
-        if frameTimes.count >= maxFrameSamples, let oldest = frameTimes.first {
-            frameTimes.removeFirst()
+        if frameTimes.count >= maxFrameSamples {
+            let idx = frameTimesRingIndex % maxFrameSamples
+            let oldest = frameTimes[idx]
+            frameTimes[idx] = time
+            frameTimesRingIndex += 1
             removeSorted(value: oldest, from: &sortedFrameTimes)
+        } else {
+            frameTimes.append(time)
         }
-        frameTimes.append(time)
         insertSorted(value: time, into: &sortedFrameTimes)
     }
 
     private func appendGPUTime(_ time: Double) {
-        if gpuTimes.count >= maxFrameSamples, let oldest = gpuTimes.first {
-            gpuTimes.removeFirst()
+        if gpuTimes.count >= maxFrameSamples {
+            let idx = gpuTimesRingIndex % maxFrameSamples
+            let oldest = gpuTimes[idx]
+            gpuTimes[idx] = time
+            gpuTimesRingIndex += 1
             removeSorted(value: oldest, from: &sortedGPUTimes)
+        } else {
+            gpuTimes.append(time)
         }
-        gpuTimes.append(time)
         insertSorted(value: time, into: &sortedGPUTimes)
     }
 
     private func appendCpuFrameTime(_ time: Double) {
-        if cpuFrameTimes.count >= maxFrameSamples, let oldest = cpuFrameTimes.first {
-            cpuFrameTimes.removeFirst()
+        if cpuFrameTimes.count >= maxFrameSamples {
+            let idx = cpuFrameTimesRingIndex % maxFrameSamples
+            let oldest = cpuFrameTimes[idx]
+            cpuFrameTimes[idx] = time
+            cpuFrameTimesRingIndex += 1
             removeSorted(value: oldest, from: &sortedCpuFrameTimes)
+        } else {
+            cpuFrameTimes.append(time)
         }
-        cpuFrameTimes.append(time)
         insertSorted(value: time, into: &sortedCpuFrameTimes)
     }
 
@@ -583,11 +604,14 @@ public final class PerformanceTracker {
         acc.count += 1
         phaseAccumulators[phase] = acc
 
-        var samples = phaseSamples[phase] ?? []
+        var samples = phaseSamples.removeValue(forKey: phase) ?? []
         if samples.count >= maxFrameSamples {
-            samples.removeFirst()
+            let ringIdx = phaseSampleRingIndices[phase] ?? 0
+            samples[ringIdx % maxFrameSamples] = ms
+            phaseSampleRingIndices[phase] = ringIdx + 1
+        } else {
+            samples.append(ms)
         }
-        samples.append(ms)
         phaseSamples[phase] = samples
     }
 
@@ -604,6 +628,12 @@ public final class PerformanceTracker {
     /// when the phase never ran. Like the frame-time windows, this is cleared
     /// only by ``reset()`` — ``generateMetrics()`` does not drain it.
     public func samples(for phase: Phase) -> [Double] {
-        phaseSamples[phase] ?? []
+        guard let samples = phaseSamples[phase] else { return [] }
+        guard let ringIdx = phaseSampleRingIndices[phase], ringIdx > 0, samples.count == maxFrameSamples else {
+            return samples
+        }
+        let start = ringIdx % maxFrameSamples
+        if start == 0 { return samples }
+        return Array(samples[start...]) + Array(samples[..<start])
     }
 }

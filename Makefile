@@ -49,6 +49,8 @@ help:
 # explicit -std pin is the only protection. Bump it deliberately, together
 # with the platforms floor in Package.swift.
 MSL_STD := -std=metal4.0
+METAL_TC := $(shell xcrun metal -v >/dev/null 2>&1 || xcodebuild -showComponent MetalToolchain 2>/dev/null | awk -F': ' '/Toolchain Identifier:/{print $$2}')
+XCRUN_METAL := xcrun $(if $(METAL_TC),--toolchain $(METAL_TC),)
 shaders: shaders-macos shaders-ios shaders-iossim shaders-visionos shaders-visionossim
 	@echo "✅ All shader slices built"
 
@@ -57,11 +59,11 @@ shaders-macos:
 	@mkdir -p /tmp/vrm-shaders-macos
 	@for file in Sources/VRMMetalKit/Shaders/*.metal; do \
 		echo "  Compiling $$file..."; \
-		xcrun -sdk macosx metal -Wall -Wextra -Werror $(MSL_STD) \
+		$(XCRUN_METAL) -sdk macosx metal -Wall -Wextra -Werror $(MSL_STD) \
 			-mmacos-version-min=26.0 -DMTOON_USE_HALF_PRECISION=1 \
 			-c $$file -o /tmp/vrm-shaders-macos/$$(basename $$file .metal).air || exit 1; \
 	done
-	@xcrun -sdk macosx metallib /tmp/vrm-shaders-macos/*.air \
+	@$(XCRUN_METAL) -sdk macosx metallib /tmp/vrm-shaders-macos/*.air \
 		-o Sources/VRMMetalKit/Resources/VRMMetalKitShaders.metallib
 	@echo "📦 Output: Sources/VRMMetalKit/Resources/VRMMetalKitShaders.metallib"
 	@ls -lh Sources/VRMMetalKit/Resources/VRMMetalKitShaders.metallib
@@ -71,11 +73,11 @@ shaders-ios:
 	@mkdir -p /tmp/vrm-shaders-ios
 	@for file in Sources/VRMMetalKit/Shaders/*.metal; do \
 		echo "  Compiling $$file..."; \
-		xcrun -sdk iphoneos metal -Wall -Wextra -Werror $(MSL_STD) \
+		$(XCRUN_METAL) -sdk iphoneos metal -Wall -Wextra -Werror $(MSL_STD) \
 			-mios-version-min=26.0 -DMTOON_USE_HALF_PRECISION=1 \
 			-c $$file -o /tmp/vrm-shaders-ios/$$(basename $$file .metal).air || exit 1; \
 	done
-	@xcrun -sdk iphoneos metallib /tmp/vrm-shaders-ios/*.air \
+	@$(XCRUN_METAL) -sdk iphoneos metallib /tmp/vrm-shaders-ios/*.air \
 		-o Sources/VRMMetalKit/Resources/VRMMetalKitShaders_iOS.metallib
 	@echo "📦 Output: Sources/VRMMetalKit/Resources/VRMMetalKitShaders_iOS.metallib"
 	@ls -lh Sources/VRMMetalKit/Resources/VRMMetalKitShaders_iOS.metallib
@@ -85,11 +87,11 @@ shaders-iossim:
 	@mkdir -p /tmp/vrm-shaders-iossim
 	@for file in Sources/VRMMetalKit/Shaders/*.metal; do \
 		echo "  Compiling $$file..."; \
-		xcrun -sdk iphonesimulator metal -Wall -Wextra -Werror $(MSL_STD) \
+		$(XCRUN_METAL) -sdk iphonesimulator metal -Wall -Wextra -Werror $(MSL_STD) \
 			-mios-simulator-version-min=26.0 -DMTOON_USE_HALF_PRECISION=1 \
 			-c $$file -o /tmp/vrm-shaders-iossim/$$(basename $$file .metal).air || exit 1; \
 	done
-	@xcrun -sdk iphonesimulator metallib /tmp/vrm-shaders-iossim/*.air \
+	@$(XCRUN_METAL) -sdk iphonesimulator metallib /tmp/vrm-shaders-iossim/*.air \
 		-o Sources/VRMMetalKit/Resources/VRMMetalKitShaders_iOSSimulator.metallib
 	@echo "📦 Output: Sources/VRMMetalKit/Resources/VRMMetalKitShaders_iOSSimulator.metallib"
 	@ls -lh Sources/VRMMetalKit/Resources/VRMMetalKitShaders_iOSSimulator.metallib
@@ -99,11 +101,11 @@ shaders-visionos:
 	@mkdir -p /tmp/vrm-shaders-visionos
 	@for file in Sources/VRMMetalKit/Shaders/*.metal; do \
 		echo "  Compiling $$file..."; \
-		xcrun -sdk xros metal -Wall -Wextra -Werror $(MSL_STD) \
+		$(XCRUN_METAL) -sdk xros metal -Wall -Wextra -Werror $(MSL_STD) \
 			-mtargetos=xros26.0 -DMTOON_USE_HALF_PRECISION=1 \
 			-c $$file -o /tmp/vrm-shaders-visionos/$$(basename $$file .metal).air || exit 1; \
 	done
-	@xcrun -sdk xros metallib /tmp/vrm-shaders-visionos/*.air \
+	@$(XCRUN_METAL) -sdk xros metallib /tmp/vrm-shaders-visionos/*.air \
 		-o Sources/VRMMetalKit/Resources/VRMMetalKitShaders_visionOS.metallib
 	@echo "📦 Output: Sources/VRMMetalKit/Resources/VRMMetalKitShaders_visionOS.metallib"
 	@ls -lh Sources/VRMMetalKit/Resources/VRMMetalKitShaders_visionOS.metallib
@@ -113,11 +115,11 @@ shaders-visionossim:
 	@mkdir -p /tmp/vrm-shaders-visionossim
 	@for file in Sources/VRMMetalKit/Shaders/*.metal; do \
 		echo "  Compiling $$file..."; \
-		xcrun -sdk xrsimulator metal -Wall -Wextra -Werror $(MSL_STD) \
+		$(XCRUN_METAL) -sdk xrsimulator metal -Wall -Wextra -Werror $(MSL_STD) \
 			-mtargetos=xros26.0-simulator -DMTOON_USE_HALF_PRECISION=1 \
 			-c $$file -o /tmp/vrm-shaders-visionossim/$$(basename $$file .metal).air || exit 1; \
 	done
-	@xcrun -sdk xrsimulator metallib /tmp/vrm-shaders-visionossim/*.air \
+	@$(XCRUN_METAL) -sdk xrsimulator metallib /tmp/vrm-shaders-visionossim/*.air \
 		-o Sources/VRMMetalKit/Resources/VRMMetalKitShaders_visionOSSimulator.metallib
 	@echo "📦 Output: Sources/VRMMetalKit/Resources/VRMMetalKitShaders_visionOSSimulator.metallib"
 	@ls -lh Sources/VRMMetalKit/Resources/VRMMetalKitShaders_visionOSSimulator.metallib
@@ -148,7 +150,7 @@ list-functions:
 # Clean temporary files
 clean:
 	@echo "🗑️  Cleaning temporary files..."
-	@rm -rf /tmp/vrm-shaders /tmp/vrm-shaders-macos /tmp/vrm-shaders-ios /tmp/vrm-shaders-iossim /tmp/gltf-shaders
+	@rm -rf /tmp/vrm-shaders /tmp/vrm-shaders-macos /tmp/vrm-shaders-ios /tmp/vrm-shaders-iossim /tmp/vrm-shaders-visionos /tmp/vrm-shaders-visionossim /tmp/gltf-shaders
 	@echo "✅ Clean complete"
 
 # Run tests

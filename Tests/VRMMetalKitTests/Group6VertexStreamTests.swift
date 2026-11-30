@@ -18,11 +18,10 @@ import XCTest
 import Metal
 @testable import VRMMetalKit
 
-/// Group 6b: split `VRMVertex` into a position stream and an attribute stream
-/// without quantizing values.
+/// Group 6b: split `VRMVertex` into a 16-byte position stream and a packed 40-byte attribute stream.
 final class Group6VertexStreamTests: XCTestCase {
 
-    func testSplitJoinIsBitIdentical() {
+    func testSplitJoinPreservesQuantizedPrecision() {
         var vertex = VRMVertex()
         vertex.position = SIMD3<Float>(1.25, -2.5, 3.75)
         vertex.normal = SIMD3<Float>(0, 0, 1)
@@ -34,15 +33,24 @@ final class Group6VertexStreamTests: XCTestCase {
         let (position, attributes) = VRMVertexStreams.split(vertex)
         let restored = VRMVertexStreams.join(position: position, attributes: attributes)
         XCTAssertEqual(restored.position, vertex.position)
-        XCTAssertEqual(restored.normal, vertex.normal)
+        XCTAssertEqual(restored.normal.x, vertex.normal.x, accuracy: 1e-4)
+        XCTAssertEqual(restored.normal.y, vertex.normal.y, accuracy: 1e-4)
+        XCTAssertEqual(restored.normal.z, vertex.normal.z, accuracy: 1e-4)
         XCTAssertEqual(restored.texCoord, vertex.texCoord)
-        XCTAssertEqual(restored.color, vertex.color)
+        XCTAssertEqual(restored.color.x, vertex.color.x, accuracy: 1e-3)
+        XCTAssertEqual(restored.color.y, vertex.color.y, accuracy: 1e-3)
+        XCTAssertEqual(restored.color.z, vertex.color.z, accuracy: 1e-3)
+        XCTAssertEqual(restored.color.w, vertex.color.w, accuracy: 1e-3)
         XCTAssertEqual(restored.joints, vertex.joints)
-        XCTAssertEqual(restored.weights, vertex.weights)
+        XCTAssertEqual(restored.weights.x, vertex.weights.x, accuracy: 1e-4)
+        XCTAssertEqual(restored.weights.y, vertex.weights.y, accuracy: 1e-4)
+        XCTAssertEqual(restored.weights.z, vertex.weights.z, accuracy: 1e-4)
+        XCTAssertEqual(restored.weights.w, vertex.weights.w, accuracy: 1e-4)
     }
 
-    func testPositionStreamIsSixteenBytes() {
+    func testPositionStreamIsSixteenBytesAndAttributeStreamIsFortyBytes() {
         XCTAssertEqual(MemoryLayout<VRMPositionVertex>.stride, 16)
+        XCTAssertEqual(MemoryLayout<VRMAttributeVertex>.stride, 40)
         XCTAssertLessThan(MemoryLayout<VRMAttributeVertex>.stride, MemoryLayout<VRMVertex>.stride)
     }
 
@@ -65,7 +73,8 @@ final class Group6VertexStreamTests: XCTestCase {
         let skinned = MTLVertexDescriptor()
         VRMVertexStreams.applyDepth(to: skinned, skinned: true)
         XCTAssertEqual(skinned.attributes[4].bufferIndex, ResourceIndices.attributeBuffer)
-        XCTAssertEqual(skinned.attributes[5].format, .float4)
+        XCTAssertEqual(skinned.attributes[4].format, .ushort4)
+        XCTAssertEqual(skinned.attributes[5].format, .ushort4Normalized)
     }
 
     func testUploadWritesBothStreams() throws {

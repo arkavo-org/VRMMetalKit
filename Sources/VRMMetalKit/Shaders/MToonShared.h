@@ -41,8 +41,8 @@ struct Uniforms {
  float4 light2Direction;       // xyz = direction, w = unused
  float4 light2Color;           // xyz = color, w = pre-calculated intensity
  // Other fields - packed into float4 for alignment
- float4 viewportSize;          // xy = size, zw = padding
- float4 nearFarPlane;          // x = near, y = far, zw = padding
+ float4 viewportSize;          // xy = size, zw = cameraWorldPosition.xy (when nearFarPlane.w > 0.5)
+ float4 nearFarPlane;          // x = near, y = far, z = cameraWorldPosition.z, w = cameraWorldPosValid (>0.5)
  int debugUVs;                 // Debug flag: 1 = show UVs as colors, 0 = normal rendering
  float lightNormalizationFactor;  // Multi-light normalization factor
  int vrmVersion;              // 0 = VRM 0.x (Half-Lambert), 1 = VRM 1.0 (raw dot)
@@ -156,11 +156,11 @@ struct MToonMaterial {
  float ssaoStrength;                        // 4 bytes; 0 = no crease AO
  int hasFinishMapTexture;                   // 4 bytes; non-zero = per-pixel finish map at texture(9)
 
- // Block 16: 16 bytes - Outline minimum-width guard band
+ // Block 16: 16 bytes - Outline minimum-width guard band + precomputed baseColor cos/sin
  float outlineMinPixels;                    // 4 bytes; 0 = authored width only
- float _extensionPad1;                      // 4 bytes padding
- float _extensionPad2;                      // 4 bytes padding
- float _extensionPad3;                      // 4 bytes padding
+ float baseColorCos;                        // 4 bytes: precomputed cos(textureTransformRotation)
+ float baseColorSin;                        // 4 bytes: precomputed sin(textureTransformRotation)
+ float baseColorTrigValid;                  // 4 bytes: >0.5 when baseColorCos/Sin are populated
  // Blocks 17-34: KHR_texture_transform of every texture except baseColor
  // (blocks 13-14), as two affine rows applied by `applyUvRows`:
  // uv' = (dot(row0.xyz, (u, v, 1)), dot(row1.xyz, (u, v, 1))). w is unused.
@@ -196,11 +196,21 @@ struct VertexOut {
  float3 worldPosition;
  float3 worldNormal;
  float2 texCoord;
- float4 color;
- float3 viewDirection;
- float3 viewNormal; // For MatCap sampling
- uint instanceId;   // 0 = shaded surface, 1 = inverted-hull outline
+ half4 color;
+ half3 viewDirection;
+ half3 viewNormal; // For MatCap sampling
+ uint instanceId [[flat]];   // 0 = shaded surface, 1 = inverted-hull outline
 };
+
+static inline float3 resolveCameraWorldPosition(constant Uniforms& uniforms) {
+ if (uniforms.nearFarPlane.w > 0.5f) {
+     return float3(uniforms.viewportSize.z, uniforms.viewportSize.w, uniforms.nearFarPlane.z);
+ }
+ float3x3 viewRotation = float3x3(uniforms.viewMatrix[0].xyz,
+                                  uniforms.viewMatrix[1].xyz,
+                                  uniforms.viewMatrix[2].xyz);
+ return -(transpose(viewRotation) * uniforms.viewMatrix[3].xyz);
+}
 
 // Keep in sync with `effectiveHasParametricRim` in MToonShader.metal and
 // `MToonFunctionConstantKey.hasParametricRim` in MToonShader.swift.

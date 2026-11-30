@@ -791,19 +791,34 @@ struct VRMBenchmarkCLI {
         var avatars: [AvatarInstance] = []
         avatars.reserveCapacity(avatarCount)
 
+        let sharedAsset: VRMAsset? = avatarCount > 1 ? VRMAsset(blueprintModel: model, device: device) : nil
+        sharedAsset?.attachResidency(to: commandQueue)
+        let sharedClip: AnimationClip?
+        if let vrmaPath = opts.vrmaPath {
+            do {
+                sharedClip = try VRMAnimationLoader.loadVRMA(
+                    from: URL(fileURLWithPath: vrmaPath), model: model)
+            } catch {
+                print("ERROR: failed to load VRMA: \(error)")
+                exit(1)
+            }
+        } else {
+            sharedClip = nil
+        }
+
         let totalWidth = spacing * Float(avatarCount - 1)
         for i in 0..<avatarCount {
             let xOffset = avatarCount == 1 ? 0 : (spacing * Float(i) - totalWidth * 0.5)
 
-            // Load a fresh model copy per avatar (sharing GPU textures is a future optimization)
             let avatarModel: VRMModel
             if i == 0 {
-                avatarModel = model // reuse the already-loaded first model
+                avatarModel = model
             } else {
                 do {
-                    avatarModel = try await VRMModel.load(from: url, device: device, options: loadingOptions(for: opts.loadingPreset))
+                    let instance = try sharedAsset!.makeInstance(enableSpringBone: opts.enableSpringBone)
+                    avatarModel = instance.runtimeModel
                 } catch {
-                    print("ERROR: failed to load avatar \(i): \(error)")
+                    print("ERROR: failed to spawn avatar instance \(i): \(error)")
                     exit(1)
                 }
             }
@@ -864,20 +879,12 @@ struct VRMBenchmarkCLI {
 
             // Animation player per avatar (staggered phase for visual variety)
             let p: AnimationPlayer?
-            if let vrmaPath = opts.vrmaPath {
-                do {
-                    let clip = try VRMAnimationLoader.loadVRMA(
-                        from: URL(fileURLWithPath: vrmaPath), model: avatarModel)
-                    let player = AnimationPlayer()
-                    player.load(clip)
-                    player.play()
-                    // Stagger animation time so avatars aren't in lockstep
-                    player.seek(to: Float(i) * 0.3)
-                    p = player
-                } catch {
-                    print("ERROR: failed to load VRMA for avatar \(i): \(error)")
-                    exit(1)
-                }
+            if let clip = sharedClip {
+                let player = AnimationPlayer()
+                player.load(clip)
+                player.play()
+                player.seek(to: Float(i) * 0.3)
+                p = player
             } else {
                 p = nil
             }
@@ -886,6 +893,7 @@ struct VRMBenchmarkCLI {
         }
 
         let renderer = avatars[0].renderer // primary renderer for metrics
+        let avatarRenderers = avatars.map(\.renderer)
 
         // Offscreen targets (reused every frame)
         let useMSAA = opts.sampleCount > 1
@@ -895,7 +903,11 @@ struct VRMBenchmarkCLI {
         colorDesc.sampleCount = max(1, opts.sampleCount)
         // Multisample textures aren't sampleable; only the resolve target needs .shaderRead.
         colorDesc.usage = useMSAA ? .renderTarget : [.renderTarget, .shaderRead]
+        #if !targetEnvironment(simulator)
+        colorDesc.storageMode = useMSAA ? .memoryless : .private
+        #else
         colorDesc.storageMode = .private
+        #endif
         guard let colorTex = device.makeTexture(descriptor: colorDesc) else {
             print("ERROR: failed to create color texture"); exit(1)
         }
@@ -919,7 +931,11 @@ struct VRMBenchmarkCLI {
         depthDesc.textureType = useMSAA ? .type2DMultisample : .type2D
         depthDesc.sampleCount = max(1, opts.sampleCount)
         depthDesc.usage = .renderTarget
+        #if !targetEnvironment(simulator)
+        depthDesc.storageMode = .memoryless
+        #else
         depthDesc.storageMode = .private
+        #endif
         guard let depthTex = device.makeTexture(descriptor: depthDesc) else {
             print("ERROR: failed to create depth texture"); exit(1)
         }
@@ -962,16 +978,17 @@ struct VRMBenchmarkCLI {
                 animationMs = (CACurrentMediaTime() - animationStart) * 1000.0
 
                 let encodeStart = CACurrentMediaTime()
-                for (idx, avatar) in avatars.enumerated() {
-                    // First avatar clears the frame; subsequent avatars load
-                    // existing color/depth so all N remain composited.
-                    if idx > 0 {
-                        rpd.colorAttachments[0].loadAction = .load
-                        rpd.depthAttachment.loadAction = .load
-                    }
-                    avatar.renderer.drawOffscreen(
+                if avatarRenderers.count == 1 {
+                    avatarRenderers[0].drawOffscreen(
                         to: _colorTex, depth: _depthTex,
                         commandBuffer: cb, renderPassDescriptor: rpd)
+                } else {
+                    VRMRenderer.drawComposite(
+                        renderers: avatarRenderers,
+                        to: _colorTex,
+                        depth: _depthTex,
+                        commandBuffer: cb,
+                        renderPassDescriptor: rpd)
                 }
                 encodeMs = (CACurrentMediaTime() - encodeStart) * 1000.0
 

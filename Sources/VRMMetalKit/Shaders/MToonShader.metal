@@ -115,8 +115,8 @@ static inline uint mtoonEffectiveLightCount() {
 // (KhronosGroup/glTF#1563; same matrix as VRMC_materials_mtoon and three.js
 // Matrix3.setUvTransform): uv' = (c*u + s*v, -s*u + c*v).
 static inline float2 applyTextureTransform(float2 uv, constant MToonMaterial& material) {
- float c = cos(material.textureTransformRotation);
- float s = sin(material.textureTransformRotation);
+ float c = (material.baseColorTrigValid > 0.5f) ? material.baseColorCos : cos(material.textureTransformRotation);
+ float s = (material.baseColorTrigValid > 0.5f) ? material.baseColorSin : sin(material.textureTransformRotation);
  float2 scaled = uv * float2(material.textureTransformScaleX, material.textureTransformScaleY);
  float2 rotated = float2(c * scaled.x + s * scaled.y, -s * scaled.x + c * scaled.y);
  return rotated + float2(material.textureTransformOffsetX, material.textureTransformOffsetY);
@@ -406,27 +406,19 @@ vertex VertexOut mtoon_vertex(VertexIn in [[stage_in]],
  // KHR_texture_transform when it is sampled (glTF 2.0, three-vrm), after UV
  // animation.
  out.texCoord = in.texCoord;
- out.color = in.color;
+ out.color = half4(in.color);
 
  if (needsViewNormal(material, uniforms)) {
- // Transform worldNormal (w = 0) into view space for MatCap/rim so a translated
- // modelMatrix's normalMatrix 4th row cannot leak into viewMatrix's translation.
- out.viewNormal = normalize((uniforms.viewMatrix * float4(out.worldNormal, 0.0)).xyz);
+ out.viewNormal = half3(normalize((uniforms.viewMatrix * float4(out.worldNormal, 0.0)).xyz));
  } else {
- out.viewNormal = float3(0.0, 0.0, 1.0);
+ out.viewNormal = half3(0.0h, 0.0h, 1.0h);
  }
 
  if (needsViewDirection(material, uniforms)) {
- // Calculate view direction - extract camera world position from view matrix
- // View matrix = [R | -R*t] where R is rotation, t is camera position
- // So cameraPos = -R^T * translation = -transpose(R) * viewMatrix[3].xyz
- float3x3 viewRotation = float3x3(uniforms.viewMatrix[0].xyz,
-                                   uniforms.viewMatrix[1].xyz,
-                                   uniforms.viewMatrix[2].xyz);
- float3 cameraPos = -(transpose(viewRotation) * uniforms.viewMatrix[3].xyz);
- out.viewDirection = normalize(cameraPos - out.worldPosition);
+ float3 cameraPos = resolveCameraWorldPosition(uniforms);
+ out.viewDirection = half3(normalize(cameraPos - out.worldPosition));
  } else {
- out.viewDirection = float3(0.0, 0.0, 1.0);
+ out.viewDirection = half3(0.0h, 0.0h, 1.0h);
  }
 
  if (instanceId == 1u) {
@@ -479,7 +471,7 @@ static float4 mtoon_debug_visualize(
     } else if (uniforms.debugUVs == 9) {
         return float4(isFrontFace ? 0.0 : 1.0, isFrontFace ? 1.0 : 0.0, 0.0, 1.0);
     } else if (uniforms.debugUVs == 10) {
-        return float4(normalize(in.viewDirection) * 0.5 + 0.5, 1.0);
+        return float4(normalize(float3(in.viewDirection)) * 0.5 + 0.5, 1.0);
     } else if (uniforms.debugUVs == 12) {
         float4 debugBaseColor = material.baseColorFactor;
         if (material.hasBaseColorTexture > 0) {
@@ -487,7 +479,7 @@ static float4 mtoon_debug_visualize(
         }
         return float4(debugBaseColor.rgb, 1.0);
     } else if (uniforms.debugUVs == 13) {
-        return float4(in.color.rgb, 1.0);
+        return float4(float3(in.color.rgb), 1.0);
     } else if (uniforms.debugUVs == 14 || uniforms.debugUVs == 15) {
         float3 normal = normalize(in.worldNormal);
         float rawNdotL = dot(normal, -uniforms.lightDirection.xyz);
@@ -578,7 +570,7 @@ static float4 mtoon_debug_visualize(
             discard_fragment();
         }
         if (material.hasMatcapTexture > 0) {
-            float3 vn = normalize(in.viewNormal);
+            float3 vn = normalize(float3(in.viewNormal));
             float2 mcUV = vn.xy * 0.5 + 0.5;
             return float4(float3(matcapTexture.sample(textureSampler, mcUV).rgb), 1.0);
         }
@@ -805,11 +797,7 @@ static inline float mat_sketchContourGate(float2 px, float s, float seed) {
 // World-space V from the view matrix — independent of the vertex interpolator,
 // which is dummy (0,0,1) unless needsViewDirection is true.
 static inline float3 mat_viewDir(constant Uniforms& uniforms, float3 worldPos) {
-    float3x3 viewRotation = float3x3(uniforms.viewMatrix[0].xyz,
-                                     uniforms.viewMatrix[1].xyz,
-                                     uniforms.viewMatrix[2].xyz);
-    float3 cameraPos = -(transpose(viewRotation) * uniforms.viewMatrix[3].xyz);
-    return normalize(cameraPos - worldPos);
+    return normalize(resolveCameraWorldPosition(uniforms) - worldPos);
 }
 
 // View direction for the charcoal contour terms: per-fragment under a
@@ -1254,17 +1242,17 @@ fragment float4 mtoon_fragment_v2(VertexOut in [[stage_in]],
      return float4(mat.shellColor, shellAlpha);
  }
 
+ // Hardware cullMode (.front for outline hull draws, .back for single-sided surface draws)
+ // already rejects opposite-facing primitives before fragment shading. Avoiding redundant
+ // runtime `discard_fragment()` here keeps specialized OPAQUE PSOs free of discard instructions
+ // so Apple TBDR GPUs retain full Hardware Early-Z / Hidden Surface Removal (HSR).
  if (in.instanceId == 1u) {
-     if (isFrontFace) discard_fragment();
      float3 outlineColor = float3(material.outlineColorR, material.outlineColorG, material.outlineColorB);
      if (material.outlineLightingMixFactor < 1.0) {
          float3 lightInfluence = uniforms.lightColor.xyz * uniforms.ambientColor.xyz;
          outlineColor = mix(outlineColor * lightInfluence, outlineColor, material.outlineLightingMixFactor);
      }
      return float4(mat_sketchOutlineColor(mat, outlineColor), 1.0);
- }
- if (material.mergedOutline > 0.5 && !isFrontFace) {
-     discard_fragment();
  }
 
  // Resolve effective feature flags for the main shading path. When
@@ -1462,14 +1450,7 @@ fragment float4 mtoon_fragment_v2(VertexOut in [[stage_in]],
      bool finishOn = mtoonFinishActive(finishMetallic);
      bool hairOn = material.hairHighlightStrength > 0.0;
      if (finishOn || hairOn) {
-         float3 extNormal = normalize(in.worldNormal);
-         if (!isFrontFace) { extNormal = -extNormal; }
-         if (effectiveHasNormalTexture) {
-             float2 extNormalUV = applyUvRows(uv, material.normalUvRow0, material.normalUvRow1);
-             float3 nMapF = float3(normalTexture.sample(textureSampler, extNormalUV).xyz) * 2.0 - 1.0;
-             nMapF.xy *= material.normalScale;
-             extNormal = mtoonApplyNormalMap(extNormal, normalize(nMapF), in.worldPosition, extNormalUV);
-         }
+         float3 extNormal = float3(normal);
          float3 extView = mat_viewDir(uniforms, in.worldPosition);
          if (finishOn) {
              litColor += mtoon_float3(mtoonStylizedSpecular(
@@ -1572,7 +1553,7 @@ fragment float4 mtoon_fragment_v2(VertexOut in [[stage_in]],
      mtoon_float3 parametricRimColorFactor = mtoon_float3(material.parametricRimColorR, material.parametricRimColorG, material.parametricRimColorB);
      float3 Nrim = normalize(in.worldNormal);
      if (!isFrontFace) Nrim = -Nrim;
-     float3 Vrim = normalize(in.viewDirection);
+     float3 Vrim = normalize(float3(in.viewDirection));
      float NdotV = saturate(dot(Nrim, Vrim));
      float vf = 1.0f - NdotV;
      // Compute rimF in single-precision float to protect against FP16 underflow/subnormal precision issues near 1e-4.
@@ -1607,7 +1588,7 @@ fragment float4 mtoon_fragment_v2(VertexOut in [[stage_in]],
  if (uniforms.additiveDirectionalRimEnabled > 0.5) {
      mtoon_float3 Nworld = mtoon_float3(normalize(in.worldNormal));
      if (!isFrontFace) Nworld = -Nworld;
-     mtoon_float3 Vworld = mtoon_float3(normalize(in.viewDirection));
+     mtoon_float3 Vworld = mtoon_float3(normalize(float3(in.viewDirection)));
      mtoon_float NdotV_world = saturate(dot(Nworld, Vworld));
      mtoon_float fresnel = pow(saturate(mtoon_float(1.0) - NdotV_world),
                           max(mtoon_float(uniforms.additiveDirectionalRimPower), mtoon_float(0.0001)));
@@ -1715,10 +1696,7 @@ vertex VertexOut mtoon_outline_vertex(VertexIn in [[stage_in]],
 
  // Pre-calculate world normal and camera position for edge attenuation
  float3 worldNormal = normalize((uniforms.normalMatrix * float4(in.normal, 0.0)).xyz);
- float3x3 viewRotation = float3x3(uniforms.viewMatrix[0].xyz,
-                                   uniforms.viewMatrix[1].xyz,
-                                   uniforms.viewMatrix[2].xyz);
- float3 cameraPos = -(transpose(viewRotation) * uniforms.viewMatrix[3].xyz);
+ float3 cameraPos = resolveCameraWorldPosition(uniforms);
  float3 worldPos = (uniforms.modelMatrix * float4(basePosition, 1.0)).xyz;
 
  // Calculate view direction
@@ -1778,12 +1756,12 @@ vertex VertexOut mtoon_outline_vertex(VertexIn in [[stage_in]],
  }
 
  out.worldNormal = worldNormal;
- out.viewNormal = normalize((uniforms.viewMatrix * float4(worldNormal, 0.0)).xyz);
+ out.viewNormal = half3(normalize((uniforms.viewMatrix * float4(worldNormal, 0.0)).xyz));
  out.texCoord = in.texCoord;
- out.color = in.color;
+ out.color = half4(in.color);
 
  // View direction already calculated above for edge attenuation
- out.viewDirection = viewDir;
+ out.viewDirection = half3(viewDir);
 
  return out;
 }
@@ -1844,8 +1822,8 @@ fragment float4 mtoon_debug_rim(VertexOut in [[stage_in]],
  return float4(0, 0, 0, 1);
  }
 
- float3 Nv = in.viewNormal;
- float3 Vv = normalize(in.viewDirection);  // Correct: use vertex shader's viewDirection
+ float3 Nv = float3(in.viewNormal);
+ float3 Vv = normalize(float3(in.viewDirection));  // Correct: use vertex shader's viewDirection
  float3 viewDirViewSpace = normalize((uniforms.viewMatrix * float4(Vv, 0.0)).xyz);
  float NdotV = saturate(dot(Nv, viewDirViewSpace));
  float vf = 1.0 - NdotV;
@@ -1855,7 +1833,7 @@ fragment float4 mtoon_debug_rim(VertexOut in [[stage_in]],
 }
 
 fragment float4 mtoon_debug_matcap_uv(VertexOut in [[stage_in]]) {
- float2 matcapUV = calculateMatCapUV(in.viewNormal);
+ float2 matcapUV = calculateMatCapUV(float3(in.viewNormal));
  return float4(matcapUV.x, matcapUV.y, 0.0, 1.0);
 }
 

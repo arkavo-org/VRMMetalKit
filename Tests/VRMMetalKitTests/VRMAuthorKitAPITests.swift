@@ -255,10 +255,11 @@ final class VRMAuthorKitAPITests: XCTestCase {
         XCTAssertEqual(model.topologyRevision, initialTopologyRev + 1)
         XCTAssertEqual(model.modelLocalBounds.max, SIMD3<Float>(4, 5, 1))
         XCTAssertEqual(
-            primitive.morphPositionsSoA?.length,
-            4 * MemoryLayout<SIMD3<Float>>.stride,
-            "Resizing vertices must rebuild morphPositionsSoA for the new vertexCount"
+            primitive.uploadedMorphVertexCount,
+            4,
+            "Resizing vertices must rebuild block-sparse morph buffers for the new vertexCount"
         )
+        XCTAssertEqual(primitive.morphPositionDelta(targetIndex: 0, vertexIndex: 3), .zero)
 
         // 3. Bind pose + IBM update bumps skinContentRevision without bumping skinLayoutRevision
         let skinLayoutBefore = model.skinLayoutRevision

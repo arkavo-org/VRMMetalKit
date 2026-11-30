@@ -103,39 +103,18 @@ fragment float4 sprite_fragment(
  texture2d<float> spriteTexture [[texture(0)]],
  sampler spriteSampler [[sampler(0)]]
 ) {
- // Sample sprite texture
  float4 texColor = spriteTexture.sample(spriteSampler, in.texCoord);
-
- // Apply tint
- float4 finalColor = texColor * in.tintColor;
-
- // Alpha test - discard fully transparent pixels
- if (finalColor.a < 0.01) {
- discard_fragment();
- }
-
- return finalColor;
+ return texColor * in.tintColor;
 }
-
-// MARK: - Premultiplied Alpha Variant
 
 fragment float4 sprite_premultiplied_fragment(
  VertexOut in [[stage_in]],
  texture2d<float> spriteTexture [[texture(0)]],
  sampler spriteSampler [[sampler(0)]]
 ) {
- // Sample sprite texture (already premultiplied)
  float4 texColor = spriteTexture.sample(spriteSampler, in.texCoord);
-
- // Apply tint (preserve premultiplied alpha)
  float4 finalColor;
  finalColor.rgb = texColor.rgb * in.tintColor.rgb;
  finalColor.a = texColor.a * in.tintColor.a;
-
- // Alpha test
- if (finalColor.a < 0.01) {
- discard_fragment();
- }
-
  return finalColor;
 }

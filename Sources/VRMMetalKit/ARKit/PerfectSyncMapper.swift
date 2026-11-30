@@ -83,13 +83,10 @@ public struct PerfectSyncMapper: Sendable {
     /// on the bound model, mapped to their relative bind weights.
     public let sharedBindGroups: [[String: Float]]
 
-    /// Initialize with capability, name mapping, and optional fallback mapper.
-    ///
-    /// - Parameters:
-    ///   - capability: The model's Perfect Sync capability level
-    ///   - nameMapping: Mapping from ARKit names to model's expression names
-    ///   - fallbackMapper: Mapper to use for composite expressions (default: `.default`)
-    ///   - sharedBindGroups: Optional groups of expression names sharing a morph bind
+    private let cachedPartialMapper: ARKitToVRMMapper?
+    private let cachedMatchedDirectMouthKeys: [String]
+    private let hasOpaquePartialClosures: Bool
+
     public init(
         capability: PerfectSyncCapability,
         nameMapping: [String: String] = [:],
@@ -100,6 +97,52 @@ public struct PerfectSyncMapper: Sendable {
         self.nameMapping = nameMapping
         self.fallbackMapper = fallbackMapper
         self.sharedBindGroups = sharedBindGroups
+
+        if case .partial(let matched, _) = capability {
+            var built = fallbackMapper
+            var opaqueFound = false
+            for (presetKey, formula) in fallbackMapper.mappings {
+                if presetKey == "neutral" { continue }
+                if let primaryKeys = fallbackMapper.knownPrimaryKeys(for: presetKey, formula: formula) {
+                    let unmatchedPrimary = primaryKeys.subtracting(matched)
+                    if unmatchedPrimary.isEmpty {
+                        built.mappings[presetKey] = .custom { _ in 0.0 }
+                    } else if unmatchedPrimary.count < primaryKeys.count {
+                        let matchedPrimary = Array(primaryKeys.intersection(matched))
+                        built.mappings[presetKey] = .custom { fullShapes in
+                            var filtered = fullShapes.shapes
+                            for key in matchedPrimary {
+                                filtered.removeValue(forKey: key)
+                            }
+                            let contextInput = ARKitFaceBlendShapes(
+                                timestamp: fullShapes.timestamp,
+                                shapes: filtered,
+                                headTransform: fullShapes.headTransform
+                            )
+                            return formula.evaluate(contextInput)
+                        }
+                    }
+                } else {
+                    opaqueFound = true
+                    built.mappings[presetKey] = .custom { fullShapes in
+                        let unmatchedShapes = fullShapes.shapes.filter { !matched.contains($0.key) }
+                        let unmatchedInput = ARKitFaceBlendShapes(
+                            timestamp: fullShapes.timestamp,
+                            shapes: unmatchedShapes,
+                            headTransform: fullShapes.headTransform
+                        )
+                        return formula.evaluate(unmatchedInput)
+                    }
+                }
+            }
+            self.cachedPartialMapper = built
+            self.cachedMatchedDirectMouthKeys = Array(matched.intersection(Self.directMouthKeys))
+            self.hasOpaquePartialClosures = opaqueFound
+        } else {
+            self.cachedPartialMapper = nil
+            self.cachedMatchedDirectMouthKeys = []
+            self.hasOpaquePartialClosures = false
+        }
     }
 
     /// Evaluate blend shapes and return separate custom and preset weights.
@@ -199,58 +242,18 @@ public struct PerfectSyncMapper: Sendable {
         _ blendShapes: ARKitFaceBlendShapes,
         matched: Set<String>
     ) -> [String: Float] {
-        // Build a per-preset filtered mapper that retains full `blendShapes` context for
-        // gating/inhibitory channels (e.g. `jawOpen` gating `ee` or inhibiting `relaxed`)
-        // while zeroing out matched primary channels so matched deformations never duplicate.
-        let unmatchedShapes = blendShapes.shapes.filter { !matched.contains($0.key) }
-        let unmatchedInput = ARKitFaceBlendShapes(
-            timestamp: blendShapes.timestamp,
-            shapes: unmatchedShapes,
-            headTransform: blendShapes.headTransform
-        )
+        _ = matched
+        _ = hasOpaquePartialClosures
+        let mapperToRun = cachedPartialMapper ?? fallbackMapper
+        var presetWeights = mapperToRun.evaluate(blendShapes)
 
-        var partialMapper = fallbackMapper
-        for (presetKey, formula) in fallbackMapper.mappings {
-            if presetKey == "neutral" { continue }
-            if let primaryKeys = fallbackMapper.knownPrimaryKeys(for: presetKey, formula: formula) {
-                let unmatchedPrimary = primaryKeys.subtracting(matched)
-                if unmatchedPrimary.isEmpty {
-                    partialMapper.mappings[presetKey] = .custom { _ in 0.0 }
-                } else if unmatchedPrimary.count < primaryKeys.count {
-                    // Some primary drivers of this preset are matched (handled by custom expressions)
-                    // and some are unmatched. Zero only the matched primary drivers so contextual/gating
-                    // channels (not in `primaryKeys`) remain intact.
-                    let matchedPrimary = primaryKeys.intersection(matched)
-                    partialMapper.mappings[presetKey] = .custom { fullShapes in
-                        var filtered = fullShapes.shapes
-                        for key in matchedPrimary {
-                            filtered.removeValue(forKey: key)
-                        }
-                        let contextInput = ARKitFaceBlendShapes(
-                            timestamp: fullShapes.timestamp,
-                            shapes: filtered,
-                            headTransform: fullShapes.headTransform
-                        )
-                        return formula.evaluate(contextInput)
-                    }
-                }
-            } else {
-                // User-supplied `.custom` closure whose dependencies cannot be introspected:
-                // evaluate against unmatched input only so matched channels never duplicate.
-                partialMapper.mappings[presetKey] = .custom { _ in
-                    formula.evaluate(unmatchedInput)
-                }
+        var directMouthActivation: Float = 0
+        for key in cachedMatchedDirectMouthKeys {
+            let w = blendShapes.weight(for: key)
+            if w > directMouthActivation {
+                directMouthActivation = w
             }
         }
-
-        var presetWeights = partialMapper.evaluate(blendShapes)
-
-        // Reserve mouth budget for matched direct jaw/mouth channels so unmatched
-        // fallback mouth presets cannot stack on top of custom mouth deformation.
-        let directMouthActivation = matched
-            .intersection(Self.directMouthKeys)
-            .map { blendShapes.weight(for: $0) }
-            .max() ?? 0
         if directMouthActivation > 1e-4 {
             let remainingBudget = Swift.max(0, fallbackMapper.visemeBudget - directMouthActivation)
             var mouthKeys: [String] = []

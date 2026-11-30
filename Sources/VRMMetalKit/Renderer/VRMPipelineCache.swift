@@ -56,6 +56,7 @@ public final class VRMPipelineCache: Sendable {
     private struct State {
         var libraries: [String: MTLLibrary] = [:]
         var pipelineStates: [String: MTLRenderPipelineState] = [:]
+        var computePipelineStates: [String: MTLComputePipelineState] = [:]
         /// Optional on-disk archive; when present, pipeline builds are served
         /// from / recorded into it so compiled states survive process restarts.
         var archive: PipelineBinaryArchive?
@@ -225,6 +226,26 @@ public final class VRMPipelineCache: Sendable {
         }
     }
 
+    /// Returns a cached or freshly compiled `MTLComputePipelineState` for `functionName` in the bundled shader library.
+    public func getComputePipelineState(
+        device: MTLDevice,
+        functionName: String
+    ) throws -> MTLComputePipelineState {
+        let library = try getLibrary(device: device)
+        let cacheKey = "\(device.registryID):\(functionName)"
+        return try _state.withLock { state in
+            if let cached = state.computePipelineStates[cacheKey] {
+                return cached
+            }
+            guard let function = library.makeFunction(name: functionName) else {
+                throw StrictModeError.missingComputeFunction(name: functionName)
+            }
+            let pipeline = try device.makeComputePipelineState(function: function)
+            state.computePipelineStates[cacheKey] = pipeline
+            return pipeline
+        }
+    }
+
     /// Whether this platform can serialise an `MTLBinaryArchive` to disk.
     ///
     /// `false` on the iOS/tvOS/watchOS simulator, whose Metal loader has no
@@ -352,6 +373,7 @@ public final class VRMPipelineCache: Sendable {
 
             state.libraries.removeAll()
             state.pipelineStates.removeAll()
+            state.computePipelineStates.removeAll()
 
             vrmLog("[VRMPipelineCache] 🗑️ Cache cleared: \(libraryCount) libraries, \(pipelineCount) pipeline states")
         }
