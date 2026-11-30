@@ -141,6 +141,25 @@ public enum TextureUploader {
         return CGImageSourceCreateImageAtIndex(imageSource, 0, options)
     }
 
+    /// Decodes `cgImage` and uploads it as a straight-alpha texture.
+    ///
+    /// - Parameters:
+    ///   - cgImage: Decoded image, typically from `CGImageSource`.
+    ///   - pixelFormat: `.rgba8Unorm` or `.rgba8Unorm_srgb`.
+    ///   - device: Device to allocate on.
+    ///   - mipmapped: Build a full mip chain (the glTF sampler's call — see
+    ///     ``TextureLoader/samplerRequestsMipmaps(_:)``). Level 0 stores the
+    ///     decoded bytes either way; see ``TextureMipUploader`` for how the
+    ///     chain keeps straight alpha without transparent-texel bleed.
+    ///   - alphaIsCoverage: When building a chain, weight RGB by alpha
+    ///     (base color of a MASK/BLEND material — see
+    ///     ``TextureLoader/textureAlphaIsCoverage(_:in:)``); otherwise
+    ///     every channel filters independently. Ignored without a chain.
+    ///   - blockCompress: When `true` and the device can sample BC,
+    ///     re-encode the uploaded RGBA8 as BC7 (issue #359). Linear
+    ///     callers should leave this off.
+    /// - Returns: A texture holding the straight-alpha image, or `nil` if
+    ///   both the straight decode and the premultiplied fallback fail.
     static func makeTexture(cgImage: CGImage,
                             pixelFormat: MTLPixelFormat,
                             device: MTLDevice,
@@ -164,6 +183,8 @@ public enum TextureUploader {
         return finalize(fallback, blockCompress: blockCompress, device: device)
     }
 
+    /// Decodes directly into unpremultiplied RGBA8888, so the stored bytes
+    /// are the bytes the source image holds.
     private static func makeTextureFromStraightDecode(cgImage: CGImage,
                                                       pixelFormat: MTLPixelFormat,
                                                       device: MTLDevice,

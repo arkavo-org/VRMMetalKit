@@ -345,6 +345,21 @@ public struct VRMLoadingOptions: Sendable {
     /// `nil` (the default) decodes textures at their authored resolution for exact fidelity.
     public let maxTextureDimension: Int?
 
+    /// Creates loading options.
+    ///
+    /// - Parameters:
+    ///   - progressCallback: Called periodically with loading progress. Runs on MainActor.
+    ///   - progressUpdateInterval: Minimum seconds between progress updates (default: 0.1).
+    ///   - enableCancellation: Whether to check for Task cancellation at phase
+    ///     boundaries (default: true). Primitive decodes throw
+    ///     `CancellationError` regardless of this flag.
+    ///   - optimizations: Performance optimizations to apply (default: .default).
+    ///   - augmentSpringBoneColliders: Synthesize bone-derived colliders additive to authored ones (default: true).
+    ///   - limits: Configurable memory and structural quotas enforced during load (default: `.default`).
+    ///   - preloadedTextures: Optional in-memory texture overrides keyed by glTF texture index (default: empty).
+    ///   - retainCPUMorphDeltas: Keep CPU morph-delta arrays after GPU SoA upload (default: false).
+    ///   - retainGLTFDocument: Keep the parsed `GLTFDocument` AST on `VRMModel.gltf` after load (default: false).
+    ///   - maxTextureDimension: Decode-time cap on texture width/height in pixels; `nil` keeps authored resolution (default: nil).
     public init(
         progressCallback: (@Sendable (VRMLoadingProgress) -> Void)? = nil,
         progressUpdateInterval: TimeInterval = 0.1,

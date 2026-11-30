@@ -903,11 +903,7 @@ struct VRMBenchmarkCLI {
         colorDesc.sampleCount = max(1, opts.sampleCount)
         // Multisample textures aren't sampleable; only the resolve target needs .shaderRead.
         colorDesc.usage = useMSAA ? .renderTarget : [.renderTarget, .shaderRead]
-        #if !targetEnvironment(simulator)
-        colorDesc.storageMode = useMSAA ? .memoryless : .private
-        #else
         colorDesc.storageMode = .private
-        #endif
         guard let colorTex = device.makeTexture(descriptor: colorDesc) else {
             print("ERROR: failed to create color texture"); exit(1)
         }
@@ -931,11 +927,7 @@ struct VRMBenchmarkCLI {
         depthDesc.textureType = useMSAA ? .type2DMultisample : .type2D
         depthDesc.sampleCount = max(1, opts.sampleCount)
         depthDesc.usage = .renderTarget
-        #if !targetEnvironment(simulator)
-        depthDesc.storageMode = .memoryless
-        #else
         depthDesc.storageMode = .private
-        #endif
         guard let depthTex = device.makeTexture(descriptor: depthDesc) else {
             print("ERROR: failed to create depth texture"); exit(1)
         }
