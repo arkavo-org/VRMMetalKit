@@ -2238,7 +2238,10 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
                         for content in model.allSceneContentsLocked() {
                             for mesh in content.meshes {
                                 for primitive in mesh.primitives {
+                                    // Morph output rings and active-set caches are keyed by
+                                    // the shared stream, not the primitive.
                                     livePrimitives.insert(ObjectIdentifier(primitive))
+                                    livePrimitives.insert(primitive.morphStreamID)
                                 }
                             }
                         }
@@ -3421,7 +3424,9 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
                 resolvedSkin = nil
             }
 
-            let preSkinnedBuf: MTLBuffer? = resolvedSkin.flatMap { skin in
+            // The wireframe pipeline uses the rigid vertex function, which cannot
+            // read the 24-byte pre-skinned layout.
+            let preSkinnedBuf: MTLBuffer? = debugWireframe ? nil : resolvedSkin.flatMap { skin in
                 preSkinnedBuffers[PreSkinStreamKey(streamID: primitive.morphStreamID, skinID: ObjectIdentifier(skin))]
             }
             let stableKey: MorphKey = ObjectIdentifier(primitive)

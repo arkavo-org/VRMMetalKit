@@ -33,8 +33,8 @@ import simd
 ///    coordinate-system correction. Joints with a parent in ``ARKitCoordinateConverter/arkitParentMap``
 ///    whose parent transform is missing from the skeleton are skipped (the converter returns
 ///    `nil` and the joint keeps its current pose until the parent is tracked again).
-/// 4. Smooths each rotation via SLERP through ``SkeletonFilterManager`` if a ``SkeletonSmoothingConfig``
-///    is in use.
+/// 4. Smooths each rotation through ``SkeletonFilterManager`` (per-component filtering of the
+///    hemisphere-aligned quaternion, renormalized) if a ``SkeletonSmoothingConfig`` is in use.
 /// 5. Normalizes the quaternion (and rejects NaN) before assigning ``VRMNode/rotation`` and updating
 ///    the node's local and world transforms. Position and scale on the target nodes are left untouched
 ///    so the model's rest pose is preserved.

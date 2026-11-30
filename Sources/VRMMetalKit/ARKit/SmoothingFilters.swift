@@ -407,7 +407,7 @@ public final class FilterManager {
 public struct SkeletonSmoothingConfig: Sendable {
     /// Filter applied to each component of a joint position.
     public var positionFilter: SmoothingFilter
-    /// Filter applied to the SLERP interpolation parameter when smoothing joint rotations.
+    /// Filter applied to each quaternion component (hemisphere-aligned, then renormalized) when smoothing joint rotations.
     public var rotationFilter: SmoothingFilter
     /// Filter applied to each component of a joint scale.
     public var scaleFilter: SmoothingFilter
