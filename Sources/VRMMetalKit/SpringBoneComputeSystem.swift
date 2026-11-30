@@ -3347,9 +3347,6 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
             encoder = created
         }
 
-        if didSimulateStepsThisFrame {
-            encoder.memoryBarrier(scope: .buffers)
-        }
         encoder.setComputePipelineState(pipeline)
         encoder.setBuffer(bonePosCurr, offset: 0, index: 0)
         encoder.setBuffer(chainsBuf, offset: chainOffset, index: 1)
@@ -3366,7 +3363,6 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
             threadsPerThreadgroup: MTLSize(width: tgWidth, height: 1, depth: 1),
             supportsNonUniformThreadgroups: supportsNonUniformThreadgroups
         )
-        encoder.memoryBarrier(scope: .buffers)
 
         for skin in gpuSkinWritebackAffectedSkins {
             skinningSystem.bumpSkinPaletteVersion(for: skin)

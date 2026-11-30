@@ -126,10 +126,15 @@ public struct VRMSkeleton: Sendable {
 
         var hSlots = ContiguousArray<Int32>(repeating: -1, count: VRMHumanoidBone.boneCount)
         if let humanoid {
+            var slotForGLTFIndex = [Int: Int32]()
+            slotForGLTFIndex.reserveCapacity(n)
+            for slot in 0..<n {
+                slotForGLTFIndex[orderedNodes[slot].index] = Int32(slot)
+            }
             for bone in VRMHumanoidBone.allCases {
                 if let nodeIdx = humanoid.getBoneNode(bone),
-                   nodeIdx >= 0, nodeIdx < revMap.count {
-                    hSlots[bone.ordinal] = revMap[nodeIdx]
+                   let slot = slotForGLTFIndex[nodeIdx] {
+                    hSlots[bone.ordinal] = slot
                 }
             }
         }
