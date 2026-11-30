@@ -163,7 +163,7 @@ extension VRMModel {
                         capacity: primitive.vertexCount
                     )
                     for i in 0..<primitive.vertexCount {
-                        let j = attrs[i].jointsPacked
+                        let j = attrs[i].jointIndices
                         let w = attrs[i].weights
                         var totalWeight: Float = 0
                         let jx = Int(j.x), jy = Int(j.y), jz = Int(j.z), jw = Int(j.w)

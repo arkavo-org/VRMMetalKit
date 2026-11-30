@@ -537,10 +537,6 @@ public final class VRMPrimitive: @unchecked Sendable {
                 let jointElemCount = (joints?.count ?? 0) / 4
                 let weightElemCount = (weights?.count ?? 0) / 4
 
-                let defaultNormal = VRMAttributeVertex.packNormal([0, 1, 0])
-                let defaultColor = VRMAttributeVertex.packColor([1, 1, 1, 1])
-                let defaultWeights = VRMAttributeVertex.packWeights([1, 0, 0, 0])
-
                 positions.withUnsafeBufferPointer { posSrc in
                     for i in 0..<vCount {
                         let p3 = i * 3
@@ -549,11 +545,11 @@ public final class VRMPrimitive: @unchecked Sendable {
                         hi = simd_max(hi, p)
                         posPtr[i] = VRMPositionVertex(position: p)
 
-                        let nPacked: SIMD4<Int16>
+                        let normal: SIMD3<Float>
                         if let normals, i < normalElemCount {
-                            nPacked = VRMAttributeVertex.packNormal(SIMD3<Float>(normals[p3], normals[p3 + 1], normals[p3 + 2]))
+                            normal = SIMD3<Float>(normals[p3], normals[p3 + 1], normals[p3 + 2])
                         } else {
-                            nPacked = defaultNormal
+                            normal = [0, 1, 0]
                         }
 
                         let uv: SIMD2<Float>
@@ -564,15 +560,15 @@ public final class VRMPrimitive: @unchecked Sendable {
                             uv = .zero
                         }
 
-                        let cPacked: SIMD4<Float16>
+                        let color: SIMD4<Float>
                         if let colors, i < colorElemCount {
                             let c4 = i * 4
-                            cPacked = VRMAttributeVertex.packColor(SIMD4<Float>(colors[c4], colors[c4 + 1], colors[c4 + 2], colors[c4 + 3]))
+                            color = SIMD4<Float>(colors[c4], colors[c4 + 1], colors[c4 + 2], colors[c4 + 3])
                         } else {
-                            cPacked = defaultColor
+                            color = [1, 1, 1, 1]
                         }
 
-                        let jPacked: SIMD4<UInt16>
+                        let jointIndices: SIMD4<UInt32>
                         if let joints, i < jointElemCount {
                             let j4 = i * 4
                             var j0 = joints[j4]
@@ -585,25 +581,25 @@ public final class VRMPrimitive: @unchecked Sendable {
                             if isSentinelJointIndex(j3) { j3 = 0; sanitizedCount += 1 }
                             let localMax = max(max(j0, j1), max(j2, j3))
                             if localMax > maxJoint { maxJoint = localMax }
-                            jPacked = VRMAttributeVertex.packJoints(SIMD4<UInt32>(j0, j1, j2, j3))
+                            jointIndices = SIMD4<UInt32>(j0, j1, j2, j3)
                         } else {
-                            jPacked = .zero
+                            jointIndices = .zero
                         }
 
-                        let wPacked: SIMD4<UInt16>
+                        let weight: SIMD4<Float>
                         if let weights, i < weightElemCount {
                             let w4 = i * 4
-                            wPacked = VRMAttributeVertex.packWeights(SIMD4<Float>(weights[w4], weights[w4 + 1], weights[w4 + 2], weights[w4 + 3]))
+                            weight = SIMD4<Float>(weights[w4], weights[w4 + 1], weights[w4 + 2], weights[w4 + 3])
                         } else {
-                            wPacked = defaultWeights
+                            weight = [1, 0, 0, 0]
                         }
 
-                        attrPtr[i] = VRMAttributeVertex.initFromPacked(
-                            normalPacked: nPacked,
+                        attrPtr[i] = VRMAttributeVertex(
+                            normal: normal,
                             texCoord: uv,
-                            colorPacked: cPacked,
-                            jointsPacked: jPacked,
-                            weightsPacked: wPacked
+                            color: color,
+                            joints: jointIndices,
+                            weights: weight
                         )
                     }
                 }

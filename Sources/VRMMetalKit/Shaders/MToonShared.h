@@ -41,8 +41,8 @@ struct Uniforms {
  float4 light2Direction;       // xyz = direction, w = unused
  float4 light2Color;           // xyz = color, w = pre-calculated intensity
  // Other fields - packed into float4 for alignment
- float4 viewportSize;          // xy = size, zw = cameraWorldPosition.xy (when nearFarPlane.w > 0.5)
- float4 nearFarPlane;          // x = near, y = far, z = cameraWorldPosition.z, w = cameraWorldPosValid (>0.5)
+ float4 viewportSize;          // xy = size, zw = padding
+ float4 nearFarPlane;          // x = near, y = far, zw = padding
  int debugUVs;                 // Debug flag: 1 = show UVs as colors, 0 = normal rendering
  float lightNormalizationFactor;  // Multi-light normalization factor
  int vrmVersion;              // 0 = VRM 0.x (Half-Lambert), 1 = VRM 1.0 (raw dot)

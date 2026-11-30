@@ -29,107 +29,51 @@ public struct VRMPositionVertex: Sendable {
     }
 }
 
-/// Packed 40-byte non-position vertex attributes for GPU main, outline, and depth passes.
+/// Three tightly packed 32-bit floats (12 bytes, 4-byte aligned), matching MSL `packed_float3`.
+public struct VRMPackedFloat3: Sendable, Equatable {
+    public var x: Float
+    public var y: Float
+    public var z: Float
+
+    public init(_ v: SIMD3<Float>) {
+        x = v.x
+        y = v.y
+        z = v.z
+    }
+
+    public var simd: SIMD3<Float> { SIMD3<Float>(x, y, z) }
+}
+
+/// Non-position vertex attributes for the main, outline, and skinned depth passes.
 ///
-/// ## 2.0 Packed Layout (40 bytes vs. 1.x 80 bytes — 50% bandwidth & memory reduction)
-/// - `normalPacked`: `SIMD4<Int16>` (8 B, `.short4Normalized`) — 16-bit signed unit normal
-/// - `texCoord`: `SIMD2<Float>` (8 B, `.float2`) — full 32-bit float UV coordinates
-/// - `colorPacked`: `SIMD4<Float16>` (8 B, `.half4`) — 16-bit float RGBA color (HDR-capable)
-/// - `jointsPacked`: `SIMD4<UInt16>` (8 B, `.ushort4`) — 16-bit glTF joint indices (`0...65535`)
-/// - `weightsPacked`: `SIMD4<UInt16>` (8 B, `.ushort4Normalized`) — 16-bit normalized skin weights
+/// 64-byte lossless layout (1.x used 80 bytes). Every value is stored at the precision the
+/// glTF accessor can carry: float weights, color, UV, and normal, and 16-bit joint indices
+/// (glTF `JOINTS_0` is `UNSIGNED_BYTE` or `UNSIGNED_SHORT`). Matches `AttributeVertexGPU`
+/// in `SkinnedShader.metal`.
+///
+/// | Offset | Field          | Metal format |
+/// |-------:|----------------|--------------|
+/// | 0      | `weights`      | `.float4`    |
+/// | 16     | `color`        | `.float4`    |
+/// | 32     | `texCoord`     | `.float2`    |
+/// | 40     | `jointIndices` | `.ushort4`   |
+/// | 48     | `packedNormal` | `.float3`    |
 public struct VRMAttributeVertex: Sendable {
-    public var normalPacked: SIMD4<Int16>
+    public var weights: SIMD4<Float>
+    public var color: SIMD4<Float>
     public var texCoord: SIMD2<Float>
-    public var colorPacked: SIMD4<Float16>
-    public var jointsPacked: SIMD4<UInt16>
-    public var weightsPacked: SIMD4<UInt16>
-
-    @inline(__always)
-    public static func packNormal(_ n: SIMD3<Float>) -> SIMD4<Int16> {
-        let clamped = simd_clamp(n, SIMD3<Float>(repeating: -1.0), SIMD3<Float>(repeating: 1.0))
-        return SIMD4<Int16>(
-            Int16((clamped.x * 32767.0).rounded()),
-            Int16((clamped.y * 32767.0).rounded()),
-            Int16((clamped.z * 32767.0).rounded()),
-            0
-        )
-    }
-
-    @inline(__always)
-    public static func unpackNormal(_ p: SIMD4<Int16>) -> SIMD3<Float> {
-        let inv: Float = 1.0 / 32767.0
-        return SIMD3<Float>(
-            max(-1.0, Float(p.x) * inv),
-            max(-1.0, Float(p.y) * inv),
-            max(-1.0, Float(p.z) * inv)
-        )
-    }
-
-    @inline(__always)
-    public static func packColor(_ c: SIMD4<Float>) -> SIMD4<Float16> {
-        SIMD4<Float16>(Float16(c.x), Float16(c.y), Float16(c.z), Float16(c.w))
-    }
-
-    @inline(__always)
-    public static func unpackColor(_ p: SIMD4<Float16>) -> SIMD4<Float> {
-        SIMD4<Float>(Float(p.x), Float(p.y), Float(p.z), Float(p.w))
-    }
-
-    @inline(__always)
-    public static func packJoints(_ j: SIMD4<UInt32>) -> SIMD4<UInt16> {
-        SIMD4<UInt16>(
-            UInt16(clamping: j.x),
-            UInt16(clamping: j.y),
-            UInt16(clamping: j.z),
-            UInt16(clamping: j.w)
-        )
-    }
-
-    @inline(__always)
-    public static func unpackJoints(_ p: SIMD4<UInt16>) -> SIMD4<UInt32> {
-        SIMD4<UInt32>(UInt32(p.x), UInt32(p.y), UInt32(p.z), UInt32(p.w))
-    }
-
-    @inline(__always)
-    public static func packWeights(_ w: SIMD4<Float>) -> SIMD4<UInt16> {
-        let clamped = simd_clamp(w, SIMD4<Float>(repeating: 0.0), SIMD4<Float>(repeating: 1.0))
-        return SIMD4<UInt16>(
-            UInt16((clamped.x * 65535.0).rounded()),
-            UInt16((clamped.y * 65535.0).rounded()),
-            UInt16((clamped.z * 65535.0).rounded()),
-            UInt16((clamped.w * 65535.0).rounded())
-        )
-    }
-
-    @inline(__always)
-    public static func unpackWeights(_ p: SIMD4<UInt16>) -> SIMD4<Float> {
-        let inv: Float = 1.0 / 65535.0
-        return SIMD4<Float>(
-            Float(p.x) * inv,
-            Float(p.y) * inv,
-            Float(p.z) * inv,
-            Float(p.w) * inv
-        )
-    }
+    public var jointIndices: SIMD4<UInt16>
+    public var packedNormal: VRMPackedFloat3
 
     public var normal: SIMD3<Float> {
-        get { Self.unpackNormal(normalPacked) }
-        set { normalPacked = Self.packNormal(newValue) }
+        get { packedNormal.simd }
+        set { packedNormal = VRMPackedFloat3(newValue) }
     }
 
-    public var color: SIMD4<Float> {
-        get { Self.unpackColor(colorPacked) }
-        set { colorPacked = Self.packColor(newValue) }
-    }
-
+    /// Joint indices widened to 32 bits. Values above `UInt16.max` clamp; glTF cannot author them.
     public var joints: SIMD4<UInt32> {
-        get { Self.unpackJoints(jointsPacked) }
-        set { jointsPacked = Self.packJoints(newValue) }
-    }
-
-    public var weights: SIMD4<Float> {
-        get { Self.unpackWeights(weightsPacked) }
-        set { weightsPacked = Self.packWeights(newValue) }
+        get { SIMD4<UInt32>(truncatingIfNeeded: jointIndices) }
+        set { jointIndices = SIMD4<UInt16>(clamping: newValue) }
     }
 
     public init(
@@ -139,46 +83,15 @@ public struct VRMAttributeVertex: Sendable {
         joints: SIMD4<UInt32> = [0, 0, 0, 0],
         weights: SIMD4<Float> = [1, 0, 0, 0]
     ) {
-        self.normalPacked = Self.packNormal(normal)
+        self.weights = weights
+        self.color = color
         self.texCoord = texCoord
-        self.colorPacked = Self.packColor(color)
-        self.jointsPacked = Self.packJoints(joints)
-        self.weightsPacked = Self.packWeights(weights)
-    }
-
-    @inline(__always)
-    internal static func initFromPacked(
-        normalPacked: SIMD4<Int16>,
-        texCoord: SIMD2<Float>,
-        colorPacked: SIMD4<Float16>,
-        jointsPacked: SIMD4<UInt16>,
-        weightsPacked: SIMD4<UInt16>
-    ) -> VRMAttributeVertex {
-        VRMAttributeVertex(
-            normalPacked: normalPacked,
-            texCoord: texCoord,
-            colorPacked: colorPacked,
-            jointsPacked: jointsPacked,
-            weightsPacked: weightsPacked
-        )
-    }
-
-    internal init(
-        normalPacked: SIMD4<Int16>,
-        texCoord: SIMD2<Float>,
-        colorPacked: SIMD4<Float16>,
-        jointsPacked: SIMD4<UInt16>,
-        weightsPacked: SIMD4<UInt16>
-    ) {
-        self.normalPacked = normalPacked
-        self.texCoord = texCoord
-        self.colorPacked = colorPacked
-        self.jointsPacked = jointsPacked
-        self.weightsPacked = weightsPacked
+        self.jointIndices = SIMD4<UInt16>(clamping: joints)
+        self.packedNormal = VRMPackedFloat3(normal)
     }
 }
 
-/// Split / join and per-pass Metal vertex descriptors for packed 2.0 vertex streams.
+/// Split / join and per-pass Metal vertex descriptors for the position and attribute streams.
 public enum VRMVertexStreams {
     public static func split(_ vertex: VRMVertex) -> (VRMPositionVertex, VRMAttributeVertex) {
         (
@@ -217,7 +130,7 @@ public enum VRMVertexStreams {
         return vertex
     }
 
-    /// Main / outline / skinned color pass: positions in buffer 0, packed attributes in
+    /// Main / outline / skinned color pass: positions in buffer 0, attributes in
     /// ``ResourceIndices/attributeBuffer``.
     public static func applyMainPass(to descriptor: MTLVertexDescriptor, skinned: Bool) {
         let posIdx = ResourceIndices.vertexBuffer
@@ -227,33 +140,27 @@ public enum VRMVertexStreams {
         descriptor.attributes[0].offset = MemoryLayout<VRMPositionVertex>.offset(of: \.position)!
         descriptor.attributes[0].bufferIndex = posIdx
 
-        descriptor.attributes[1].format = .short4Normalized
-        descriptor.attributes[1].offset = MemoryLayout<VRMAttributeVertex>.offset(of: \.normalPacked)!
+        descriptor.attributes[1].format = .float3
+        descriptor.attributes[1].offset = MemoryLayout<VRMAttributeVertex>.offset(of: \.packedNormal)!
         descriptor.attributes[1].bufferIndex = attrIdx
 
         descriptor.attributes[2].format = .float2
         descriptor.attributes[2].offset = MemoryLayout<VRMAttributeVertex>.offset(of: \.texCoord)!
         descriptor.attributes[2].bufferIndex = attrIdx
 
-        descriptor.attributes[3].format = .half4
-        descriptor.attributes[3].offset = MemoryLayout<VRMAttributeVertex>.offset(of: \.colorPacked)!
+        descriptor.attributes[3].format = .float4
+        descriptor.attributes[3].offset = MemoryLayout<VRMAttributeVertex>.offset(of: \.color)!
         descriptor.attributes[3].bufferIndex = attrIdx
 
         if skinned {
-            descriptor.attributes[4].format = .ushort4
-            descriptor.attributes[4].offset = MemoryLayout<VRMAttributeVertex>.offset(of: \.jointsPacked)!
-            descriptor.attributes[4].bufferIndex = attrIdx
-
-            descriptor.attributes[5].format = .ushort4Normalized
-            descriptor.attributes[5].offset = MemoryLayout<VRMAttributeVertex>.offset(of: \.weightsPacked)!
-            descriptor.attributes[5].bufferIndex = attrIdx
+            applySkinningAttributes(to: descriptor, bufferIndex: attrIdx)
         }
 
         descriptor.layouts[posIdx].stride = MemoryLayout<VRMPositionVertex>.stride
         descriptor.layouts[attrIdx].stride = MemoryLayout<VRMAttributeVertex>.stride
     }
 
-    /// Depth prepass: positions always; packed 16-bit joints/weights only when skinned.
+    /// Depth prepass: positions always; joints/weights only when skinned.
     public static func applyDepth(to descriptor: MTLVertexDescriptor, skinned: Bool) {
         let posIdx = ResourceIndices.vertexBuffer
         descriptor.attributes[0].format = .float3
@@ -263,12 +170,16 @@ public enum VRMVertexStreams {
 
         guard skinned else { return }
         let attrIdx = ResourceIndices.attributeBuffer
-        descriptor.attributes[4].format = .ushort4
-        descriptor.attributes[4].offset = MemoryLayout<VRMAttributeVertex>.offset(of: \.jointsPacked)!
-        descriptor.attributes[4].bufferIndex = attrIdx
-        descriptor.attributes[5].format = .ushort4Normalized
-        descriptor.attributes[5].offset = MemoryLayout<VRMAttributeVertex>.offset(of: \.weightsPacked)!
-        descriptor.attributes[5].bufferIndex = attrIdx
+        applySkinningAttributes(to: descriptor, bufferIndex: attrIdx)
         descriptor.layouts[attrIdx].stride = MemoryLayout<VRMAttributeVertex>.stride
+    }
+
+    private static func applySkinningAttributes(to descriptor: MTLVertexDescriptor, bufferIndex: Int) {
+        descriptor.attributes[4].format = .ushort4
+        descriptor.attributes[4].offset = MemoryLayout<VRMAttributeVertex>.offset(of: \.jointIndices)!
+        descriptor.attributes[4].bufferIndex = bufferIndex
+        descriptor.attributes[5].format = .float4
+        descriptor.attributes[5].offset = MemoryLayout<VRMAttributeVertex>.offset(of: \.weights)!
+        descriptor.attributes[5].bufferIndex = bufferIndex
     }
 }

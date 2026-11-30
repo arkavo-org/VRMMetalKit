@@ -29,13 +29,13 @@ struct PreSkinnedVertex {
     packed_float3 normal;
 };
 
-// Packed 40-byte attribute layout matching `VRMAttributeVertex` in `VRMVertexStreams.swift`.
-struct PackedAttributeVertexGPU {
-    short4 normalPacked;
+// 64-byte attribute layout matching `VRMAttributeVertex` in `VRMVertexStreams.swift`.
+struct AttributeVertexGPU {
+    float4 weights;
+    float4 color;
     float2 texCoord;
-    half4 colorPacked;
-    ushort4 jointsPacked;
-    ushort4 weightsPacked;
+    ushort4 joints;
+    packed_float3 normal;
 };
 
 static inline float4 dqsQuatFromMatrix(float4x4 m) {
@@ -156,7 +156,7 @@ static inline void vrm_skin(float3 basePosition,
 // fetch pre-skinned positions & normals without repeating LBS/DQS per pass.
 kernel void skinned_deform_stream(
     device const float3* inputPositions [[buffer(0)]],
-    device const PackedAttributeVertexGPU* attributes [[buffer(1)]],
+    device const AttributeVertexGPU* attributes [[buffer(1)]],
     device const float4x4* jointMatrices [[buffer(2)]],
     constant uint& vertexCount [[buffer(3)]],
     constant uint& useDQS [[buffer(4)]],
@@ -165,11 +165,11 @@ kernel void skinned_deform_stream(
 ) {
     if (vid >= vertexCount) return;
 
-    PackedAttributeVertexGPU attr = attributes[vid];
+    AttributeVertexGPU attr = attributes[vid];
     float3 basePos = inputPositions[vid];
-    float3 baseNrm = max(float3(-1.0f), float3(attr.normalPacked.xyz) * (1.0f / 32767.0f));
-    uint4 joints = uint4(attr.jointsPacked);
-    float4 weights = float4(attr.weightsPacked) * (1.0f / 65535.0f);
+    float3 baseNrm = float3(attr.normal);
+    uint4 joints = uint4(attr.joints);
+    float4 weights = attr.weights;
 
     float4 skinnedPos;
     float3 skinnedNrm;

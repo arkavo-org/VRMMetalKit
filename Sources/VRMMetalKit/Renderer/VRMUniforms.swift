@@ -124,20 +124,7 @@ struct Uniforms {
 
     var viewportSize: SIMD2<Float> {
         get { SIMD2<Float>(viewportSize_packed.x, viewportSize_packed.y) }
-        set {
-            viewportSize_packed.x = newValue.x
-            viewportSize_packed.y = newValue.y
-        }
-    }
-
-    var cameraWorldPosition: SIMD3<Float> {
-        get { SIMD3<Float>(viewportSize_packed.z, viewportSize_packed.w, nearPlane_packed.z) }
-        set {
-            viewportSize_packed.z = newValue.x
-            viewportSize_packed.w = newValue.y
-            nearPlane_packed.z = newValue.z
-            nearPlane_packed.w = 1.0
-        }
+        set { viewportSize_packed = SIMD4<Float>(newValue.x, newValue.y, 0.0, 0.0) }
     }
 
     @inline(__always)

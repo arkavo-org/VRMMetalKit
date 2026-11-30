@@ -530,8 +530,8 @@ public final class VRMSkinningSystem {
         vrmLog("   Palette size: \(paletteCount) joints")
 
         let attrPtr = attributeBuffer.contents().bindMemory(to: VRMAttributeVertex.self, capacity: vertexCount)
-        let jointsOffset = MemoryLayout<VRMAttributeVertex>.offset(of: \.jointsPacked)!
-        let weightsOffset = MemoryLayout<VRMAttributeVertex>.offset(of: \.weightsPacked)!
+        let jointsOffset = MemoryLayout<VRMAttributeVertex>.offset(of: \.jointIndices)!
+        let weightsOffset = MemoryLayout<VRMAttributeVertex>.offset(of: \.weights)!
         let attrStride = MemoryLayout<VRMAttributeVertex>.stride
 
         vrmLog("📐 [VERTEX LAYOUT] joints offset: \(jointsOffset), weights offset: \(weightsOffset), stride: \(attrStride)")

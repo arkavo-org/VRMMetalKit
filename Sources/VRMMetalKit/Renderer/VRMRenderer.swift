@@ -2553,7 +2553,6 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
 
         uniforms.viewMatrix = viewMatrix
         uniforms.projectionMatrix = projectionMatrix
-        uniforms.cameraWorldPosition = Uniforms.extractCameraWorldPosition(from: viewMatrix)
 
         let frameFrustum = Frustum(viewProjection: simd_mul(projectionMatrix, viewMatrix))
         let modelLocalBounds = model.modelLocalBoundsLocked()
