@@ -1412,13 +1412,11 @@ public final class VRMModel: VRMSceneContent, @unchecked Sendable {
             }
         }
 
+        // Only parentless nodes are roots. A subtree whose parent lives outside
+        // `nodes` (an avatar attached under a host scene node) follows that external
+        // parent, which the host updates; treating it as a root would reset it.
         for node in nodes where node.parent == nil {
             visit(node, parentSlot: -1)
-        }
-        if cachedTopoNodes.count < nodes.count {
-            for node in nodes {
-                visit(node, parentSlot: -1)
-            }
         }
 
         cachedTopoNodeCount = nodes.count

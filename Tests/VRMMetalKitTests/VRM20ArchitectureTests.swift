@@ -28,6 +28,27 @@ final class VRM20ArchitectureTests: XCTestCase {
         }
     }
 
+    func testUpdateNodeTransformsLeavesExternallyParentedSubtreeToItsParent() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("No Metal device") }
+        let root = VRMNode(index: 0, name: "Root", translation: [0, 1, 0])
+        let humanoid = VRMHumanoid()
+        humanoid.humanBones[.hips] = .init(node: 0)
+        let model = try VRMModel.make(
+            meta: VRMMeta(licenseUrl: "https://vrm.dev/licenses/1.0/"),
+            humanoid: humanoid, nodes: [root], meshes: [], materials: [], skins: [], device: device)
+
+        let sceneNode = VRMNode(index: 99, name: "HostScene", translation: [5, 0, 0])
+        root.parent = sceneNode
+        sceneNode.children = [root]
+        sceneNode.updateWorldTransform()
+        XCTAssertEqual(root.worldMatrix.columns.3.x, 5, accuracy: 1e-6)
+
+        model.updateNodeTransforms()
+        XCTAssertEqual(root.worldMatrix.columns.3.x, 5, accuracy: 1e-6,
+                       "A model node parented outside model.nodes must keep its parent's transform")
+        XCTAssertEqual(root.worldMatrix.columns.3.y, 1, accuracy: 1e-6)
+    }
+
     func testVRMAssetSharesGPUBuffersAcrossInstancesAndBuildsResidencySet() throws {
         guard let device = MTLCreateSystemDefaultDevice() else {
             throw XCTSkip("No Metal device")
