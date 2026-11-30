@@ -196,16 +196,13 @@ struct VertexOut {
  float3 worldPosition;
  float3 worldNormal;
  float2 texCoord;
- half4 color;
- half3 viewDirection;
- half3 viewNormal; // For MatCap sampling
+ float4 color;
+ float3 viewDirection;
+ float3 viewNormal; // For MatCap sampling
  uint instanceId [[flat]];   // 0 = shaded surface, 1 = inverted-hull outline
 };
 
 static inline float3 resolveCameraWorldPosition(constant Uniforms& uniforms) {
- if (uniforms.nearFarPlane.w > 0.5f) {
-     return float3(uniforms.viewportSize.z, uniforms.viewportSize.w, uniforms.nearFarPlane.z);
- }
  float3x3 viewRotation = float3x3(uniforms.viewMatrix[0].xyz,
                                   uniforms.viewMatrix[1].xyz,
                                   uniforms.viewMatrix[2].xyz);

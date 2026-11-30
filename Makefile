@@ -49,7 +49,7 @@ help:
 # explicit -std pin is the only protection. Bump it deliberately, together
 # with the platforms floor in Package.swift.
 MSL_STD := -std=metal4.0
-METAL_TC := $(shell xcrun metal -v >/dev/null 2>&1 || xcodebuild -showComponent MetalToolchain 2>/dev/null | awk -F': ' '/Toolchain Identifier:/{print $$2}')
+METAL_TC := $(shell xcrun -sdk macosx metal -v >/dev/null 2>&1 || xcodebuild -showComponent MetalToolchain 2>/dev/null | awk -F': ' '/Toolchain Identifier:/{print $$2}')
 XCRUN_METAL := xcrun $(if $(METAL_TC),--toolchain $(METAL_TC),)
 shaders: shaders-macos shaders-ios shaders-iossim shaders-visionos shaders-visionossim
 	@echo "✅ All shader slices built"

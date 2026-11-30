@@ -251,19 +251,19 @@ vertex VertexOut skinned_mtoon_vertex(VertexIn in [[stage_in]],
 
     if (needsViewDirection(material, uniforms)) {
         float3 cameraWorldPos = resolveCameraWorldPosition(uniforms);
-        out.viewDirection = half3(normalize(cameraWorldPos - out.worldPosition));
+        out.viewDirection = float3(normalize(cameraWorldPos - out.worldPosition));
     } else {
-        out.viewDirection = half3(0.0h, 0.0h, 1.0h);
+        out.viewDirection = float3(0.0, 0.0, 1.0);
     }
 
     if (needsViewNormal(material, uniforms)) {
-        out.viewNormal = half3(normalize((uniforms.viewMatrix * float4(out.worldNormal, 0.0)).xyz));
+        out.viewNormal = float3(normalize((uniforms.viewMatrix * float4(out.worldNormal, 0.0)).xyz));
     } else {
-        out.viewNormal = half3(0.0h, 0.0h, 1.0h);
+        out.viewNormal = float3(0.0, 0.0, 1.0);
     }
 
     out.texCoord = in.texCoord;
-    out.color = half4(in.color);
+    out.color = in.color;
 
     if (instanceId == 1u) {
         applyMToonOutlineExtrusion(out.worldPosition, out.position, out.worldNormal,
@@ -301,11 +301,11 @@ vertex VertexOut skinned_vertex(VertexIn in [[stage_in]],
     out.position = uniforms.projectionMatrix * viewPosition;
 
     float3 cameraWorldPos = resolveCameraWorldPosition(uniforms);
-    out.viewDirection = half3(normalize(cameraWorldPos - out.worldPosition));
-    out.viewNormal = half3(normalize((uniforms.viewMatrix * float4(out.worldNormal, 0.0)).xyz));
+    out.viewDirection = float3(normalize(cameraWorldPos - out.worldPosition));
+    out.viewNormal = float3(normalize((uniforms.viewMatrix * float4(out.worldNormal, 0.0)).xyz));
 
     out.texCoord = in.texCoord;
-    out.color = half4(in.color);
+    out.color = in.color;
 
     return out;
 }
@@ -345,15 +345,15 @@ vertex VertexOut skinned_mtoon_outline_vertex(VertexIn in [[stage_in]],
     out.worldNormal = worldNormal;
     out.position = uniforms.projectionMatrix * (uniforms.viewMatrix * worldPos);
     out.texCoord = in.texCoord;
-    out.color = half4(in.color);
+    out.color = in.color;
 
     applyMToonOutlineExtrusion(out.worldPosition, out.position, out.worldNormal,
                                out.texCoord, uniforms, material,
                                outlineWidthMultiplyTexture, uvAnimationMaskTexture, outlineWidthSampler,
                                material.hasOutlineWidthMultiplyTexture > 0);
 
-    out.viewDirection = half3(normalize(cameraWorldPos - out.worldPosition));
-    out.viewNormal = half3(normalize((uniforms.viewMatrix * float4(out.worldNormal, 0.0)).xyz));
+    out.viewDirection = float3(normalize(cameraWorldPos - out.worldPosition));
+    out.viewNormal = float3(normalize((uniforms.viewMatrix * float4(out.worldNormal, 0.0)).xyz));
 
     uint8_t hideMask = (uniforms.cameraMode == 1u) ? 0x03u : 0x02u;
     if ((firstPersonHiddenFlags[vertexID] & hideMask) != 0u) {

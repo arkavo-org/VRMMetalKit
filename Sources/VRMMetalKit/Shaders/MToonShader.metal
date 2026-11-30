@@ -406,19 +406,19 @@ vertex VertexOut mtoon_vertex(VertexIn in [[stage_in]],
  // KHR_texture_transform when it is sampled (glTF 2.0, three-vrm), after UV
  // animation.
  out.texCoord = in.texCoord;
- out.color = half4(in.color);
+ out.color = in.color;
 
  if (needsViewNormal(material, uniforms)) {
- out.viewNormal = half3(normalize((uniforms.viewMatrix * float4(out.worldNormal, 0.0)).xyz));
+ out.viewNormal = float3(normalize((uniforms.viewMatrix * float4(out.worldNormal, 0.0)).xyz));
  } else {
- out.viewNormal = half3(0.0h, 0.0h, 1.0h);
+ out.viewNormal = float3(0.0, 0.0, 1.0);
  }
 
  if (needsViewDirection(material, uniforms)) {
  float3 cameraPos = resolveCameraWorldPosition(uniforms);
- out.viewDirection = half3(normalize(cameraPos - out.worldPosition));
+ out.viewDirection = float3(normalize(cameraPos - out.worldPosition));
  } else {
- out.viewDirection = half3(0.0h, 0.0h, 1.0h);
+ out.viewDirection = float3(0.0, 0.0, 1.0);
  }
 
  if (instanceId == 1u) {
@@ -1450,7 +1450,14 @@ fragment float4 mtoon_fragment_v2(VertexOut in [[stage_in]],
      bool finishOn = mtoonFinishActive(finishMetallic);
      bool hairOn = material.hairHighlightStrength > 0.0;
      if (finishOn || hairOn) {
-         float3 extNormal = float3(normal);
+         float3 extNormal = normalize(in.worldNormal);
+         if (!isFrontFace) { extNormal = -extNormal; }
+         if (effectiveHasNormalTexture) {
+             float2 extNormalUV = applyUvRows(uv, material.normalUvRow0, material.normalUvRow1);
+             float3 nMapF = float3(normalTexture.sample(textureSampler, extNormalUV).xyz) * 2.0 - 1.0;
+             nMapF.xy *= material.normalScale;
+             extNormal = mtoonApplyNormalMap(extNormal, normalize(nMapF), in.worldPosition, extNormalUV);
+         }
          float3 extView = mat_viewDir(uniforms, in.worldPosition);
          if (finishOn) {
              litColor += mtoon_float3(mtoonStylizedSpecular(
@@ -1756,12 +1763,12 @@ vertex VertexOut mtoon_outline_vertex(VertexIn in [[stage_in]],
  }
 
  out.worldNormal = worldNormal;
- out.viewNormal = half3(normalize((uniforms.viewMatrix * float4(worldNormal, 0.0)).xyz));
+ out.viewNormal = float3(normalize((uniforms.viewMatrix * float4(worldNormal, 0.0)).xyz));
  out.texCoord = in.texCoord;
- out.color = half4(in.color);
+ out.color = in.color;
 
  // View direction already calculated above for edge attenuation
- out.viewDirection = half3(viewDir);
+ out.viewDirection = float3(viewDir);
 
  return out;
 }
