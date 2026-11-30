@@ -3475,8 +3475,17 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
                 if preSkinnedBuf == nil, let jointBuffer = skinningSystem?.getJointMatricesBuffer() {
                     let byteOffset = skinningSystem?.getBufferOffset(for: skin) ?? skin.bufferByteOffset
                     encoderStateCache.setVertexBuffer(encoder, jointBuffer, offset: byteOffset, index: ResourceIndices.jointMatricesBuffer)
+                } else if let identityJoints = skinningSystem?.identityJointMatricesBuffer {
+                    // Pre-skinned draws never read the palette, but the skinned vertex
+                    // function still declares buffer(25); API validation requires a binding.
+                    encoderStateCache.setVertexBuffer(encoder, identityJoints, offset: 0, index: ResourceIndices.jointMatricesBuffer)
                 }
-            } else if hasSkinning && preSkinnedBuf == nil {
+            } else if hasSkinning {
+                // Rigid mesh in the skinned pipeline (node.skin == nil and the mesh
+                // doesn't carry usable JOINTS_0/WEIGHTS_0). Bind a dedicated
+                // identity-matrix buffer at the joint slot so this draw does NOT
+                // inherit whichever skin's joint palette was bound by the previous
+                // skinned draw (issue #161).
                 if let identityJoints = skinningSystem?.identityJointMatricesBuffer {
                     encoderStateCache.setVertexBuffer(encoder, identityJoints, offset: 0, index: ResourceIndices.jointMatricesBuffer)
                 }
@@ -3936,12 +3945,13 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
 
                 let mergeOutline = item.frameMergeOutline
                 let encodeMergedHull = MToonOutlineDraw.shouldEncodeMergedHull(merged: mergeOutline, debugMode: debugUVs)
-                if encodeMergedHull {
-                    bindOutlineWidthVertexTexture(
-                        encoder: encoder,
-                        material: drawMaterial,
-                        model: model)
-                }
+                // The main vertex functions declare the outline-width texture/sampler
+                // for the merged hull; bind them on every draw so API validation
+                // sees a binding even when this draw has no hull.
+                bindOutlineWidthVertexTexture(
+                    encoder: encoder,
+                    material: drawMaterial,
+                    model: model)
 
                 encoderStateCache.setFragmentBuffer(encoder, uniformsBuffer, offset: uniformOffset, index: 1)
 
@@ -4703,6 +4713,8 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
                    let jointBuffer = skinningSystem?.getJointMatricesBuffer() {
                     let byteOffset = skinningSystem?.getBufferOffset(for: skin) ?? skin.bufferByteOffset
                     encoder.setVertexBuffer(jointBuffer, offset: byteOffset, index: ResourceIndices.jointMatricesBuffer)
+                } else if let identityJoints = skinningSystem?.identityJointMatricesBuffer {
+                    encoder.setVertexBuffer(identityJoints, offset: 0, index: ResourceIndices.jointMatricesBuffer)
                 }
                 if primitive.firstPersonHiddenFlagsBuffer == nil && primitive.vertexCount > 0 {
                     let length = primitive.vertexCount * MemoryLayout<UInt8>.stride
@@ -5053,10 +5065,14 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
 
             bindOutlineWidthVertexTexture(encoder: encoder, material: material, model: model)
 
-            if isSkinned, preSkinnedBuf == nil, let skin = resolvedSkin,
-               let jointBuffer = skinningSystem?.getJointMatricesBuffer() {
-                let byteOffset = skinningSystem?.getBufferOffset(for: skin) ?? skin.bufferByteOffset
-                encoderStateCache.setVertexBuffer(encoder, jointBuffer, offset: byteOffset, index: ResourceIndices.jointMatricesBuffer)
+            if isSkinned {
+                if preSkinnedBuf == nil, let skin = resolvedSkin,
+                   let jointBuffer = skinningSystem?.getJointMatricesBuffer() {
+                    let byteOffset = skinningSystem?.getBufferOffset(for: skin) ?? skin.bufferByteOffset
+                    encoderStateCache.setVertexBuffer(encoder, jointBuffer, offset: byteOffset, index: ResourceIndices.jointMatricesBuffer)
+                } else if let identityJoints = skinningSystem?.identityJointMatricesBuffer {
+                    encoderStateCache.setVertexBuffer(encoder, identityJoints, offset: 0, index: ResourceIndices.jointMatricesBuffer)
+                }
             }
 
             if isSkinned {
