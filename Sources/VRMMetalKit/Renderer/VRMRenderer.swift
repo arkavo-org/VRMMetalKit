@@ -950,6 +950,7 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
     var uniformsBuffers: [MTLBuffer] = []
     var materialUniformsBuffers: [MTLBuffer] = []
     private var frameMaterialSlotCursor: Int = 0
+    private var materialSlotEpoch: UInt64 = 0
     private var currentUniformBufferIndex = 0
     var uniforms = Uniforms()
     let inflightSemaphore: DispatchSemaphore
@@ -1261,6 +1262,11 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
         var frameMergeOutline: Bool = false
         var frameResolvedPSO: MTLRenderPipelineState?
         var frameOutlineColorMatOffset: Int = -1
+        // `materialSlotEpoch` at which the cached offsets above were written. A view
+        // may reuse them only when they belong to the current frame's slot ring; an
+        // item culled in view 0 but visible in a later view resolves afresh.
+        var frameMaterialEpoch: UInt64 = 0
+        var frameOutlineMaterialEpoch: UInt64 = 0
 
         init(
             content: any VRMSceneContent,
@@ -2349,6 +2355,7 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
 
         if simulate {
             frameMaterialSlotCursor = 0
+            materialSlotEpoch &+= 1
             baseMToonUniformsByMaterial.removeAll(keepingCapacity: true)
 
             let clampedDeltaTime: Float
@@ -3841,6 +3848,7 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
             }
 
             let resolveFreshMaterial = simulate || compositePopulateMaterialSlots
+                || item.frameMaterialEpoch != materialSlotEpoch
             if !resolveFreshMaterial, let cachedPSO = item.frameResolvedPSO {
                 encoderStateCache.setRenderPipelineState(encoder, cachedPSO)
                 if lastPipelineState !== cachedPSO {
@@ -3930,6 +3938,7 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
                             isDoubleSided: isDoubleSided)
                     } ?? false
                     item.frameMergeOutline = mergeOutline
+                    item.frameMaterialEpoch = materialSlotEpoch
                     item.frameColorMatOffset = bindMaterialUniforms(
                         encoder: encoder,
                         uniforms: &mtoonUniforms,
@@ -4266,6 +4275,7 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
                 }
 
                 if resolveFreshMaterial {
+                    item.frameMaterialEpoch = materialSlotEpoch
                     item.frameColorMatOffset = bindMaterialUniforms(
                         encoder: encoder,
                         uniforms: &mtoonUniforms,
@@ -5026,7 +5036,7 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
                 encoderStateCache.invalidateVertexBuffer(index: ResourceIndices.uniformsBuffer)
             }
 
-            if simulate {
+            if simulate || compositePopulateMaterialSlots || item.frameOutlineMaterialEpoch != materialSlotEpoch {
                 guard var mtoonUniforms = material.withMToon({ mtoon in
                     baseMToonUniforms(material: material, mtoon: mtoon)
                 }) else {
@@ -5049,6 +5059,7 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
                     mtoonUniforms.outlineColorFactor = SIMD3<Float>(outlineOverride.x, outlineOverride.y, outlineOverride.z)
                 }
 
+                item.frameOutlineMaterialEpoch = materialSlotEpoch
                 item.frameOutlineColorMatOffset = bindMaterialUniforms(
                     encoder: encoder,
                     uniforms: &mtoonUniforms,
