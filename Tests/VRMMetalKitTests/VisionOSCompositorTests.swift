@@ -258,7 +258,7 @@ final class VisionOSCompositorTests: XCTestCase {
         let height = 96
         func makeColor() throws -> MTLTexture {
             let d = MTLTextureDescriptor.texture2DDescriptor(
-                pixelFormat: .bgra8Unorm_srgb, width: width, height: height, mipmapped: false)
+                pixelFormat: .bgra8Unorm, width: width, height: height, mipmapped: false)
             d.usage = [.renderTarget, .shaderRead]
             d.storageMode = .shared
             return try XCTUnwrap(device.makeTexture(descriptor: d))
