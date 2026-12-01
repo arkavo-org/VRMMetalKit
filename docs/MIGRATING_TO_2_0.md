@@ -2,7 +2,7 @@
 
 This guide covers everything that changes between **1.2.x** and **2.0**: API breaks, behaviour that changes without a compile error, and APIs removed with no replacement. If you are on 1.3.x or 1.4.0, the items marked **[1.3/1.4]** describe a different delta for you than for 1.2.x users; everything else applies to both. If you are on a 2.0 beta, read [Changes since 2.0.0-beta.4](#changes-since-200-beta4) first.
 
-2.0 changes default rendering on purpose in a few places (spec-driven material order, MToon fixes, VRM 0.x thumbs); [Default behaviour changes](#default-behaviour-changes) lists them all. The performance work in the final release follows one rule: **it must not change default output.** Lossy or approximate trade-offs are opt-in, and the golden render tests stay byte-identical to the previous 2.0 beta. The one exception is item 2 in that list.
+2.0 changes default rendering on purpose in a few places (spec-driven material order, MToon fixes, VRM 0.x thumbs); [Default behaviour changes](#default-behaviour-changes) lists them all. The performance work in the final release follows one rule: **it must not change default output.** Lossy or approximate trade-offs are opt-in. The golden render tests and the AvatarSample_U reference render are byte-identical to the previous 2.0 beta.
 
 ## Quick checklist
 
@@ -87,7 +87,7 @@ Most projects hit only these:
 - **`ResourceIndices.skinDataBuffer` is removed.** New constants: `occlusionTexture = 8`, `finishMapTexture = 9`.
 - **`MToonMaterialUniforms` is 592 bytes** (`MetalSizeConstants.mtoonMaterialSize`). Shaders that mirror the struct must be updated.
 - **The renderer's MSAA color texture is memoryless on Apple GPUs** (it falls back to private storage on Intel Macs and simulators). A pass built from `getMultisampleRenderPassDescriptor()` must keep its `.multisampleResolve` store action; a separate resolve pass cannot read the samples.
-- **Skinning runs once per frame in a compute pass.** Skinned vertices (with morphs applied) are written to a per-frame buffer, and the depth prepass, color pass, outlines and every stereo view read it instead of re-skinning in each vertex stage. Nothing to change in your code; see [Default behaviour changes](#default-behaviour-changes) for the edge-pixel difference this causes.
+- **Opt-in compute pre-skinning:** `RendererConfig(enableComputePreSkinning: true)` skins each vertex once per frame in a compute pass, and the depth prepass, color pass, outlines and stereo views read the result instead of skinning in their vertex stages. It is off by default because on an A18 Pro it made a 4-avatar frame about 1.6 ms slower on the GPU (vertex-stage skinning overlaps pixel work on tile-based GPUs; a compute pass that must finish first does not). It can also move a few silhouette pixels. Measure it on your target before enabling it.
 - **New: `VRMRenderer.drawComposite(renderers:to:depth:commandBuffer:renderPassDescriptor:)`** draws several avatars in one compute pass plus one render pass. Like `drawOffscreen`, it takes attachments and load/store actions from your descriptor unchanged.
 - **`CrowdFrameStepper.drawComposite`** now renders every avatar in that single pass (1.x used one pass per avatar with `.load`/`.store` between them). It still clears, resolves color into the descriptor's resolve texture when one is set, and discards depth. Avatars are drawn far to near.
 
@@ -115,7 +115,7 @@ engine.encodeFrame(instances: dancers, to: colorTexture, depth: depthTexture,
                    commandBuffer: commandBuffer, renderPassDescriptor: passDescriptor)
 ```
 
-What an instance costs: its own nodes, skins, materials and controllers, plus one `VRMRenderer` with per-frame joint palettes, morph outputs, pre-skinned vertices (about 1.4–2.4 MiB for VRoid-sized avatars) and SpringBone buffers. What it saves: the textures and mesh buffers, which dominate an avatar's memory (see [Performance](#performance)).
+What an instance costs: its own nodes, skins, materials and controllers, plus one `VRMRenderer` with per-frame joint palettes, morph outputs and SpringBone buffers (and, with `enableComputePreSkinning`, about 1.4–2.4 MiB of pre-skinned vertices for VRoid-sized avatars). What it saves: the textures and mesh buffers, which dominate an avatar's memory (see [Performance](#performance)).
 
 Treat the asset as read-only once instances exist: an edit to it (for example `VRMPrimitive.sanitizeJoints`, or editing the template model) is seen by every instance that shares the edited buffer. For stereo (visionOS) rendering of a single avatar, use `engine.renderer(for: instance).encodeCompositorViews(commandBuffer:views:)`. Multi-avatar stereo is not part of 2.0.
 
@@ -167,19 +167,18 @@ All new in 2.0: `VRMCosmeticAsset`, attachments (`VRMModel.attach`, `attachSkinn
 These compile unchanged but behave differently.
 
 1. **Spec-driven rendering.** `RendererConfig.legacyMaterialHeuristics` defaults to `false`: no material-name heuristics for face/eye/body ordering, no forced double-sided faces, no skin MASK→OPAQUE demotion, no non-MToon face white-albedo override. Draw order is OPAQUE, MASK, BLEND+ZWrite, BLEND, with per-view transparent sorting. `RendererConfig(legacyMaterialHeuristics: true)` restores 1.x.
-2. **Skinning in a compute pass** changes a handful of silhouette pixels. The math is the same as the vertex-stage skinning it replaces, but the GPU compiler contracts floating-point operations differently in a compute kernel, so skinned positions can differ in the last bit. Against the previous 2.0 beta, the AvatarSample_U reference render (1024×1024, 4× MSAA) differs in 29 edge pixels and is otherwise byte-identical; the MToon golden tests are byte-identical.
-3. **ARKit body smoothing works.** In 1.x, `SkeletonFilterManager.updateRotation` fed a constant into the filter, so rotation smoothing switched itself off after about 20 frames. It now filters the quaternion (hemisphere-aligned, renormalized). With `ARKitBodyDriver`'s default rotation EMA (α = 0.2) that adds roughly 4–5 frames of smoothing lag; lower the filter strength in `SkeletonSmoothingConfig` if you relied on unsmoothed tracking.
-4. **`renderer.disableSkinning` and `renderer.disableMorphs` take effect.** Both were declared but never read in 1.x.
-5. **Crowd compositing is one pass, far to near.** `CrowdFrameStepper` used array order with one pass per avatar; overlapping translucent parts of different avatars now blend back to front.
-6. **Cosmetic layer compositing keeps full precision between layers.** 1.x rounded each layer through an `rgba16Float` canvas; the fused pass does not, so composited texels can differ by 1–2/255. Unpremultiplying layer images now rounds exact .5 ties correctly (±1 on a few texels).
-7. **Texture sharing reaches cosmetics.** When base color and MToon shade use the same image, they now share one `MTLTexture`, so a `VRMTextureLayerStack` applied to base color also shows on the shade texture (as it already did for models that bound the same texture index to both).
-8. **`VRMLookAtController.update` no longer walks the whole model.** It updates the eye bones and their subtrees only. If you drive it outside the renderer and also need the rest of the hierarchy refreshed, call `model.updateNodeTransforms()` yourself.
-9. **Parallel mesh loading is on by default** (`.parallelMeshLoading`). Mesh order and errors are unchanged.
-10. **`VRMModel.gltf` is `nil` after load** and **CPU morph deltas are released** (see [Loading](#loading)).
-11. **Loader quotas are enforced** and **loads run off the caller's actor** (see [Loading](#loading)).
-12. **VRM 0.x thumbs** map `ThumbProximal`/`ThumbIntermediate` to the VRM 1.0 `ThumbMetacarpal`/`ThumbProximal` bones (1.2.x bound the wrong joint and dropped the intermediate one).
-13. **[1.3.x]** MToon fixes (authored mouth UVs are sampled, `rimMultiplyTexture` uses RGB, matcap and screen-space outlines on translated rigid meshes), wider VRMA bone-name matching, extra synthetic SpringBone colliders (hand paddles, skirt rings, hem radius inheritance), and stricter accessor and image bounds checks.
-14. **[1.4.0]** `LocomotionIngest.process` / the `VRMAProcess` CLI strip constant eye channels and normalise the rest pose by default (`--keep-eye-channels`, `--no-normalize-rest` opt out).
+2. **ARKit body smoothing works.** In 1.x, `SkeletonFilterManager.updateRotation` fed a constant into the filter, so rotation smoothing switched itself off after about 20 frames. It now filters the quaternion (hemisphere-aligned, renormalized). With `ARKitBodyDriver`'s default rotation EMA (α = 0.2) that adds roughly 4–5 frames of smoothing lag; lower the filter strength in `SkeletonSmoothingConfig` if you relied on unsmoothed tracking.
+3. **`renderer.disableSkinning` and `renderer.disableMorphs` take effect.** Both were declared but never read in 1.x.
+4. **Crowd compositing is one pass, far to near.** `CrowdFrameStepper` used array order with one pass per avatar; overlapping translucent parts of different avatars now blend back to front.
+5. **Cosmetic layer compositing keeps full precision between layers.** 1.x rounded each layer through an `rgba16Float` canvas; the fused pass does not, so composited texels can differ by 1–2/255. Unpremultiplying layer images now rounds exact .5 ties correctly (±1 on a few texels).
+6. **Texture sharing reaches cosmetics.** When base color and MToon shade use the same image, they now share one `MTLTexture`, so a `VRMTextureLayerStack` applied to base color also shows on the shade texture (as it already did for models that bound the same texture index to both).
+7. **`VRMLookAtController.update` no longer walks the whole model.** It updates the eye bones and their subtrees only. If you drive it outside the renderer and also need the rest of the hierarchy refreshed, call `model.updateNodeTransforms()` yourself.
+8. **Parallel mesh loading is on by default** (`.parallelMeshLoading`). Mesh order and errors are unchanged.
+9. **`VRMModel.gltf` is `nil` after load** and **CPU morph deltas are released** (see [Loading](#loading)).
+10. **Loader quotas are enforced** and **loads run off the caller's actor** (see [Loading](#loading)).
+11. **VRM 0.x thumbs** map `ThumbProximal`/`ThumbIntermediate` to the VRM 1.0 `ThumbMetacarpal`/`ThumbProximal` bones (1.2.x bound the wrong joint and dropped the intermediate one).
+12. **[1.3.x]** MToon fixes (authored mouth UVs are sampled, `rimMultiplyTexture` uses RGB, matcap and screen-space outlines on translated rigid meshes), wider VRMA bone-name matching, extra synthetic SpringBone colliders (hand paddles, skirt rings, hem radius inheritance), and stricter accessor and image bounds checks.
+13. **[1.4.0]** `LocomotionIngest.process` / the `VRMAProcess` CLI strip constant eye channels and normalise the rest pose by default (`--keep-eye-channels`, `--no-normalize-rest` opt out).
 
 ## Removed with no replacement
 
@@ -209,29 +208,48 @@ Everything below landed after the `2.0.0-beta.4` tag. Details are in the section
 - `VRMAttributeVertex` layout changed (64 bytes).
 - `morphPositionsSoA` is block-sparse; `morphNormalsSoA` and `baseNormalsBuffer` are removed; `basePositionsBuffer` aliases `vertexBuffer`; the dense `applyMorphsCompute` overloads are internal; `getOrCreateMorphedPositionBuffer(for:vertexCount:)` gained `frameSlot:`.
 - New: `VRMAsset`, `VRMInstance`, `VRMRenderEngine`, `VRMRenderer.drawComposite`, `ARKitBlendShape`, `VRMVisemeWeights`, `TextureLoader.deduplicationKey`, `BufferLoader.clearAccessorCaches()`, `VRMHumanoidBone.ordinal`.
-- Behaviour: compute pre-skinning, ARKit rotation smoothing, `disableSkinning`/`disableMorphs`, single-pass crowd compositing, parallel mesh loading by default, texture dedupe, memoryless MSAA (items 2–9 in [Default behaviour changes](#default-behaviour-changes)).
+- New opt-in: `RendererConfig.enableComputePreSkinning`.
+- Behaviour: ARKit rotation smoothing, `disableSkinning`/`disableMorphs`, single-pass crowd compositing, parallel mesh loading by default, texture dedupe, memoryless MSAA (items 2–8 in [Default behaviour changes](#default-behaviour-changes)).
 
 ## Performance
 
-Measured with `VRMBenchmark` (release build) on an Apple M4 Max, macOS 27.2, comparing 2.0.0-beta.4+#504 (`b8cf1a2`) against this release. Each scenario ran three times, alternating builds; figures are medians. Render runs used `Walk.vrma` with SpringBone on, 1024×1024, 600 frames (400 for the crowd).
+Both builds compared `2.0.0-beta.4` plus #501, #503 and #504 (`b8cf1a2`, "before") against this release ("after"), with default settings. Each scenario ran three times, alternating builds; figures are medians. Render runs play `Walk.vrma` with SpringBone on at 1024×1024.
+
+**iPhone 16 Pro Max (A18 Pro), iOS 27.2.** A small host app runs each scenario in its own launch; GPU time comes from command-buffer timestamps. The phone stayed at nominal thermal state.
 
 | Scenario | Metric | Before | After | Change |
 |---|---|---:|---:|---:|
-| AvatarSample_U, 1 avatar | peak process memory | 825 MiB | 663 MiB | −20% |
-| | CPU per frame (animation + encode) | 0.143 ms | 0.122 ms | −14% |
-| | animation update | 0.036 ms | 0.016 ms | −56% |
-| | node transform update | 0.020 ms | 0.011 ms | −47% |
-| | GPU wait | 0.428 ms | 0.418 ms | −2% |
-| AvatarSample_U, 4× MSAA | peak process memory | 843 MiB | 698 MiB | −17% |
-| AvatarSample_U, 4 avatars | peak process memory | 1,641 MiB | 682 MiB | −58% |
-| | CPU per frame | 0.595 ms | 0.448 ms | −25% |
-| | GPU wait | 0.720 ms | 0.544 ms | −24% |
-| vroid_default_F, 1 avatar | peak process memory | 792 MiB | 647 MiB | −18% |
-| AvatarSample_U, load | time / peak memory | 201 ms / 406 MiB | 192 ms / 250 MiB | −4% / −38% |
-| vroid_default_F, load | time / peak memory | 218 ms / 405 MiB | 208 ms / 236 MiB | −5% / −42% |
+| Load AvatarSample_U | time / peak memory | 237 ms / 384 MiB | 225 ms / 255 MiB | −5% / −34% |
+| 1 avatar | peak memory | 450 MiB | 326 MiB | −28% |
+| | CPU encode | 1.22 ms | 0.93 ms | −24% |
+| | GPU time | 2.17 ms | 2.12 ms | −2% |
+| | frame time | 4.08 ms | 3.64 ms | −11% |
+| 1 avatar, 4× MSAA | peak memory | 484 MiB | 361 MiB | −25% |
+| | CPU encode | 1.38 ms | 0.91 ms | −34% |
+| | GPU time | 2.38 ms | 2.29 ms | −4% |
+| | frame time | 4.59 ms | 3.67 ms | −20% |
+| 4 avatars | peak memory | 1,263 MiB | 339 MiB | −73% |
+| | GPU allocations | 1,075 MiB | 209 MiB | −81% |
+| | CPU encode | 3.40 ms | 2.91 ms | −14% |
+| | GPU time | 3.39 ms | 3.35 ms | −1% |
+| | frame time | 7.82 ms | 7.31 ms | −7% |
+
+**Apple M4 Max, macOS 27.2** (`VRMBenchmark`, release build; 600 frames, 400 for the crowd).
+
+| Scenario | Metric | Before | After | Change |
+|---|---|---:|---:|---:|
+| 1 avatar | peak process memory | 821 MiB | 660 MiB | −20% |
+| | CPU per frame (animation + encode) | 0.139 ms | 0.109 ms | −22% |
+| | GPU wait | 0.313 ms | 0.307 ms | −2% |
+| 4 avatars | peak process memory | 1,639 MiB | 674 MiB | −59% |
+| | CPU per frame | 0.547 ms | 0.397 ms | −28% |
+| | GPU wait | 0.517 ms | 0.390 ms | −25% |
+| Load AvatarSample_U / vroid_default_F | peak memory | 409 / 402 MiB | 251 / 238 MiB | −39% / −41% |
 
 Notes:
 
-- **The 4-avatar row compares two different ways of building a crowd.** "Before" loads the VRM four times and draws four render passes; "after" makes four `VRMInstance`s of one `VRMAsset` and draws them with `drawComposite`. That is the change 2.0 is for, but a 2.0 app that still loads four separate models keeps most of the 1.x memory cost.
-- Single-avatar memory drops because VRoid's split meshes now share one set of vertex and morph buffers, morph deltas are stored block-sparse, unused morph-normal and base-position copies are gone, and vertex attributes shrink from 80 to 64 bytes.
-- GPU time on the M4 Max is flat for one avatar. Work removed by compute pre-skinning (skinning once instead of once per pass) and by keeping opaque MToon pipelines free of `discard_fragment` (so tile-based GPUs keep hidden-surface removal) matters most on iPhone, iPad and Vision Pro. Those devices were not measured for this guide.
+- **The 4-avatar rows compare two ways of building a crowd.** "Before" loads the VRM four times and draws four render passes; "after" makes four `VRMInstance`s of one `VRMAsset` and draws them with `drawComposite`. A 2.0 app that still loads four separate models keeps most of the 1.x memory cost.
+- **Memory** drops because VRoid's split meshes share one set of vertex and morph buffers, morph deltas are stored block-sparse, unused morph-normal and base-position copies are gone, vertex attributes shrink from 80 to 64 bytes, and instances share textures and mesh buffers.
+- **CPU** drops mainly in animation (retargeting constants folded per track) and node transform updates (a cached topological schedule instead of recursive walks).
+- **GPU time is unchanged for one avatar on both devices.** The single render pass saves GPU time for crowds on the M4 Max but is neutral on the A18 Pro at 1× MSAA.
+- **Compute pre-skinning stays opt-in for this reason:** with it on, the same 4-avatar frame took 4.95 ms of GPU time on the A18 Pro instead of 3.30 ms.
