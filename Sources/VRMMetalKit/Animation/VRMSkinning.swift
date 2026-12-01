@@ -26,7 +26,7 @@ import simd
 /// ## Discussion
 /// `VRMSkinningSystem` allocates a ring of `MTLBuffer` palettes, one per
 /// renderer in-flight slot. Each palette covers every ``VRMSkin`` in the model.
-/// Each skin records its own offset (``VRMSkin/matrixOffset`` and
+/// Each skin records its own 256-byte-aligned offset (``VRMSkin/matrixOffset`` and
 /// ``VRMSkin/bufferByteOffset``) so per-skin draws bind a view onto the
 /// selected frame buffer rather than allocating per-skin buffers. The renderer
 /// selects a slot only after acquiring it and retains it across compositor views.
@@ -55,6 +55,21 @@ import simd
 /// warning if a draw references a palette that wasn't refreshed for the
 /// current frame.
 public final class VRMSkinningSystem {
+    /// Minimum buffer offset alignment required by Metal for `constant` address-space
+    /// buffer bindings (256 bytes = 4 `float4x4` matrices). Aligning each non-empty
+    /// skin slice to this boundary keeps every per-skin `setVertexBuffer`/`setBuffer`
+    /// offset valid across both `constant` and `device` shader bindings under Metal
+    /// API Validation.
+    static let bufferOffsetAlignment = 256
+
+    private static func alignedMatrixCount(for jointCount: Int) -> Int {
+        guard jointCount > 0 else { return 0 }
+        let matrixSize = MemoryLayout<float4x4>.stride
+        precondition(bufferOffsetAlignment % matrixSize == 0)
+        let matricesPerBlock = bufferOffsetAlignment / matrixSize
+        return (jointCount + matricesPerBlock - 1) & ~(matricesPerBlock - 1)
+    }
+
     private struct SkinSlot {
         var matrixOffset: Int
         var bufferByteOffset: Int
@@ -182,10 +197,11 @@ public final class VRMSkinningSystem {
             orderedSkinIDs.append(id)
             lastSyncedJointCounts.append(skinMatrixCount)
 
-            currentOffset += skinMatrixCount
-            currentByteOffset += skinMatrixCount * matrixSize
+            let alignedMatrixCount = Self.alignedMatrixCount(for: skinMatrixCount)
+            currentOffset += alignedMatrixCount
+            currentByteOffset += alignedMatrixCount * matrixSize
 
-            vrmLog("[SKINNING] Skin \(index) '\(skin.name ?? "unnamed")': \(skinMatrixCount) joints, offset=\(skin.matrixOffset), byteOffset=\(skin.bufferByteOffset)")
+            vrmLog("[SKINNING] Skin \(index) '\(skin.name ?? "unnamed")': \(skinMatrixCount) joints (aligned=\(alignedMatrixCount)), offset=\(skin.matrixOffset), byteOffset=\(skin.bufferByteOffset)")
         }
 
         totalMatrixCount = currentOffset
@@ -325,7 +341,8 @@ public final class VRMSkinningSystem {
         return skinSlots[ObjectIdentifier(skin)]?.bufferByteOffset ?? skin.bufferByteOffset
     }
 
-    /// Returns the total joint count across all configured skins (unpadded).
+    /// Returns the total matrix count allocated across all configured skins,
+    /// including per-skin 256-byte alignment padding (excluding the safety tail).
     public func getTotalMatrixCount() -> Int {
         return totalMatrixCount
     }

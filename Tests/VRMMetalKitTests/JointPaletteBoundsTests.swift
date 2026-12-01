@@ -63,8 +63,8 @@ final class JointPaletteBoundsTests: XCTestCase {
     }
 
     /// Tightest boundary: a trailing zero-joint skin sits at
-    /// `matrixOffset == totalMatrixCount`, so the clamp needs the full
-    /// `maxJointCount` tail past the live matrices.
+    /// `matrixOffset == totalMatrixCount` (256-byte aligned after the 3-joint skin),
+    /// so the clamp needs the full `maxJointCount` tail past the live matrices.
     func testPaletteCoversClampIndexForTrailingZeroJointSkin() throws {
         try ensureDevice()
         let system = VRMSkinningSystem(device: device)
@@ -72,7 +72,9 @@ final class JointPaletteBoundsTests: XCTestCase {
         system.setupForSkins(skins)
 
         let buffer = try XCTUnwrap(system.getJointMatricesBuffer())
-        XCTAssertEqual(skins[1].matrixOffset, 3, "Zero-joint skin must sit at the end of the live range")
+        XCTAssertEqual(skins[1].matrixOffset, 4, "Zero-joint skin must sit at the 256-byte-aligned end of the live range")
+        XCTAssertEqual(skins[1].bufferByteOffset, VRMSkinningSystem.bufferOffsetAlignment)
+        XCTAssertEqual(skins[1].matrixOffset, system.getTotalMatrixCount())
         let requiredMatrices = skins[1].matrixOffset + VRMConstants.Animation.maxJointCount
 
         XCTAssertGreaterThanOrEqual(
@@ -81,8 +83,8 @@ final class JointPaletteBoundsTests: XCTestCase {
             "must still be in-bounds")
     }
 
-    /// The tail must be identity so an accidental clamped read yields
-    /// un-transformed geometry rather than garbage.
+    /// The tail and inter-skin alignment padding must stay identity so an
+    /// accidental clamped read yields un-transformed geometry rather than garbage.
     func testPaletteTailIsIdentity() throws {
         try ensureDevice()
         let system = VRMSkinningSystem(device: device)
@@ -94,13 +96,115 @@ final class JointPaletteBoundsTests: XCTestCase {
 
         let buffer = try XCTUnwrap(system.getJointMatricesBuffer())
         let count = buffer.length / Self.stride
-        let liveCount = 12
+        let liveCount = system.getTotalMatrixCount()
+        XCTAssertEqual(liveCount, 16, "5-joint and 7-joint skins each align to 8 matrices (512 bytes)")
         XCTAssertGreaterThan(count, liveCount, "Palette must carry a padding tail")
 
         let pointer = buffer.contents().bindMemory(to: float4x4.self, capacity: count)
+        for i in 5..<8 {
+            XCTAssertEqual(pointer[i], matrix_identity_float4x4,
+                           "Inter-skin padding matrix \(i) must be identity, got \(pointer[i])")
+        }
+        XCTAssertEqual(pointer[15], matrix_identity_float4x4,
+                       "Trailing alignment matrix 15 must be identity, got \(pointer[15])")
         for i in liveCount..<count {
             XCTAssertEqual(pointer[i], matrix_identity_float4x4,
                            "Padding matrix \(i) must be identity, got \(pointer[i])")
+        }
+    }
+
+    /// Every skin's `bufferByteOffset` must be a multiple of 256 bytes so
+    /// per-skin `setVertexBuffer`/`setBuffer` bindings pass Metal API Validation
+    /// for `constant` address-space buffers (e.g. a 55-joint skin followed by
+    /// skin 1 must advance to 3584 bytes, not 3520).
+    func testMultiSkinOffsetsAre256ByteAligned() throws {
+        try ensureDevice()
+        let jointCounts = [55, 1, 0, 2, 3, 4, 5, 17, 64]
+        let skins = jointCounts.enumerated().map { idx, count -> VRMSkin in
+            let skin = makeSkin(name: "skin\(idx)", jointCount: count)
+            for (jIdx, joint) in skin.joints.enumerated() {
+                joint.translation = SIMD3<Float>(Float(idx + 1), Float(jIdx), 0)
+                joint.updateLocalMatrix()
+                joint.updateWorldTransform()
+            }
+            return skin
+        }
+
+        let system = VRMSkinningSystem(device: device)
+        system.setupForSkins(skins)
+
+        XCTAssertEqual(skins[0].bufferByteOffset, 0)
+        XCTAssertEqual(skins[1].bufferByteOffset, 3584,
+                       "55 joints (3520 B) must pad up to 3584 B (56 matrices) for 256-byte alignment")
+
+        for (idx, skin) in skins.enumerated() {
+            let offset = system.getBufferOffset(for: skin)
+            XCTAssertEqual(offset, skin.bufferByteOffset)
+            XCTAssertEqual(offset % VRMSkinningSystem.bufferOffsetAlignment, 0,
+                           "Skin \(idx) offset \(offset) must be a multiple of 256")
+            XCTAssertEqual(skin.matrixOffset * Self.stride, offset)
+            if idx + 1 < skins.count {
+                let endByte = offset + skin.joints.count * Self.stride
+                XCTAssertLessThanOrEqual(endByte, skins[idx + 1].bufferByteOffset,
+                                         "Skin \(idx) slice must not overlap skin \(idx + 1)")
+            }
+            system.updateJointMatrices(for: skin)
+        }
+
+        let buffer = try XCTUnwrap(system.getJointMatricesBuffer())
+        let basePtr = buffer.contents()
+        for (idx, skin) in skins.enumerated() where !skin.joints.isEmpty {
+            let firstMat = basePtr.advanced(by: skin.bufferByteOffset).load(as: float4x4.self)
+            XCTAssertEqual(firstMat.columns.3.x, Float(idx + 1), accuracy: 1e-5,
+                           "Skin \(idx) joint 0 must land at its aligned offset without clobbering")
+            let nextAlignedEnd = (skin.joints.count + 3) & ~3
+            for pad in skin.joints.count..<nextAlignedEnd {
+                let padMat = basePtr
+                    .advanced(by: skin.bufferByteOffset + pad * Self.stride)
+                    .load(as: float4x4.self)
+                XCTAssertEqual(padMat, matrix_identity_float4x4,
+                               "Skin \(idx) alignment pad slot \(pad) must remain identity")
+            }
+        }
+    }
+
+    /// Multi-skin offscreen render matching a 55-joint body skin + secondary
+    /// wearable skin across standard vertex skinning, depth prepass, and
+    /// compute pre-skinning.
+    func testMultiSkinRenderDrawsWith256ByteAlignedOffsets() throws {
+        try ensureDevice()
+        let model = try makeMultiSkinModel(skin0Joints: 55, skin1Joints: 5)
+
+        for (depthPrepass, computePreSkinning) in [(false, false), (true, false), (false, true)] {
+            var config = RendererConfig()
+            config.sampleCount = 1
+            config.strict = .off
+            config.enableDepthPrepass = depthPrepass
+            config.enableComputePreSkinning = computePreSkinning
+
+            let renderer = VRMRenderer(device: device, config: config)
+            renderer.performanceTracker = PerformanceTracker()
+            renderer.loadModel(model)
+            renderer.viewMatrix = matrix_identity_float4x4
+            renderer.projectionMatrix = matrix_identity_float4x4
+
+            let depth = try renderDepth(renderer: renderer)
+            let size = Self.renderSize
+            let leftWritten = (0..<size).contains { y in
+                (0..<(size / 2)).contains { x in depth[y * size + x] < 0.999 }
+            }
+            let rightWritten = (0..<size).contains { y in
+                ((size / 2)..<size).contains { x in depth[y * size + x] < 0.999 }
+            }
+            XCTAssertTrue(leftWritten,
+                          "Skin 0 triangle must draw (depthPrepass=\(depthPrepass), computePreSkinning=\(computePreSkinning))")
+            XCTAssertTrue(rightWritten,
+                          "Skin 1 triangle must draw (depthPrepass=\(depthPrepass), computePreSkinning=\(computePreSkinning))")
+            let metrics = try XCTUnwrap(renderer.getPerformanceMetrics())
+            XCTAssertGreaterThanOrEqual(metrics.drawCalls, 2,
+                                        "Both skin 0 and skin 1 meshes must issue draws")
+            XCTAssertEqual(model.skins[1].bufferByteOffset % VRMSkinningSystem.bufferOffsetAlignment, 0)
+            XCTAssertEqual(model.skins[1].bufferByteOffset, 3584)
         }
     }
 
@@ -264,6 +368,93 @@ final class JointPaletteBoundsTests: XCTestCase {
         return model
     }
 
+    private func makeMultiSkinModel(skin0Joints: Int, skin1Joints: Int) throws -> VRMModel {
+        var nodeEntries: [String] = ["{\"name\":\"root\"}"]
+        for i in 0..<skin0Joints {
+            nodeEntries.append("{\"name\":\"s0_j\(i)\"}")
+        }
+        for i in 0..<skin1Joints {
+            nodeEntries.append("{\"name\":\"s1_j\(i)\"}")
+        }
+        nodeEntries.append("{\"name\":\"mesh0_node\"}")
+        nodeEntries.append("{\"name\":\"mesh1_node\"}")
+
+        let gltfJSON = """
+        {"asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0]}],"nodes":[\(nodeEntries.joined(separator: ","))]}
+        """
+        let gltf = try JSONDecoder().decode(GLTFDocument.self, from: gltfJSON.data(using: .utf8)!)
+        let model = VRMModel(
+            specVersion: .v1_0,
+            meta: VRMMeta(licenseUrl: "https://vrm.dev/licenses/1.0/"),
+            humanoid: nil,
+            gltf: gltf
+        )
+        for (i, gltfNode) in (gltf.nodes ?? []).enumerated() {
+            model.nodes.append(VRMNode(index: i, gltfNode: gltfNode))
+        }
+        let nodes = model.nodes
+        let root = nodes[0]
+        for i in 1..<nodes.count {
+            nodes[i].parent = root
+            root.children.append(nodes[i])
+        }
+
+        let mesh0NodeIndex = 1 + skin0Joints + skin1Joints
+        let mesh1NodeIndex = mesh0NodeIndex + 1
+        nodes[mesh0NodeIndex].mesh = 0
+        nodes[mesh0NodeIndex].skin = 0
+        nodes[mesh1NodeIndex].mesh = 1
+        nodes[mesh1NodeIndex].skin = 1
+        root.updateWorldTransform()
+
+        let skin0 = VRMSkin(name: "body")
+        skin0.joints = Array(nodes[1..<(1 + skin0Joints)])
+        skin0.inverseBindMatrices = Array(repeating: matrix_identity_float4x4, count: skin0Joints)
+
+        let skin1 = VRMSkin(name: "wearable")
+        skin1.joints = Array(nodes[(1 + skin0Joints)..<mesh0NodeIndex])
+        skin1.inverseBindMatrices = Array(repeating: matrix_identity_float4x4, count: skin1Joints)
+        model.skins = [skin0, skin1]
+
+        func makeTriangleMesh(name: String, xOffset: Float, jointIndex: UInt32) -> VRMMesh {
+            let mesh = VRMMesh(name: name)
+            let primitive = VRMPrimitive()
+            var verts = [VRMVertex(), VRMVertex(), VRMVertex()]
+            verts[0].position = SIMD3<Float>(xOffset - 0.25, -0.25, 0)
+            verts[1].position = SIMD3<Float>(xOffset + 0.25, -0.25, 0)
+            verts[2].position = SIMD3<Float>(xOffset,         0.25, 0)
+            for i in 0..<3 {
+                verts[i].normal = SIMD3<Float>(0, 0, 1)
+                verts[i].texCoord = SIMD2<Float>(0, 0)
+                verts[i].color = SIMD4<Float>(1, 1, 1, 1)
+                verts[i].joints = SIMD4<UInt32>(jointIndex, 0, 0, 0)
+                verts[i].weights = SIMD4<Float>(1, 0, 0, 0)
+            }
+            primitive.uploadVertices(verts, device: device)
+            primitive.localMin = SIMD3<Float>(xOffset - 0.25, -0.25, 0)
+            primitive.localMax = SIMD3<Float>(xOffset + 0.25,  0.25, 0)
+            let indices: [UInt16] = [0, 1, 2]
+            primitive.indexBuffer = device.makeBuffer(
+                bytes: indices, length: 3 * MemoryLayout<UInt16>.stride, options: .storageModeShared)
+            primitive.indexCount = 3
+            primitive.indexType = .uint16
+            primitive.indexBufferOffset = 0
+            primitive.primitiveType = .triangle
+            primitive.hasNormals = true
+            primitive.hasJoints = true
+            primitive.hasWeights = true
+            primitive.requiredPaletteSize = Int(jointIndex) + 1
+            mesh.primitives = [primitive]
+            return mesh
+        }
+
+        model.meshes = [
+            makeTriangleMesh(name: "tri_skin0", xOffset: -0.35, jointIndex: UInt32(skin0Joints - 1)),
+            makeTriangleMesh(name: "tri_skin1", xOffset:  0.35, jointIndex: UInt32(skin1Joints - 1)),
+        ]
+        return model
+    }
+
     // MARK: - Offscreen render helpers
 
     private static let renderSize = 64
@@ -289,6 +480,10 @@ final class JointPaletteBoundsTests: XCTestCase {
     /// `makeTexture` instead of returning nil, so there is nothing to guard on.
     private func renderDepth(model: VRMModel, depthPrepass: Bool) throws -> [Float] {
         let renderer = makeRenderer(model: model, depthPrepass: depthPrepass)
+        return try renderDepth(renderer: renderer)
+    }
+
+    private func renderDepth(renderer: VRMRenderer) throws -> [Float] {
         let size = Self.renderSize
         let bytesPerRow = size * MemoryLayout<Float>.stride
 
@@ -338,6 +533,7 @@ final class JointPaletteBoundsTests: XCTestCase {
 
         cb.commit()
         cb.waitUntilCompleted()
+        XCTAssertNil(cb.error, "GPU command buffer failed: \(String(describing: cb.error))")
 
         let pointer = readback.contents().bindMemory(to: Float.self, capacity: size * size)
         return Array(UnsafeBufferPointer(start: pointer, count: size * size))
@@ -378,6 +574,7 @@ final class JointPaletteBoundsTests: XCTestCase {
             to: colorTex, depth: depthTex, commandBuffer: cb, renderPassDescriptor: rpd)
         cb.commit()
         cb.waitUntilCompleted()
+        XCTAssertNil(cb.error, "GPU command buffer failed: \(String(describing: cb.error))")
 
         let metrics = try XCTUnwrap(renderer.getPerformanceMetrics())
         return metrics.drawCalls
