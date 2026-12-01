@@ -44,6 +44,81 @@ public struct BenchmarkReport: Codable, Equatable, Sendable {
     /// backward-compatible (the comparator gates the intersection), so it does
     /// not require a schema bump.
     public let stats: [String: FrameStatsSnapshot]
+    /// Present for crowd runs (`--mode crowd`); absent in other and older reports.
+    public let crowd: Crowd?
+
+    public struct Crowd: Codable, Equatable, Sendable {
+        /// Everything that changes the work a crowd frame does. Baselines are only
+        /// compared when these match.
+        public struct Workload: Codable, Equatable, Sendable {
+            public let avatarCount: Int
+            public let spacing: Float
+            public let layout: String
+            /// `instance` (VRMInstances of one VRMAsset) or `separate` (one load per avatar).
+            public let load: String
+            public let policy: String
+            public let submission: String
+            public let framesInFlight: Int
+            public let fps: Double
+            public let springBoneEnabled: Bool
+            public let outlineScale: Float
+            public let cameraOffsetY: Float
+            public let depthPrepass: Bool
+            public let wireframe: Bool
+            public let debugUVs: Int32
+
+            public init(avatarCount: Int, spacing: Float, layout: String, load: String, policy: String,
+                        submission: String, framesInFlight: Int, fps: Double,
+                        springBoneEnabled: Bool, outlineScale: Float, cameraOffsetY: Float,
+                        depthPrepass: Bool, wireframe: Bool, debugUVs: Int32) {
+                self.avatarCount = avatarCount
+                self.spacing = spacing
+                self.layout = layout
+                self.load = load
+                self.policy = policy
+                self.submission = submission
+                self.framesInFlight = framesInFlight
+                self.fps = fps
+                self.springBoneEnabled = springBoneEnabled
+                self.outlineScale = outlineScale
+                self.cameraOffsetY = cameraOffsetY
+                self.depthPrepass = depthPrepass
+                self.wireframe = wireframe
+                self.debugUVs = debugUVs
+            }
+        }
+
+        public let workload: Workload
+        public let device: String
+        public let osVersion: String
+        public let metalAllocatedBytes: Int
+        public let loadMilliseconds: Double
+        public let wallMilliseconds: Double
+        /// Mean counters per scene frame, including avatars the scheduler skipped.
+        public let counters: [String: Double]
+
+        public init(workload: Workload, device: String, osVersion: String, metalAllocatedBytes: Int,
+                    loadMilliseconds: Double, wallMilliseconds: Double, counters: [String: Double]) {
+            self.workload = workload
+            self.device = device
+            self.osVersion = osVersion
+            self.metalAllocatedBytes = metalAllocatedBytes
+            self.loadMilliseconds = loadMilliseconds
+            self.wallMilliseconds = wallMilliseconds
+            self.counters = counters
+        }
+    }
+
+    /// Whether two reports measured the same workload. Reports without crowd data
+    /// match each other; a crowd report matches only the same crowd workload, model,
+    /// animation and renderer configuration.
+    public static func workloadsMatch(baseline: BenchmarkReport, current: BenchmarkReport) -> Bool {
+        guard baseline.crowd != nil || current.crowd != nil else { return true }
+        return baseline.crowd?.workload == current.crowd?.workload
+            && baseline.config == current.config
+            && baseline.input.vrm == current.input.vrm
+            && baseline.input.vrma == current.input.vrma
+    }
 
     public struct Input: Codable, Equatable, Sendable {
         public let vrm: String?
@@ -119,7 +194,7 @@ public struct BenchmarkReport: Codable, Equatable, Sendable {
     }
 
     public init(timestamp: Date, label: String, input: Input, config: Config,
-                system: System, stats: [String: FrameStatsSnapshot]) {
+                system: System, stats: [String: FrameStatsSnapshot], crowd: Crowd? = nil) {
         self.schemaVersion = Self.currentSchemaVersion
         self.timestamp = timestamp
         self.label = label
@@ -127,6 +202,7 @@ public struct BenchmarkReport: Codable, Equatable, Sendable {
         self.config = config
         self.system = system
         self.stats = stats
+        self.crowd = crowd
     }
 
     /// Encodes the report as pretty JSON with sorted keys and ISO-8601 timestamps.

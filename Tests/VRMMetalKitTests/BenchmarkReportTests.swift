@@ -202,4 +202,38 @@ final class BenchmarkReportTests: XCTestCase {
         XCTAssertTrue(table.contains("render.median"))
         XCTAssertTrue(table.contains("FAIL"))
     }
+
+    func testCrowdMetadataRoundTripsAndLegacyReportsRemainReadable() throws {
+        let legacy = makeReport(label: "legacy", render: (1, 2), encode: (0.5, 1))
+        XCTAssertNil(try BenchmarkReport.decode(from: legacy.encodeJSON()).crowd)
+        let crowd = BenchmarkReport.Crowd(
+            workload: .init(avatarCount: 64, spacing: 1.2, layout: "grid", load: "instance", policy: "full",
+                            submission: "shared", framesInFlight: 3, fps: 60, springBoneEnabled: true,
+                            outlineScale: 1, cameraOffsetY: 0, depthPrepass: false, wireframe: false, debugUVs: 0),
+            device: "Test GPU", osVersion: "Test OS", metalAllocatedBytes: 1024,
+            loadMilliseconds: 10, wallMilliseconds: 100,
+            counters: ["drawCalls": 1280, "visibleAvatars": 64])
+        let report = BenchmarkReport(timestamp: legacy.timestamp, label: legacy.label, input: legacy.input,
+                                     config: legacy.config, system: legacy.system, stats: legacy.stats, crowd: crowd)
+        XCTAssertEqual(try BenchmarkReport.decode(from: report.encodeJSON()), report)
+    }
+
+    func testCrowdBaselineWithADifferentWorkloadIsRejected() {
+        let base = makeReport(label: "base", render: (1, 2), encode: (0.5, 1))
+        func crowd(load: String) -> BenchmarkReport.Crowd {
+            .init(workload: .init(avatarCount: 8, spacing: 1.2, layout: "grid", load: load, policy: "full",
+                                  submission: "shared", framesInFlight: 3, fps: 60, springBoneEnabled: true,
+                                  outlineScale: 1, cameraOffsetY: 0, depthPrepass: false, wireframe: false, debugUVs: 0),
+                  device: "GPU", osVersion: "OS", metalAllocatedBytes: 0,
+                  loadMilliseconds: 0, wallMilliseconds: 0, counters: [:])
+        }
+        func with(_ crowd: BenchmarkReport.Crowd?) -> BenchmarkReport {
+            BenchmarkReport(timestamp: base.timestamp, label: base.label, input: base.input,
+                            config: base.config, system: base.system, stats: base.stats, crowd: crowd)
+        }
+        XCTAssertTrue(BenchmarkReport.workloadsMatch(baseline: with(crowd(load: "instance")), current: with(crowd(load: "instance"))))
+        XCTAssertFalse(BenchmarkReport.workloadsMatch(baseline: with(crowd(load: "instance")), current: with(crowd(load: "separate"))))
+        XCTAssertFalse(BenchmarkReport.workloadsMatch(baseline: with(nil), current: with(crowd(load: "instance"))))
+        XCTAssertTrue(BenchmarkReport.workloadsMatch(baseline: with(nil), current: with(nil)))
+    }
 }

@@ -59,6 +59,11 @@ struct BenchmarkOptions {
     var avatarSpacing: Float = 1.2            // --avatar-spacing M (meters between avatars)
     var visionOSSubmit: String = "preferred"  // preferred | host
     var visionOSViews: Int = 2
+    var crowdPolicy: String = "full"          // --crowd-policy full | balanced
+    var crowdSubmit: String = "shared"        // --crowd-submit shared | individual
+    var crowdLayout: String = "grid"          // --crowd-layout grid | stack
+    var crowdLoad: String = "instance"        // --crowd-load instance | separate
+    var framesInFlight: Int = 3               // --frames-in-flight 1...3 (crowd mode)
 }
 
 extension BenchmarkOptions {
@@ -106,7 +111,7 @@ func usage() {
                        animation playback so skinning and spring physics
                        do real work each frame (recommended).
       --mode NAME      Benchmark mode: render, animation, transforms, load,
-                       pipeline, visionos (default render). 'pipeline' needs
+                       pipeline, visionos, crowd (default render). 'pipeline' needs
                        no input model. 'visionos' is a stereo reverse-Z
                        compositor-shaped offscreen path (see --visionos-submit).
       --loading NAME   Loading options preset: default, safe, or max
@@ -149,6 +154,16 @@ func usage() {
                          N copies of the model are placed in a row; tests
                          multi-avatar throughput for Game of Mods.
       --avatar-spacing M Distance between avatars in meters (default 1.2).
+      --crowd-policy P full or balanced (8 nearest at full quality; the rest
+                       sample animation at 30 Hz, use low physics and freeze
+                       morphs). Crowd mode only. Default full.
+      --crowd-submit S shared (one pass) or individual (one pass per avatar,
+                       same order). Default shared.
+      --crowd-layout L grid or stack (overdraw stress). Default grid.
+      --crowd-load L   instance (VRMInstances of one VRMAsset) or separate
+                       (one load per avatar). Default instance.
+      --frames-in-flight N  1...3 command buffers in flight (crowd mode,
+                       default 3). Physics advances by 1/fps per frame.
       --visionos-submit S  preferred (simulate once, raster per eye) or
                          host (one drawOffscreen per eye). Default preferred.
       --visionos-views N Stereo view count for --mode visionos (default 2).
@@ -289,6 +304,21 @@ func parseArguments() -> BenchmarkOptions? {
         case "--visionos-views":
             guard let v = nextValue(for: a) else { return nil }
             opts.visionOSViews = max(1, Int(v) ?? 2)
+        case "--crowd-policy":
+            guard let v = nextValue(for: a) else { return nil }
+            opts.crowdPolicy = v.lowercased()
+        case "--crowd-submit":
+            guard let v = nextValue(for: a) else { return nil }
+            opts.crowdSubmit = v.lowercased()
+        case "--crowd-layout":
+            guard let v = nextValue(for: a) else { return nil }
+            opts.crowdLayout = v.lowercased()
+        case "--crowd-load":
+            guard let v = nextValue(for: a) else { return nil }
+            opts.crowdLoad = v.lowercased()
+        case "--frames-in-flight":
+            guard let v = nextValue(for: a) else { return nil }
+            opts.framesInFlight = Int(v) ?? 0
         case "--threshold":
             guard let v = nextValue(for: a) else { return nil }
             let parts = v.split(separator: ":").map(String.init)
@@ -305,6 +335,15 @@ func parseArguments() -> BenchmarkOptions? {
             }
         }
         i += 1
+    }
+
+    guard (1...3).contains(opts.framesInFlight),
+          ["full", "balanced"].contains(opts.crowdPolicy),
+          ["shared", "individual"].contains(opts.crowdSubmit),
+          ["grid", "stack"].contains(opts.crowdLayout),
+          ["instance", "separate"].contains(opts.crowdLoad) else {
+        FileHandle.standardError.write(Data("ERROR: invalid crowd option (see --help)\n".utf8))
+        return nil
     }
 
     if opts.inputPath.isEmpty && opts.mode != "pipeline" {
@@ -440,7 +479,8 @@ private func systemDescriptor() -> BenchmarkReport.System {
 
 func makeReport(
     opts: BenchmarkOptions,
-    stats: [String: BenchmarkReport.FrameStatsSnapshot]
+    stats: [String: BenchmarkReport.FrameStatsSnapshot],
+    crowd: BenchmarkReport.Crowd? = nil
 ) -> BenchmarkReport {
     BenchmarkReport(
         timestamp: Date(),
@@ -456,11 +496,12 @@ func makeReport(
             height: opts.height,
             sampleCount: opts.sampleCount,
             loading: opts.loadingPreset,
-            springBoneQuality: (opts.mode == "render" || opts.mode == "visionos") ? opts.springBoneQuality : nil,
-            lighting: (opts.mode == "render" || opts.mode == "visionos") ? opts.lighting : nil,
+            springBoneQuality: ["render", "visionos", "crowd"].contains(opts.mode) ? opts.springBoneQuality : nil,
+            lighting: ["render", "visionos", "crowd"].contains(opts.mode) ? opts.lighting : nil,
             features: opts.enabledFeatureLabels.isEmpty ? nil : opts.enabledFeatureLabels),
         system: systemDescriptor(),
-        stats: stats)
+        stats: stats,
+        crowd: crowd)
 }
 
 /// Writes the JSON report to `--json` destination (file path or stdout) and,
@@ -488,6 +529,10 @@ func finalizeReport(opts: BenchmarkOptions, report: BenchmarkReport) -> Int32 {
     do {
         let baseData = try Data(contentsOf: URL(fileURLWithPath: basePath))
         let baseline = try BenchmarkReport.decode(from: baseData)
+        guard BenchmarkReport.workloadsMatch(baseline: baseline, current: report) else {
+            print("ERROR: the baseline measured a different crowd workload; use the same model, animation, renderer settings and crowd options.")
+            return 1
+        }
         let threshold = BenchmarkComparison.Threshold(
             medianPercent: opts.thresholdMedianPct,
             p95Percent: opts.thresholdP95Pct)
@@ -624,6 +669,16 @@ struct VRMBenchmarkCLI {
         guard let commandQueue = device.makeCommandQueue() else {
             print("ERROR: failed to create command queue")
             exit(1)
+        }
+
+        if opts.mode == "crowd" {
+            do {
+                let report = try await runCrowdBenchmark(opts: opts, device: device, commandQueue: commandQueue)
+                exit(finalizeReport(opts: opts, report: report))
+            } catch {
+                print("ERROR: crowd benchmark failed: \(error)")
+                exit(1)
+            }
         }
 
         if opts.mode == "load" {

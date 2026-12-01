@@ -444,6 +444,20 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
     // Readback + synchronization (protected by snapshotLock)
     private let snapshotLock = NSLock()
     private var latestPositionsSnapshot: [SIMD3<Float>] = []
+    /// Incremented under `snapshotLock` on every physics-state reset. Completion
+    /// handlers capture it at encode time, so a readback from a frame encoded
+    /// before a reset is discarded even when it completes after the reset.
+    private var stateResetGeneration: UInt64 = 0
+    var testLatestPositionsSnapshot: [SIMD3<Float>] { snapshotLock.withLock { latestPositionsSnapshot } }
+    /// Test hook: called on Metal's completion queue after each readback handler has
+    /// accepted or discarded its snapshot. Set it before encoding frames.
+    var testReadbackHandled: (@Sendable () -> Void)?
+    /// Set while a reset may be triggered on the shared-command-buffer path. Frames
+    /// still in flight read and write `bonePosCurr`/`bonePosPrev`, so the reset is
+    /// staged here and copied in by the frame's own command buffer instead.
+    private var queueResetsOnCommandBuffer = false
+    private var pendingResetPositions: [SIMD3<Float>]?
+    private var resetStagingBuffer: MTLBuffer?
     /// Last completed `bonePosPrev` (GPU-done). Sleep velocities use this pair.
     private var latestPrevPositionsSnapshot: [SIMD3<Float>] = []
     /// Reusable destination for the most recent readback, touched only by the
@@ -794,7 +808,13 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
             captureTargetTransforms(model: model)
 
             // Check for teleportation BEFORE entering substep loop
+            queueResetsOnCommandBuffer = commandBuffer != nil
             checkTeleportationAndReset(model: model, buffers: buffers)
+            queueResetsOnCommandBuffer = false
+        }
+        if let positions = pendingResetPositions, let commandBuffer {
+            pendingResetPositions = nil
+            encodeQueuedReset(positions, buffers: buffers, commandBuffer: commandBuffer, encoder: &externalEncoder)
         }
 
         // Snapshot the previous frame's animated root positions BEFORE we
@@ -803,28 +823,13 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
         // measured against last frame's animated target — independent of any
         // collision pushes that may have touched bonePosCurr (Bug #4).
         //
-        // PERFORMANCE NOTE: On unified memory architectures (.storageModeShared), this is
-        // a CPU-side memcpy of the final pose. To ensure no CPU-GPU data race against any
-        // in-flight GPU read of the previous frame's prev buffer, callers must synchronize
-        // at frame boundaries (i.e. wait for frame N to complete before encoding frame N+1).
+        // The copy lands in this frame's slot of the prev buffer, so frames still in
+        // flight keep reading their own slots (up to `maxBufferedFrames`).
         if frameSubstepCount > 0,
            let curr = animatedRootPositionsBuffer,
            let prev = animatedRootPositionsPrevBuffer {
             let singleStepLength = MemoryLayout<SIMD3<Float>>.stride * rootBoneIndices.count
             let prevStepCount = max(1, lastFrameSubstepCount)
-            
-
-        // VRMC_springBone-1.0 §5.1 center-node rigid follow (VMK#295):
-        // pre-compute every substep's incremental world-space delta on
-        // the host and pack into `centerDeltaBuffer`. The GPU then
-        // dispatches `springBoneApplyCenterDelta` per substep inside
-        // `executeXPBDStep` (between kinematic and predict) with a fixed
-        // offset into the buffer. Pre-filling once per frame avoids the
-        // CPU/GPU race the earlier in-loop CPU-shift attempt hit on
-        // the shared-command-buffer path: CPU writes between substep
-        // encodings would coalesce against the GPU's first observation
-        // of shared memory, leaving the joint partially-shifted and the
-        // distance constraint fighting the apparent stretch.
             let prevSlot = (lastUsedFrameBufferSlot * SpringBoneBuffers.substepSlots) + (prevStepCount - 1)
             let srcByteOffset = prevSlot * alignedStepLength
             let dstByteOffset = currentFrameBufferSlot * alignedStepLength
@@ -837,6 +842,17 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
             }
         }
 
+        // VRMC_springBone-1.0 §5.1 center-node rigid follow (VMK#295):
+        // pre-compute every substep's incremental world-space delta on
+        // the host and pack into `centerDeltaBuffer`. The GPU then
+        // dispatches `springBoneApplyCenterDelta` per substep inside
+        // `executeXPBDStep` (between kinematic and predict) with a fixed
+        // offset into the buffer. Pre-filling once per frame avoids the
+        // CPU/GPU race the earlier in-loop CPU-shift attempt hit on
+        // the shared-command-buffer path: CPU writes between substep
+        // encodings would coalesce against the GPU's first observation
+        // of shared memory, leaving the joint partially-shifted and the
+        // distance constraint fighting the apparent stretch.
         if frameSubstepCount > 0 && !centerSpringRecords.isEmpty {
             captureTargetCenterWorldMatrices(model: model)
             fillCenterDeltaBufferForFrame(substepCount: frameSubstepCount)
@@ -1368,10 +1384,10 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
         let capturedBonePosPrev = buffers.bonePosPrev
         let capturedNumBones = buffers.numBones
         let capturedRanges = chainRanges
-        let capturedGeneration: UInt64 = {
+        let (capturedGeneration, capturedResetGeneration): (UInt64, UInt64) = {
             snapshotLock.lock()
             defer { snapshotLock.unlock() }
-            return physicsLayoutGeneration
+            return (physicsLayoutGeneration, stateResetGeneration)
         }()
 
         // For self-owned command buffers, allocate a semaphore so callers can
@@ -1389,6 +1405,7 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
             commandBuffer.addCompletedHandler { [weak self] buffer in
                 defer { snapshotSemaphore?.signal() }
                 guard let self = self else { return }
+                defer { self.testReadbackHandled?() }
 
                 // Check for GPU errors before reading back data
                 if buffer.status == .error {
@@ -1411,6 +1428,7 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
                                                numBones: capturedNumBones,
                                                frameID: frameID,
                                                generation: capturedGeneration,
+                                               resetGeneration: capturedResetGeneration,
                                                chainRangesSnapshot: capturedRanges)
             }
         }
@@ -2796,6 +2814,7 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
                                            numBones: Int,
                                            frameID: UInt64,
                                            generation: UInt64,
+                                           resetGeneration: UInt64,
                                            chainRangesSnapshot: [Range<Int>]) {
         guard let bonePosCurr = bonePosCurr, numBones > 0 else {
             return
@@ -2804,8 +2823,9 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
         let sourcePointer = bonePosCurr.contents().bindMemory(to: SIMD3<Float>.self, capacity: numBones)
 
         snapshotLock.lock()
-        // Discard stale GPU completions from an earlier layout generation.
-        guard generation == physicsLayoutGeneration else {
+        // Discard stale GPU completions from an earlier layout generation, and
+        // completions of frames encoded before a physics-state reset.
+        guard generation == physicsLayoutGeneration, resetGeneration == stateResetGeneration else {
             snapshotLock.unlock()
             return
         }
@@ -3825,6 +3845,40 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
         return false
     }
 
+    /// Copies reset positions into `bonePosCurr` and `bonePosPrev` from inside the
+    /// frame's command buffer, so the reset lands after every earlier frame's GPU work
+    /// on those buffers and before this frame's substeps. The staging slot follows the
+    /// frame slot, so a frame still in flight never sees its source rewritten.
+    private func encodeQueuedReset(_ positions: [SIMD3<Float>],
+                                   buffers: SpringBoneBuffers,
+                                   commandBuffer: MTLCommandBuffer,
+                                   encoder: inout MTLComputeCommandEncoder?) {
+        guard let curr = buffers.bonePosCurr, let prev = buffers.bonePosPrev, !positions.isEmpty else { return }
+        let length = positions.count * MemoryLayout<SIMD3<Float>>.stride
+        guard length <= curr.length, length <= prev.length else { return }
+        let alignment = Self.kMetalBufferOffsetAlignment
+        let slotStride = (length + alignment - 1) & ~(alignment - 1)
+        let required = slotStride * SpringBoneBuffers.maxBufferedFrames
+        if (resetStagingBuffer?.length ?? 0) < required {
+            resetStagingBuffer = device.makeBuffer(length: required, options: .storageModeShared)
+            resetStagingBuffer?.label = "SpringBone Queued Reset Staging"
+        }
+        guard let staging = resetStagingBuffer else { return }
+        let offset = (currentFrameBufferSlot % SpringBoneBuffers.maxBufferedFrames) * slotStride
+        positions.withUnsafeBytes { bytes in
+            staging.contents().advanced(by: offset).copyMemory(from: bytes.baseAddress!, byteCount: length)
+        }
+
+        // Only one encoder may be open on a command buffer; the next compute user reopens one.
+        encoder?.endEncoding()
+        encoder = nil
+        guard let blit = commandBuffer.makeBlitCommandEncoder() else { return }
+        blit.label = "SpringBone Queued Reset"
+        blit.copy(from: staging, sourceOffset: offset, to: curr, destinationOffset: 0, size: length)
+        blit.copy(from: staging, sourceOffset: offset, to: prev, destinationOffset: 0, size: length)
+        blit.endEncoding()
+    }
+
     /// Resets physics state after teleportation to prevent spring explosion
     /// Calculates kinematic (rest) positions for all bones based on parent chain
     private func resetPhysicsState(model: VRMModel, buffers: SpringBoneBuffers, animatedPositions: [SIMD3<Float>]) {
@@ -3910,11 +3964,15 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
         }
 
         // Reset both previous and current positions to kinematic (eliminates velocity)
-        let prevPtr = bonePosPrev.contents().bindMemory(to: SIMD3<Float>.self, capacity: buffers.numBones)
-        let currPtr = bonePosCurr.contents().bindMemory(to: SIMD3<Float>.self, capacity: buffers.numBones)
-        for i in 0..<buffers.numBones {
-            prevPtr[i] = kinematicPositions[i]
-            currPtr[i] = kinematicPositions[i]
+        if queueResetsOnCommandBuffer {
+            pendingResetPositions = kinematicPositions
+        } else {
+            let prevPtr = bonePosPrev.contents().bindMemory(to: SIMD3<Float>.self, capacity: buffers.numBones)
+            let currPtr = bonePosCurr.contents().bindMemory(to: SIMD3<Float>.self, capacity: buffers.numBones)
+            for i in 0..<buffers.numBones {
+                prevPtr[i] = kinematicPositions[i]
+                currPtr[i] = kinematicPositions[i]
+            }
         }
 
         // Reset time accumulator to prevent multiple substeps after teleport
@@ -3926,6 +3984,7 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
 
         // Reset readback state
         snapshotLock.lock()
+        stateResetGeneration &+= 1
         latestPositionsSnapshot.removeAll(keepingCapacity: true)
         latestPrevPositionsSnapshot.removeAll(keepingCapacity: true)
         completedChainVelocities.removeAll(keepingCapacity: true)

@@ -983,6 +983,15 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
     /// When true, `drawCore` does not increment the frame counter or attach
     /// the inflight completion handler; ``finishDeferredCompositorFrame`` does.
     private var compositorDeferCompletion = false
+    /// Set by ``VRMCrowdRenderer`` for background avatars between physics steps: the
+    /// frame skips SpringBone and keeps the previous spring pose.
+    var crowdSkipsPhysicsStep = false
+    /// Set by ``VRMCrowdRenderer`` for background avatars: the frame reuses the last
+    /// morph output instead of recomputing it.
+    var crowdFreezesMorphs = false
+    /// Set by `drawComposite` while it holds this renderer's model lock across both
+    /// of its phases; `drawCore` then skips taking the (non-recursive) lock itself.
+    private var compositeHoldsModelLock = false
     private var compositorHeldSlot = false
     private var compositorViewIndex = 0
     private var compositorViewCount = 1
@@ -1626,6 +1635,9 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
         }
 
         morphTargetSystem.currentFrameSlot = currentUniformBufferIndex
+        if crowdFreezesMorphs, lastMorphGeometryRevision == model.geometryRevision {
+            return morphedBuffers
+        }
 
         var currentFingerprint: UInt64?
         if let controller = expressionController {
@@ -1975,6 +1987,10 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
             mode: .full(renderPassDescriptor))
     }
 
+    /// Test hook: called by ``drawComposite(renderers:to:depth:commandBuffer:renderPassDescriptor:)``
+    /// after the compute phase and before the render phase.
+    nonisolated(unsafe) static var testHookBetweenCompositePhases: (([VRMRenderer]) -> Void)?
+
     /// Renders multiple avatars into a single shared render pass on `commandBuffer`,
     /// encoding every avatar's SpringBone, morph, and (opt-in) pre-skinning compute work into
     /// one `MTLComputeCommandEncoder` followed by one `MTLRenderCommandEncoder`.
@@ -2007,11 +2023,22 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
             return
         }
 
-        let ordered: [VRMRenderer] = active.sorted { a, b in
-            let za = a.avatarViewSpaceZ()
-            let zb = b.avatarViewSpaceZ()
-            return za < zb
+        // Hold every model's lock from the compute phase (palettes, morphs, physics)
+        // through the render phase (node transforms for rigid draws), so another thread
+        // cannot move nodes in between. A stable order keeps concurrent composites from
+        // deadlocking; a model shared by several renderers is locked once.
+        var lockedIDs = Set<ObjectIdentifier>()
+        let lockOrder = active.compactMap(\.model)
+            .filter { lockedIDs.insert(ObjectIdentifier($0)).inserted }
+            .sorted { UInt(bitPattern: ObjectIdentifier($0)) < UInt(bitPattern: ObjectIdentifier($1)) }
+        for model in lockOrder { model.lock.lock() }
+        for r in active { r.compositeHoldsModelLock = true }
+        defer {
+            for r in active { r.compositeHoldsModelLock = false }
+            for model in lockOrder.reversed() { model.lock.unlock() }
         }
+
+        let ordered = compositeOrder(active)
 
         let vp = ViewportSource.explicit(CGSize(width: colorTexture.width, height: colorTexture.height))
 
@@ -2032,6 +2059,7 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
             }
         }
         sharedComputeEncoder?.endEncoding()
+        testHookBetweenCompositePhases?(ordered)
 
         guard let sharedRenderEncoder = commandBuffer.makeRenderCommandEncoder(descriptor: renderPassDescriptor) else {
             // The compute pass is already encoded and will run when the caller
@@ -2062,6 +2090,55 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
             r.finishDeferredCompositorFrame(commandBuffer: commandBuffer)
         }
         sharedRenderEncoder.endEncoding()
+    }
+
+    /// Conservative world AABB of the whole skinned avatar: the model's local bounds,
+    /// inflated by a quarter of their extent per side, following the hips. The caller
+    /// holds the model lock. Shared by `drawCore`'s skinned cull and `crowdVisibility()`.
+    private func skinnedAvatarWorldAABBLocked(_ model: VRMModel) -> (min: SIMD3<Float>, max: SIMD3<Float>) {
+        let modelLocalBounds = model.modelLocalBoundsLocked()
+        let inflatedHalfExtent = (modelLocalBounds.max - modelLocalBounds.min) * 0.25
+        let skinnedCullMatrix: matrix_float4x4
+        if let hipsIndex = model.humanoid?.getBoneNode(.hips), hipsIndex >= 0, hipsIndex < model.nodes.count {
+            skinnedCullMatrix = SkinnedCullBounds.cullModelMatrix(
+                hipsWorldPosition: model.nodes[hipsIndex].worldPosition,
+                restHipsWorldPosition: restHipsWorldPosition)
+        } else {
+            skinnedCullMatrix = matrix_identity_float4x4
+        }
+        return AABBTransform.worldAABB(
+            localMin: modelLocalBounds.min - inflatedHalfExtent,
+            localMax: modelLocalBounds.max + inflatedHalfExtent,
+            modelMatrix: skinnedCullMatrix)
+    }
+
+    /// Whether any part of the avatar can be inside this renderer's view frustum, and
+    /// the view-space distance to its bounds' center. Uses the same skinned bounds as
+    /// the draw-time cull, plus each rigid primitive's bounds.
+    func crowdVisibility() -> (visible: Bool, distance: Float) {
+        guard let model else { return (false, .infinity) }
+        return model.withLock {
+            var bounds = skinnedAvatarWorldAABBLocked(model)
+            for node in model.nodes where node.skin == nil {
+                guard let index = node.mesh, model.meshes.indices.contains(index) else { continue }
+                for primitive in model.meshes[index].primitives where !primitive.hasJoints {
+                    let rigid = AABBTransform.worldAABB(localMin: primitive.localMin,
+                                                        localMax: primitive.localMax,
+                                                        modelMatrix: node.worldMatrix)
+                    bounds.min = simd_min(bounds.min, rigid.min)
+                    bounds.max = simd_max(bounds.max, rigid.max)
+                }
+            }
+            let center = viewMatrix * SIMD4<Float>((bounds.min + bounds.max) * 0.5, 1)
+            let frustum = Frustum(viewProjection: simd_mul(projectionMatrix, viewMatrix))
+            return (!frustum.cullsAABB(min: bounds.min, max: bounds.max),
+                    simd_length(SIMD3<Float>(center.x, center.y, center.z)))
+        }
+    }
+
+    /// The order `drawComposite` draws avatars in: far to near by hips view-space depth.
+    static func compositeOrder(_ renderers: [VRMRenderer]) -> [VRMRenderer] {
+        renderers.sorted { $0.avatarViewSpaceZ() < $1.avatarViewSpaceZ() }
     }
 
     private func avatarViewSpaceZ() -> Float {
@@ -2186,8 +2263,9 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
         }
 
         // LOCK THE MODEL: Prevent animation updates while we encode draw commands
-        model.lock.lock()
-        defer { model.lock.unlock() }
+        let ownsModelLock = !compositeHoldsModelLock
+        if ownsModelLock { model.lock.lock() }
+        defer { if ownsModelLock { model.lock.unlock() } }
 
         vrmLog("[VRMRenderer] Model has \(model.nodes.count) nodes, \(model.meshes.count) meshes")
 
@@ -2406,7 +2484,7 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
 
             let hasActiveSpringBone = enableSpringBone && model.hasAnySpringBoneLocked() && model.springBoneBuffers != nil
 
-            if hasActiveSpringBone {
+            if hasActiveSpringBone && !crowdSkipsPhysicsStep {
                 performanceTracker?.beginPhase(.springBone)
                 updateSpringBoneForces(deltaTime: clampedDeltaTime)
 
@@ -2558,23 +2636,7 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
         uniforms.projectionMatrix = projectionMatrix
 
         let frameFrustum = Frustum(viewProjection: simd_mul(projectionMatrix, viewMatrix))
-        let modelLocalBounds = model.modelLocalBoundsLocked()
-        let inflatedHalfExtent = (modelLocalBounds.max - modelLocalBounds.min) * 0.25
-        let inflatedModelMin = modelLocalBounds.min - inflatedHalfExtent
-        let inflatedModelMax = modelLocalBounds.max + inflatedHalfExtent
-        let skinnedCullMatrix: matrix_float4x4
-        if let hipsIndex = model.humanoid?.getBoneNode(.hips), hipsIndex >= 0, hipsIndex < model.nodes.count {
-            skinnedCullMatrix = SkinnedCullBounds.cullModelMatrix(
-                hipsWorldPosition: model.nodes[hipsIndex].worldPosition,
-                restHipsWorldPosition: restHipsWorldPosition)
-        } else {
-            skinnedCullMatrix = matrix_identity_float4x4
-        }
-        let skinnedWorldAABB = AABBTransform.worldAABB(
-            localMin: inflatedModelMin,
-            localMax: inflatedModelMax,
-            modelMatrix: skinnedCullMatrix
-        )
+        let skinnedWorldAABB = skinnedAvatarWorldAABBLocked(model)
         let skinnedAvatarCulled = frameFrustum.cullsAABB(
             min: skinnedWorldAABB.min,
             max: skinnedWorldAABB.max
