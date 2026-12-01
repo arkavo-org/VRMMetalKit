@@ -232,6 +232,8 @@ public final class VRMCrowdRenderer {
                     pass.depthAttachment.loadAction = .load
                 }
                 if i + 1 < ordered.count {
+                    // Keep samples for the next avatar; only the last pass resolves.
+                    pass.colorAttachments[0].resolveTexture = nil
                     pass.colorAttachments[0].storeAction = .store
                     pass.depthAttachment.storeAction = .store
                 }
