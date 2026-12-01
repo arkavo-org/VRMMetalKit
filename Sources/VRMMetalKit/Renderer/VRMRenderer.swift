@@ -983,6 +983,9 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
     /// When true, `drawCore` does not increment the frame counter or attach
     /// the inflight completion handler; ``finishDeferredCompositorFrame`` does.
     private var compositorDeferCompletion = false
+    /// Set by `drawComposite` while it holds this renderer's model lock across both
+    /// of its phases; `drawCore` then skips taking the (non-recursive) lock itself.
+    private var compositeHoldsModelLock = false
     private var compositorHeldSlot = false
     private var compositorViewIndex = 0
     private var compositorViewCount = 1
@@ -1975,6 +1978,10 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
             mode: .full(renderPassDescriptor))
     }
 
+    /// Test hook: called by ``drawComposite(renderers:to:depth:commandBuffer:renderPassDescriptor:)``
+    /// after the compute phase and before the render phase.
+    nonisolated(unsafe) static var testHookBetweenCompositePhases: (([VRMRenderer]) -> Void)?
+
     /// Renders multiple avatars into a single shared render pass on `commandBuffer`,
     /// encoding every avatar's SpringBone, morph, and (opt-in) pre-skinning compute work into
     /// one `MTLComputeCommandEncoder` followed by one `MTLRenderCommandEncoder`.
@@ -2007,6 +2014,21 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
             return
         }
 
+        // Hold every model's lock from the compute phase (palettes, morphs, physics)
+        // through the render phase (node transforms for rigid draws), so another thread
+        // cannot move nodes in between. A stable order keeps concurrent composites from
+        // deadlocking; a model shared by several renderers is locked once.
+        var lockedIDs = Set<ObjectIdentifier>()
+        let lockOrder = active.compactMap(\.model)
+            .filter { lockedIDs.insert(ObjectIdentifier($0)).inserted }
+            .sorted { UInt(bitPattern: ObjectIdentifier($0)) < UInt(bitPattern: ObjectIdentifier($1)) }
+        for model in lockOrder { model.lock.lock() }
+        for r in active { r.compositeHoldsModelLock = true }
+        defer {
+            for r in active { r.compositeHoldsModelLock = false }
+            for model in lockOrder.reversed() { model.lock.unlock() }
+        }
+
         let ordered: [VRMRenderer] = active.sorted { a, b in
             let za = a.avatarViewSpaceZ()
             let zb = b.avatarViewSpaceZ()
@@ -2032,6 +2054,7 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
             }
         }
         sharedComputeEncoder?.endEncoding()
+        testHookBetweenCompositePhases?(ordered)
 
         guard let sharedRenderEncoder = commandBuffer.makeRenderCommandEncoder(descriptor: renderPassDescriptor) else {
             // The compute pass is already encoded and will run when the caller
@@ -2186,8 +2209,9 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
         }
 
         // LOCK THE MODEL: Prevent animation updates while we encode draw commands
-        model.lock.lock()
-        defer { model.lock.unlock() }
+        let ownsModelLock = !compositeHoldsModelLock
+        if ownsModelLock { model.lock.lock() }
+        defer { if ownsModelLock { model.lock.unlock() } }
 
         vrmLog("[VRMRenderer] Model has \(model.nodes.count) nodes, \(model.meshes.count) meshes")
 
