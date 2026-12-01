@@ -87,32 +87,42 @@ final class VRM20ArchitectureTests: XCTestCase {
         )
 
         let asset = VRMAsset(blueprintModel: blueprint, device: device)
-        XCTAssertNotNil(asset.residencySet)
+        let probe = MTLResidencySetDescriptor()
+        probe.initialCapacity = 1
+        if (try? device.makeResidencySet(descriptor: probe)) != nil {
+            XCTAssertNotNil(asset.residencySet)
+        } else {
+            XCTAssertNil(asset.residencySet)
+        }
 
         let instA = try asset.makeInstance(enableSpringBone: false)
         let instB = try asset.makeInstance(enableSpringBone: false)
 
         // Immutable GPU vertex/attribute/index buffers must be identical Metal objects.
-        XCTAssertTrue(
-            instA.runtimeModel.meshes[0].primitives[0].vertexBuffer ===
-            instB.runtimeModel.meshes[0].primitives[0].vertexBuffer
-        )
-        XCTAssertTrue(
-            instA.runtimeModel.meshes[0].primitives[0].attributeBuffer ===
-            instB.runtimeModel.meshes[0].primitives[0].attributeBuffer
-        )
+        let primA = try XCTUnwrap(instA.runtimeModel.meshes.first?.primitives.first)
+        let primB = try XCTUnwrap(instB.runtimeModel.meshes.first?.primitives.first)
+        XCTAssertNotNil(primA.vertexBuffer)
+        XCTAssertNotNil(primA.attributeBuffer)
+        XCTAssertTrue(primA.vertexBuffer === primB.vertexBuffer)
+        XCTAssertTrue(primA.attributeBuffer === primB.attributeBuffer)
         // Per-instance nodes and materials must be independent.
-        XCTAssertFalse(instA.runtimeModel.nodes[0] === instB.runtimeModel.nodes[0])
-        XCTAssertFalse(instA.runtimeModel.materials[0] === instB.runtimeModel.materials[0])
+        let nodeA = try XCTUnwrap(instA.runtimeModel.nodes.first)
+        let nodeB = try XCTUnwrap(instB.runtimeModel.nodes.first)
+        XCTAssertFalse(nodeA === nodeB)
+        let matA = try XCTUnwrap(instA.runtimeModel.materials.first)
+        let matB = try XCTUnwrap(instB.runtimeModel.materials.first)
+        XCTAssertFalse(matA === matB)
 
-        let engine = VRMRenderEngine(device: device)
+        let engine = try XCTUnwrap(VRMRenderEngine(device: device))
         let texDesc = MTLTextureDescriptor.texture2DDescriptor(
             pixelFormat: .bgra8Unorm, width: 64, height: 64, mipmapped: false)
         texDesc.usage = [.renderTarget, .shaderRead]
+        texDesc.storageMode = .shared
         let color = try XCTUnwrap(device.makeTexture(descriptor: texDesc))
         let depthDesc = MTLTextureDescriptor.texture2DDescriptor(
             pixelFormat: .depth32Float, width: 64, height: 64, mipmapped: false)
         depthDesc.usage = .renderTarget
+        depthDesc.storageMode = .private
         let depth = try XCTUnwrap(device.makeTexture(descriptor: depthDesc))
 
         let rpd = MTLRenderPassDescriptor()

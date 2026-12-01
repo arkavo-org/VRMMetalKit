@@ -52,9 +52,14 @@ public final class VRMRenderEngine {
     private weak var primaryRenderer: VRMRenderer?
 
     /// Creates a shared multi-avatar render engine.
-    public init(device: MTLDevice, commandQueue: MTLCommandQueue? = nil, config: RendererConfig = RendererConfig()) {
+    ///
+    /// Returns `nil` when `commandQueue` is omitted and `device` cannot create a command queue.
+    public init?(device: MTLDevice, commandQueue: MTLCommandQueue? = nil, config: RendererConfig = RendererConfig()) {
+        guard let queue = commandQueue ?? MetalQueueFactory.makeCommandQueue(device: device) else {
+            return nil
+        }
         self.device = device
-        self.commandQueue = commandQueue ?? MetalQueueFactory.makeCommandQueue(device: device)!
+        self.commandQueue = queue
         self.config = config
     }
 

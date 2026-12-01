@@ -97,7 +97,7 @@ Most projects hit only these:
 
 ```swift
 let asset = try await VRMAsset.load(from: url, device: device)
-let engine = VRMRenderEngine(device: device)
+guard let engine = VRMRenderEngine(device: device) else { return }
 let dancers = try (0..<4).map { _ in try asset.makeInstance() }
 
 for (i, dancer) in dancers.enumerated() {
