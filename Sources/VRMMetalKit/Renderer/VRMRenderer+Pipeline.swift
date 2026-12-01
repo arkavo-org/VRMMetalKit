@@ -443,6 +443,9 @@ extension VRMRenderer {
                 depthDescriptor.vertexFunction = depthVertexFunc
                 depthDescriptor.fragmentFunction = nil  // depth-only
                 depthDescriptor.vertexDescriptor = depthVD
+                // Encoded inside the main render pass, which binds colorAttachments[0].
+                depthDescriptor.colorAttachments[0].pixelFormat = config.colorPixelFormat
+                depthDescriptor.colorAttachments[0].writeMask = []
                 depthDescriptor.depthAttachmentPixelFormat = .depth32Float
                 depthDescriptor.rasterSampleCount = config.sampleCount
 
@@ -639,6 +642,9 @@ extension VRMRenderer {
                 depthDescriptor.vertexFunction = depthVertexFunc
                 depthDescriptor.fragmentFunction = nil  // depth-only
                 depthDescriptor.vertexDescriptor = depthVD
+                // Encoded inside the main render pass, which binds colorAttachments[0].
+                depthDescriptor.colorAttachments[0].pixelFormat = config.colorPixelFormat
+                depthDescriptor.colorAttachments[0].writeMask = []
                 depthDescriptor.depthAttachmentPixelFormat = .depth32Float
                 depthDescriptor.rasterSampleCount = config.sampleCount
 

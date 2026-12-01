@@ -324,7 +324,8 @@ final class VRM2FoundationTests: XCTestCase {
         let grownBuf = try XCTUnwrap(system.getJointMatricesBuffer())
         XCTAssertFalse(grownBuf === firstBuf)
         XCTAssertEqual(system.getBufferOffset(for: skinB), 0)
-        XCTAssertEqual(system.getBufferOffset(for: skinA), 2 * MemoryLayout<float4x4>.stride)
+        XCTAssertEqual(system.getBufferOffset(for: skinA), VRMSkinningSystem.bufferOffsetAlignment)
+        XCTAssertEqual(system.getBufferOffset(for: skinA) % VRMSkinningSystem.bufferOffsetAlignment, 0)
 
         system.updateJointMatrices(for: skinB)
         system.updateJointMatrices(for: skinA)
