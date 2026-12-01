@@ -15,37 +15,7 @@
 //
 
 
-#include <metal_stdlib>
-using namespace metal;
-
-struct SpringBoneParams {
-    float3 gravity;       // offset 0, size 12, padded to 16
-    float dtSub;          // offset 16
-    float windAmplitude;  // offset 20
-    float windFrequency;  // offset 24
-    float windPhase;      // offset 28
-    float3 windDirection; // offset 32, size 12, padded to 16
-    uint substeps;        // offset 48
-    uint numBones;        // offset 52
-    uint numSpheres;      // offset 56
-    uint numCapsules;     // offset 60
-    uint numPlanes;       // offset 64
-    uint settlingFrames;  // offset 68
-    float dragMultiplier; // offset 72 - global drag multiplier (1.0 = normal, >1.0 = braking)
-    uint _padding1;       // offset 76 - padding for float3 alignment
-    float3 externalVelocity; // offset 80 - character root velocity for inertia (requires 16-byte alignment)
-};
-
-struct BoneParams {
-    float stiffness;
-    float drag;
-    float radius;
-    uint parentIndex;
-    float gravityPower;       // Multiplier for global gravity (0.0 = no gravity, 1.0 = full)
-    uint colliderGroupMask;   // Bitmask of collision groups this bone collides with
-    float3 gravityDir;        // Direction vector (normalized, typically [0, -1, 0])
-    float angleLimit;         // Max swing angle from bind dir (radians); 0 = no limit
-};
+#include "SpringBoneTypes.h"
 
 // Copies every joint's position into the parent-read buffers. Per-bone
 // kernels rewrite their own joint while their children read it as a parent,

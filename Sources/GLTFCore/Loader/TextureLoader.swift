@@ -117,6 +117,28 @@ public final class TextureLoader {
                                        alphaIsCoverage: sRGB && Self.textureAlphaIsCoverage(index, in: document))
     }
 
+    /// Identity of one decoded upload: glTF textures that reference the same image
+    /// with the same color space, mip policy and alpha handling decode to identical
+    /// texels and can share one `MTLTexture`.
+    public struct DeduplicationKey: Hashable, Sendable {
+        public let sourceIndex: Int
+        public let sRGB: Bool
+        public let mipmapped: Bool
+        public let alphaIsCoverage: Bool
+    }
+
+    /// The ``DeduplicationKey`` for texture `index`, or `nil` when it has no image source.
+    public static func deduplicationKey(forTextureAt index: Int, sRGB: Bool, in document: GLTFDocument) -> DeduplicationKey? {
+        guard let texture = document.textures?[safe: index],
+              let sourceIndex = texture.source, sourceIndex >= 0 else { return nil }
+        let sampler = texture.sampler.flatMap { document.samplers?[safe: $0] }
+        return DeduplicationKey(
+            sourceIndex: sourceIndex,
+            sRGB: sRGB,
+            mipmapped: samplerRequestsMipmaps(sampler),
+            alphaIsCoverage: sRGB && textureAlphaIsCoverage(index, in: document))
+    }
+
     /// Whether a texture's alpha channel is coverage — i.e. whether the mip
     /// chain should weight RGB by alpha (see ``TextureMipUploader``).
     ///

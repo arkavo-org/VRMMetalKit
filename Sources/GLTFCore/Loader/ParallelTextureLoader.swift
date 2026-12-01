@@ -47,7 +47,6 @@
 /// the returned map is keyed by source texture index. A Metal device is required.
 public final class ParallelTextureLoader: @unchecked Sendable {
     private let device: MTLDevice
-    private let textureLoader: MTKTextureLoader
     private let bufferLoader: BufferLoader
     private let document: GLTFDocument
     private let baseURL: URL?
@@ -75,7 +74,6 @@ public final class ParallelTextureLoader: @unchecked Sendable {
         maxConcurrentLoads: Int = 4
     ) {
         self.device = device
-        self.textureLoader = MTKTextureLoader(device: device)
         self.bufferLoader = bufferLoader
         self.document = document
         self.baseURL = baseURL
@@ -180,17 +178,41 @@ public final class ParallelTextureLoader: @unchecked Sendable {
         progressCallback: (@Sendable (Int, Int) -> Void)? = nil
     ) async throws -> [Int: MTLTexture] {
         let totalCount = indices.count
+        guard totalCount > 0 else { return [:] }
+
+        // Deduplicate glTF texture slots that reference the exact same GLTFImage with identical upload flags.
+        var leaderByKey: [TextureLoader.DeduplicationKey: Int] = [:]
+        var followersByLeader: [Int: [Int]] = [:]
+        var uniqueIndices: [Int] = []
+        uniqueIndices.reserveCapacity(totalCount)
+
+        for textureIndex in indices {
+            if let key = TextureLoader.deduplicationKey(
+                forTextureAt: textureIndex,
+                sRGB: !linearTextureIndices.contains(textureIndex),
+                in: document) {
+                if let existingLeader = leaderByKey[key] {
+                    followersByLeader[existingLeader, default: []].append(textureIndex)
+                    continue
+                }
+                leaderByKey[key] = textureIndex
+            }
+            uniqueIndices.append(textureIndex)
+        }
+
+        let uniqueCount = uniqueIndices.count
         var results: [Int: MTLTexture] = [:]
-        var loaded = 0
+        results.reserveCapacity(totalCount)
+        var completedTotal = 0
         let concurrencyLimit = max(1, maxConcurrentLoads)
 
         try await withThrowingTaskGroup(of: (Int, MTLTexture?).self) { group in
             let reporter = CoalescedProgressReporter(total: totalCount, callback: progressCallback)
             var nextIndex = 0
 
-            while nextIndex < min(concurrencyLimit, totalCount) {
+            while nextIndex < min(concurrencyLimit, uniqueCount) {
                 try Task.checkCancellation()
-                let textureIndex = indices[nextIndex]
+                let textureIndex = uniqueIndices[nextIndex]
                 nextIndex += 1
                 let isLinear = linearTextureIndices.contains(textureIndex)
                 group.addTask { [weak self] in
@@ -201,15 +223,19 @@ public final class ParallelTextureLoader: @unchecked Sendable {
             }
 
             for try await (index, texture) in group {
-                loaded += 1
+                let followers = followersByLeader[index] ?? []
+                completedTotal += 1 + followers.count
                 if let texture {
                     results[index] = texture
+                    for follower in followers {
+                        results[follower] = texture
+                    }
                 }
-                await reporter.reportIfNeeded(completed: loaded)
+                await reporter.reportIfNeeded(completed: completedTotal)
 
-                if nextIndex < totalCount {
+                if nextIndex < uniqueCount {
                     try Task.checkCancellation()
-                    let textureIndex = indices[nextIndex]
+                    let textureIndex = uniqueIndices[nextIndex]
                     nextIndex += 1
                     let isLinear = linearTextureIndices.contains(textureIndex)
                     group.addTask { [weak self] in

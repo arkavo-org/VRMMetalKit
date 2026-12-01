@@ -46,6 +46,7 @@ public final class AudioVisemeDriver: @unchecked Sendable {
     private var ring: [Float]
     private var ringHead = 0
     private var ringFilled = 0
+    private var orderedScratch: [Float]
     private var filterManager: FilterManager
 
     public init(analyzer: AudioVisemeAnalyzer, smoothing: SmoothingConfig = .default) {
@@ -53,6 +54,7 @@ public final class AudioVisemeDriver: @unchecked Sendable {
         self.smoothingConfig = smoothing
         self.filterManager = FilterManager(config: smoothing)
         self.ring = [Float](repeating: 0, count: analyzer.config.windowSize)
+        self.orderedScratch = [Float](repeating: 0, count: analyzer.config.windowSize)
     }
 
     public convenience init(sampleRate: Double, smoothing: SmoothingConfig = .default) {
@@ -85,9 +87,12 @@ public final class AudioVisemeDriver: @unchecked Sendable {
     /// Analyses the current window, smooths, and writes viseme weights to `controller`.
     @discardableResult
     public func apply(to controller: VRMExpressionController) -> VisemeFrame {
-        let frame = analyzeWindow()
-        let smoothed = smooth(frame.weights)
-        applyWeights(smoothed, to: controller)
+        let (frame, smoothed) = analyzeAndSmoothWindow()
+        controller.setExpressionWeight(.aa, weight: smoothed.aa)
+        controller.setExpressionWeight(.ih, weight: smoothed.ih)
+        controller.setExpressionWeight(.ou, weight: smoothed.ou)
+        controller.setExpressionWeight(.ee, weight: smoothed.ee)
+        controller.setExpressionWeight(.oh, weight: smoothed.oh)
         return frame
     }
 
@@ -131,6 +136,26 @@ public final class AudioVisemeDriver: @unchecked Sendable {
     private func analyzeWindow() -> VisemeFrame {
         lock.lock()
         defer { lock.unlock() }
+        return analyzeWindowLocked()
+    }
+
+    private func analyzeAndSmoothWindow() -> (VisemeFrame, VRMVisemeWeights) {
+        lock.lock()
+        defer { lock.unlock() }
+        let frame = analyzeWindowLocked()
+        let fw = frame.fastWeights
+        let g = gain
+        let smoothed = VRMVisemeWeights(
+            aa: filterManager.update(key: "aa", value: min(1, fw.aa * g)),
+            ih: filterManager.update(key: "ih", value: min(1, fw.ih * g)),
+            ou: filterManager.update(key: "ou", value: min(1, fw.ou * g)),
+            ee: filterManager.update(key: "ee", value: min(1, fw.ee * g)),
+            oh: filterManager.update(key: "oh", value: min(1, fw.oh * g))
+        )
+        return (frame, smoothed)
+    }
+
+    private func analyzeWindowLocked() -> VisemeFrame {
         updateCount += 1
         guard ringFilled > 0 else {
             silentUpdates += 1
@@ -138,12 +163,18 @@ public final class AudioVisemeDriver: @unchecked Sendable {
             return .silent
         }
         let n = ring.count
-        var ordered = [Float](repeating: 0, count: n)
+        if orderedScratch.count != n {
+            orderedScratch = [Float](repeating: 0, count: n)
+        }
+        let pad = n - ringFilled
+        for i in 0..<pad {
+            orderedScratch[i] = 0
+        }
         let start = (ringHead - ringFilled + n) % n
         for i in 0..<ringFilled {
-            ordered[n - ringFilled + i] = ring[(start + i) % n]
+            orderedScratch[pad + i] = ring[(start + i) % n]
         }
-        let frame = analyzer.analyze(ordered)
+        let frame = orderedScratch.withUnsafeBufferPointer { analyzer.analyze($0) }
         if frame.volume == 0 { silentUpdates += 1 }
         lastFrame = frame
         return frame

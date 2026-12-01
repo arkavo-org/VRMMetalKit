@@ -424,29 +424,46 @@ public struct AnyCodable: Codable, @unchecked Sendable {
         }
     }
 
-    /// Decodes any JSON scalar, array, or object into the underlying ``value``.
-    public init(from decoder: Decoder) throws {
-        let container = try decoder.singleValueContainer()
+    private struct AnyCodingKey: CodingKey {
+        var stringValue: String
+        var intValue: Int? { nil }
+        init?(stringValue: String) { self.stringValue = stringValue }
+        init?(intValue: Int) { return nil }
+    }
 
-        // Try decoding in order of most common types
+    /// Decodes any JSON scalar, array, or object directly without intermediate wrapper collections.
+    public init(from decoder: Decoder) throws {
+        if let keyed = try? decoder.container(keyedBy: AnyCodingKey.self) {
+            var dict = [String: Any](minimumCapacity: keyed.allKeys.count)
+            for key in keyed.allKeys {
+                dict[key.stringValue] = try keyed.decode(AnyCodable.self, forKey: key).value
+            }
+            value = dict
+            return
+        }
+        if var unkeyed = try? decoder.unkeyedContainer() {
+            var arr: [Any] = []
+            if let count = unkeyed.count {
+                arr.reserveCapacity(count)
+            }
+            while !unkeyed.isAtEnd {
+                arr.append(try unkeyed.decode(AnyCodable.self).value)
+            }
+            value = arr
+            return
+        }
+        let container = try decoder.singleValueContainer()
         if container.decodeNil() {
             value = NSNull()
-        } else if let boolValue = try? container.decode(Bool.self) {
-            value = boolValue
         } else if let intValue = try? container.decode(Int.self) {
             value = intValue
         } else if let doubleValue = try? container.decode(Double.self) {
             value = doubleValue
-        } else if let floatValue = try? container.decode(Float.self) {
-            value = floatValue
         } else if let stringValue = try? container.decode(String.self) {
             value = stringValue
-        } else if let dictValue = try? container.decode([String: AnyCodable].self) {
-            value = dictValue.mapValues { $0.value }
-        } else if let arrayValue = try? container.decode([AnyCodable].self) {
-            value = arrayValue.map { $0.value }
+        } else if let boolValue = try? container.decode(Bool.self) {
+            value = boolValue
         } else {
-            // If all else fails, store as NSNull
             value = NSNull()
         }
     }

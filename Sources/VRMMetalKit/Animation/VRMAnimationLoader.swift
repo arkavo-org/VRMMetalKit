@@ -968,11 +968,11 @@ private func makeRotationSampler(track: KeyTrack,
     let invL_A = simd_inverse(L_A)
     let invW_A = simd_inverse(W_A)
     let invW_B = simd_inverse(W_B)
+    let cLeft = simd_normalize(L_B * invW_B * W_A * invL_A)
+    let cRight = simd_normalize(invW_A * W_B)
     return { t in
         let A = sampleQuaternion(track, at: t)
-        let normalized = simd_normalize(W_A * invL_A * A * invW_A)
-        let result = simd_normalize(L_B * invW_B * normalized * W_B)
-        return result
+        return simd_normalize(cLeft * A * cRight)
     }
 }
 
@@ -1005,10 +1005,9 @@ private func makeTranslationSampler(track: KeyTrack,
         return { t in sampleVector3(track, at: t) }
     }
 
+    let restDelta = modelRest - animationRestTranslation
     return { t in
-        let animTranslation = sampleVector3(track, at: t)
-        let delta = animTranslation - animationRestTranslation
-        return modelRest + delta
+        sampleVector3(track, at: t) + restDelta
     }
 }
 

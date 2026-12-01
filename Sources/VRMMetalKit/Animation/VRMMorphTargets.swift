@@ -81,7 +81,7 @@ public struct ActiveMorph {
 ///
 /// ### Active set and dispatch policy
 /// Every dispatch reads the active set: when the set is empty,
-/// ``applyMorphsCompute(basePositions:deltaPositions:outputPositions:vertexCount:morphCount:commandBuffer:)``
+/// `applyMorphsCompute(basePositions:deltaPositions:outputPositions:vertexCount:morphCount:commandBuffer:)`
 /// blit-copies base positions into the output (so the output is always
 /// well-defined). When the set is non-empty, the
 /// `morph_accumulate_positions` kernel reads the SoA delta buffer and
@@ -106,36 +106,25 @@ public final class VRMMorphTargetSystem {
     private var activeSet: [ActiveMorph] = []
     private var activeSetBuffer: MTLBuffer?
     private var lastActiveSetWeights: [Float]?
+    private var activeSetsByStream: [ObjectIdentifier: [ActiveMorph]] = [:]
+    private var lastWeightsByStream: [ObjectIdentifier: [Float]] = [:]
 
-    // Morphed output buffers (per primitive, keyed by ObjectIdentifier)
-    private var morphedPositionBuffers: [ObjectIdentifier: MTLBuffer] = [:]
+    // Triple-buffered morphed output buffers keyed by shared morph stream ID (or primitive ObjectIdentifier).
+    private var morphedPositionRings: [ObjectIdentifier: [MTLBuffer?]] = [:]
     private var morphedNormalBuffers: [ObjectIdentifier: MTLBuffer] = [:]
+    internal var currentFrameSlot: Int = 0
 
-    internal var cachedPositionBufferCount: Int { morphedPositionBuffers.count }
+    internal var cachedPositionBufferCount: Int { morphedPositionRings.count }
     internal var cachedNormalBufferCount: Int { morphedNormalBuffers.count }
 
-    /// The precompiled `morph_accumulate_positions` compute pipeline state used by ``applyMorphsCompute(basePositions:deltaPositions:outputPositions:vertexCount:morphCount:commandBuffer:)``.
+    /// The precompiled `morph_accumulate_positions` compute pipeline state used by `applyMorphsCompute(basePositions:deltaPositions:outputPositions:vertexCount:morphCount:commandBuffer:)`.
     public var morphAccumulatePipelineState: MTLComputePipelineState?
-    private let commandQueue: MTLCommandQueue
+    /// Precompiled 64-vertex block-sparse `morph_accumulate_positions_block_sparse` pipeline state.
+    public var morphAccumulateBlockSparsePipelineState: MTLComputePipelineState?
 
-    /// Builds the morph system and compiles its compute pipeline.
-    ///
-    /// Looks up `VRMMetalKitShaders.metallib` in `Bundle.module` first,
-    /// falling back to the device's default library.
-    ///
-    /// - Throws: ``VRMMorphTargetError/failedToCreateCommandQueue`` when
-    ///   `device.makeCommandQueue()` returns `nil`;
-    ///   ``VRMMorphTargetError/failedToCreateComputePipeline(_:)`` when no
-    ///   Metal library is available or pipeline creation fails;
-    ///   ``VRMMorphTargetError/missingShaderFunction(_:)`` when the
-    ///   `morph_accumulate_positions` kernel is missing from the library.
+    /// Builds the morph system and compiles its compute pipelines.
     public init(device: MTLDevice) throws {
         self.device = device
-        let queue = MetalQueueFactory.makeCommandQueue(device: device)
-        guard let queue else {
-            throw VRMMorphTargetError.failedToCreateCommandQueue
-        }
-        self.commandQueue = queue
         setupBuffers()
         try setupComputePipeline()
     }
@@ -194,8 +183,17 @@ public final class VRMMorphTargetSystem {
             pipelineDesc.computeFunction = function
             pipelineDesc.shaderValidation = .enabled
             morphAccumulatePipelineState = try device.makeComputePipelineState(descriptor: pipelineDesc, options: [], reflection: nil)
+            if let sparseFunction = validLibrary.makeFunction(name: "morph_accumulate_positions_block_sparse") {
+                let sparseDesc = MTLComputePipelineDescriptor()
+                sparseDesc.computeFunction = sparseFunction
+                sparseDesc.shaderValidation = .enabled
+                morphAccumulateBlockSparsePipelineState = try device.makeComputePipelineState(descriptor: sparseDesc, options: [], reflection: nil)
+            }
             #else
             morphAccumulatePipelineState = try device.makeComputePipelineState(function: function)
+            if let sparseFunction = validLibrary.makeFunction(name: "morph_accumulate_positions_block_sparse") {
+                morphAccumulateBlockSparsePipelineState = try device.makeComputePipelineState(function: sparseFunction)
+            }
             #endif
             vrmLog("[VRMMorphTargetSystem] Morph accumulate compute pipeline created from precompiled library")
         } catch {
@@ -206,7 +204,7 @@ public final class VRMMorphTargetSystem {
     /// Copies up to ``VRMConstants/Rendering/maxMorphTargets`` values from `weights` into the dense weights buffer.
     ///
     /// Used by legacy single-pass shader paths; the compute path in
-    /// ``applyMorphsCompute(basePositions:deltaPositions:outputPositions:vertexCount:morphCount:commandBuffer:)``
+    /// `applyMorphsCompute(basePositions:deltaPositions:outputPositions:vertexCount:morphCount:commandBuffer:)`
     /// reads ``getActiveSetBuffer()`` instead.
     public func updateMorphWeights(_ weights: [Float]) {
         guard let buffer = morphWeightsBuffer else { return }
@@ -231,17 +229,16 @@ public final class VRMMorphTargetSystem {
     /// in place; returns the resulting array for callers that want to
     /// inspect it.
     public func buildActiveSet(weights: [Float]) -> [ActiveMorph] {
-        return buildActiveSetImpl(weights)
+        return buildActiveSetImpl(weights, streamKey: nil)
     }
 
-    internal func buildActiveSet(weights: ArraySlice<Float>) -> [ActiveMorph] {
-        return buildActiveSetImpl(weights)
+    internal func buildActiveSet(weights: ArraySlice<Float>, streamKey: ObjectIdentifier? = nil) -> [ActiveMorph] {
+        return buildActiveSetImpl(weights, streamKey: streamKey)
     }
 
-    private func buildActiveSetImpl<C: Collection>(_ weights: C) -> [ActiveMorph] where C.Element == Float {
+    private func buildActiveSetImpl<C: Collection>(_ weights: C, streamKey: ObjectIdentifier?) -> [ActiveMorph] where C.Element == Float {
         let epsilon = VRMMorphTargetSystem.morphEpsilon
 
-        // Fast path when the weights are empty or all effectively zero.
         var anyActive = false
         for w in weights {
             if abs(w) > epsilon {
@@ -251,15 +248,37 @@ public final class VRMMorphTargetSystem {
         }
         if !anyActive {
             activeSet.removeAll(keepingCapacity: true)
-            lastActiveSetWeights?.removeAll(keepingCapacity: true)
-            if lastActiveSetWeights == nil {
-                lastActiveSetWeights = []
+            if let streamKey {
+                activeSetsByStream[streamKey]?.removeAll(keepingCapacity: true)
+                lastWeightsByStream[streamKey]?.removeAll(keepingCapacity: true)
+            } else {
+                lastActiveSetWeights?.removeAll(keepingCapacity: true)
+                if lastActiveSetWeights == nil {
+                    lastActiveSetWeights = []
+                }
             }
             return activeSet
         }
 
-        // Reuse the previously-built active set if the weights haven't changed.
-        if let last = lastActiveSetWeights, last.count == weights.count {
+        if let streamKey {
+            if let last = lastWeightsByStream[streamKey],
+               last.count == weights.count,
+               let cached = activeSetsByStream[streamKey] {
+                var changed = false
+                var i = 0
+                for w in weights {
+                    if abs(last[i] - w) > epsilon {
+                        changed = true
+                        break
+                    }
+                    i += 1
+                }
+                if !changed {
+                    activeSet = cached
+                    return activeSet
+                }
+            }
+        } else if let last = lastActiveSetWeights, last.count == weights.count {
             var changed = false
             var i = 0
             for w in weights {
@@ -274,10 +293,6 @@ public final class VRMMorphTargetSystem {
             }
         }
 
-        // Maintain top-K (K = maxActiveMorphs = 8) directly in `activeSet`,
-        // sorted descending by |weight| with stable lower-index tie-breaking.
-        // Avoids copying `weights` into a temporary Array and avoids O(m log m)
-        // sorting of all active morphs when K is small.
         let maxActive = VRMMorphTargetSystem.maxActiveMorphs
         activeSet.removeAll(keepingCapacity: true)
         if activeSet.capacity < maxActive {
@@ -309,7 +324,6 @@ public final class VRMMorphTargetSystem {
             idx &+= 1
         }
 
-        // Update active set buffer
         if let buffer = activeSetBuffer, !activeSet.isEmpty {
             let pointer = buffer.contents().bindMemory(to: ActiveMorph.self, capacity: activeSet.count)
             for i in 0..<activeSet.count {
@@ -317,12 +331,22 @@ public final class VRMMorphTargetSystem {
             }
         }
 
-        // Update cached weights in place (reusing capacity without heap churn)
-        if lastActiveSetWeights == nil {
-            lastActiveSetWeights = Array(weights)
+        if let streamKey {
+            activeSetsByStream[streamKey] = activeSet
+            if var existing = lastWeightsByStream.removeValue(forKey: streamKey) {
+                existing.removeAll(keepingCapacity: true)
+                existing.append(contentsOf: weights)
+                lastWeightsByStream[streamKey] = existing
+            } else {
+                lastWeightsByStream[streamKey] = Array(weights)
+            }
         } else {
-            lastActiveSetWeights!.removeAll(keepingCapacity: true)
-            lastActiveSetWeights!.append(contentsOf: weights)
+            if lastActiveSetWeights == nil {
+                lastActiveSetWeights = Array(weights)
+            } else {
+                lastActiveSetWeights!.removeAll(keepingCapacity: true)
+                lastActiveSetWeights!.append(contentsOf: weights)
+            }
         }
         return activeSet
     }
@@ -348,25 +372,34 @@ public final class VRMMorphTargetSystem {
     }
 
     /// Returns (allocating on first request or growing if undersized) a private-storage `MTLBuffer`
-    /// sized to hold `vertexCount` `SIMD3<Float>` positions for `primitive`.
-    public func getOrCreateMorphedPositionBuffer(for primitive: VRMPrimitive, vertexCount: Int) -> MTLBuffer? {
-        let key = ObjectIdentifier(primitive)
+    /// sized to hold `vertexCount` `SIMD3<Float>` positions for `primitive` (keyed by its shared morph stream ID).
+    public func getOrCreateMorphedPositionBuffer(
+        for primitive: VRMPrimitive,
+        vertexCount: Int,
+        frameSlot: Int? = nil
+    ) -> MTLBuffer? {
+        let key = primitive.morphStreamID
+        let slotCount = VRMConstants.Rendering.maxBufferedFrames
+        let slot = max(0, min(slotCount - 1, frameSlot ?? currentFrameSlot))
         let requiredSize = vertexCount * MemoryLayout<SIMD3<Float>>.stride
         guard requiredSize > 0 else { return nil }
-        if let buffer = morphedPositionBuffers[key], buffer.length >= requiredSize {
+
+        var ring = morphedPositionRings[key] ?? Array(repeating: nil, count: slotCount)
+        if let buffer = ring[slot], buffer.length >= requiredSize {
             return buffer
         }
 
         let buffer = device.makeBuffer(length: requiredSize, options: .storageModePrivate)
-        buffer?.label = "Morph Output Positions (\(key))"
-        morphedPositionBuffers[key] = buffer
+        buffer?.label = "Morph Output Positions (\(key) slot \(slot))"
+        ring[slot] = buffer
+        morphedPositionRings[key] = ring
         return buffer
     }
 
     /// Returns (allocating on first request or growing if undersized) a private-storage `MTLBuffer`
     /// sized to hold `vertexCount` `SIMD3<Float>` normals for `primitive`.
     public func getOrCreateMorphedNormalBuffer(for primitive: VRMPrimitive, vertexCount: Int) -> MTLBuffer? {
-        let key = ObjectIdentifier(primitive)
+        let key = primitive.morphStreamID
         let requiredSize = vertexCount * MemoryLayout<SIMD3<Float>>.stride
         guard requiredSize > 0 else { return nil }
         if let buffer = morphedNormalBuffers[key], buffer.length >= requiredSize {
@@ -381,18 +414,66 @@ public final class VRMMorphTargetSystem {
 
     /// Evicts any cached morphed position and normal output buffers for `primitive`.
     public func evictPrimitive(_ primitive: VRMPrimitive) {
-        let key = ObjectIdentifier(primitive)
-        morphedPositionBuffers.removeValue(forKey: key)
+        let key = primitive.morphStreamID
+        morphedPositionRings.removeValue(forKey: key)
         morphedNormalBuffers.removeValue(forKey: key)
+        activeSetsByStream.removeValue(forKey: key)
+        lastWeightsByStream.removeValue(forKey: key)
     }
 
-    /// Drops cached morphed output buffers for primitives not in `livePrimitives`.
+    /// Drops cached morphed output buffers for streams/primitives not in `livePrimitives`.
     public func prune(keeping livePrimitives: Set<ObjectIdentifier>) {
-        morphedPositionBuffers = morphedPositionBuffers.filter { livePrimitives.contains($0.key) }
+        morphedPositionRings = morphedPositionRings.filter { livePrimitives.contains($0.key) }
         morphedNormalBuffers = morphedNormalBuffers.filter { livePrimitives.contains($0.key) }
+        activeSetsByStream = activeSetsByStream.filter { livePrimitives.contains($0.key) }
+        lastWeightsByStream = lastWeightsByStream.filter { livePrimitives.contains($0.key) }
     }
 
-    // MARK: - SoA Morph Accumulation with Active Set
+    // MARK: - Block-Sparse & SoA Morph Accumulation
+
+    /// Encodes 64-vertex block-sparse morph accumulation for a shared primitive stream.
+    public func applyMorphsBlockSparseCompute(
+        encoder: MTLComputeCommandEncoder,
+        basePositions: MTLBuffer,
+        deltaBlocks: MTLBuffer,
+        blockMap: MTLBuffer,
+        blocksPerTarget: Int,
+        outputPositions: MTLBuffer,
+        vertexCount: Int
+    ) -> Bool {
+        guard !activeSet.isEmpty,
+              let pipelineState = morphAccumulateBlockSparsePipelineState else {
+            return false
+        }
+
+        encoder.setComputePipelineState(pipelineState)
+        encoder.setBuffer(basePositions, offset: 0, index: 0)
+        encoder.setBuffer(deltaBlocks, offset: 0, index: 1)
+
+        let activeBytes = MemoryLayout<ActiveMorph>.stride * activeSet.count
+        activeSet.withUnsafeBufferPointer { pointer in
+            encoder.setBytes(pointer.baseAddress!, length: activeBytes, index: 2)
+        }
+
+        var vCount = UInt32(vertexCount)
+        var bCount = UInt32(blocksPerTarget)
+        var aCount = UInt32(activeSet.count)
+
+        encoder.setBytes(&vCount, length: MemoryLayout<UInt32>.size, index: 3)
+        encoder.setBytes(&bCount, length: MemoryLayout<UInt32>.size, index: 4)
+        encoder.setBytes(&aCount, length: MemoryLayout<UInt32>.size, index: 5)
+        encoder.setBuffer(outputPositions, offset: 0, index: 6)
+        encoder.setBuffer(blockMap, offset: 0, index: 7)
+
+        let threadsPerThreadgroup = MTLSize(width: 64, height: 1, depth: 1)
+        let threadgroupsPerGrid = MTLSize(
+            width: (vertexCount + 63) / 64,
+            height: 1,
+            depth: 1
+        )
+        encoder.dispatchThreadgroups(threadgroupsPerGrid, threadsPerThreadgroup: threadsPerThreadgroup)
+        return true
+    }
 
     /// Encodes the morph-accumulation compute dispatch for one primitive into an
     /// existing `MTLComputeCommandEncoder`.
@@ -416,7 +497,7 @@ public final class VRMMorphTargetSystem {
     ///   set is empty, the active-set buffer or pipeline state is missing, or
     ///   (DEBUG builds only) the delta buffer is smaller than
     ///   `morphCount * vertexCount` requires.
-    public func applyMorphsCompute(
+    func applyMorphsCompute(
         encoder: MTLComputeCommandEncoder,
         basePositions: MTLBuffer,
         deltaPositions: MTLBuffer,  // SoA layout: [morph0[v0..vN], morph1[v0..vN], ...]
@@ -501,7 +582,7 @@ public final class VRMMorphTargetSystem {
     ///   encoded; `false` when encoder creation failed, the pipeline state
     ///   is missing, or (DEBUG builds only) the delta buffer is smaller
     ///   than `morphCount * vertexCount` requires.
-    public func applyMorphsCompute(
+    func applyMorphsCompute(
         basePositions: MTLBuffer,
         deltaPositions: MTLBuffer,  // SoA layout: [morph0[v0..vN], morph1[v0..vN], ...]
         outputPositions: MTLBuffer,
@@ -1191,14 +1272,23 @@ public final class VRMExpressionController: @unchecked Sendable {
         return scratch
     }
 
+    /// Borrows the raw accumulated morph weights slice for `meshIndex` without allocating or triggering CoW.
+    internal func rawWeights(forMesh meshIndex: Int) -> [Float]? {
+        ensureWeightsUpdated()
+        return meshMorphWeights[meshIndex]
+    }
+
     /// Stable hash of the rebuilt per-mesh morph weights. Unchanged across
     /// frames that did not mutate expression weights — the renderer uses
     /// this to skip the morph compute pass (#150).
     public func morphWeightsFingerprint() -> UInt64 {
         ensureWeightsUpdated()
         if !morphFingerprintValid {
+            sortedMeshKeyScratch.removeAll(keepingCapacity: true)
+            sortedMeshKeyScratch.append(contentsOf: meshMorphWeights.keys)
+            sortedMeshKeyScratch.sort()
             var hasher = Hasher()
-            for key in meshMorphWeights.keys.sorted() {
+            for key in sortedMeshKeyScratch {
                 hasher.combine(key)
                 if let values = meshMorphWeights[key] {
                     for value in values {
@@ -1211,6 +1301,8 @@ public final class VRMExpressionController: @unchecked Sendable {
         }
         return cachedMorphFingerprint
     }
+
+    private var sortedMeshKeyScratch: [Int] = []
 
     func weightReadScratchCapacity(for meshIndex: Int) -> Int {
         weightReadScratch[meshIndex]?.capacity ?? 0

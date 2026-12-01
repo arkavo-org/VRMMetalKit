@@ -44,6 +44,50 @@ enum TextureBlockCompressor {
         return sRGB ? .bc7_rgbaUnorm_srgb : .bc7_rgbaUnorm
     }
 
+    /// BC7-encodes straight RGBA8 bytes for a single-level texture without first
+    /// allocating an uncompressed `MTLTexture` and reading it back. Returns `nil`
+    /// when the device cannot sample BC or the format is not RGBA8.
+    static func makeCompressedSingleLevelTexture(
+        straightBytes: UnsafeRawPointer,
+        width: Int,
+        height: Int,
+        bytesPerRow: Int,
+        pixelFormat: MTLPixelFormat,
+        device: MTLDevice
+    ) -> MTLTexture? {
+        let srgb: Bool
+        switch pixelFormat {
+        case .rgba8Unorm_srgb: srgb = true
+        case .rgba8Unorm: srgb = false
+        default: return nil
+        }
+        guard width > 0, height > 0,
+              let destFormat = preferredFormat(sRGB: srgb, device: device) else { return nil }
+
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: destFormat,
+            width: width,
+            height: height,
+            mipmapped: false
+        )
+        descriptor.usage = [.shaderRead]
+        descriptor.storageMode = .shared
+        guard let dest = device.makeTexture(descriptor: descriptor) else { return nil }
+
+        let rgbaPtr = straightBytes.assumingMemoryBound(to: UInt8.self)
+        let encoded = encodeBC7Mode6(rgba: rgbaPtr, width: width, height: height, bytesPerRow: bytesPerRow)
+        let blockBPR = ((width + blockSize - 1) / blockSize) * blockBytes
+        encoded.withUnsafeBytes { buf in
+            dest.replace(
+                region: MTLRegionMake2D(0, 0, width, height),
+                mipmapLevel: 0,
+                withBytes: buf.baseAddress!,
+                bytesPerRow: blockBPR
+            )
+        }
+        return dest
+    }
+
     /// Re-encodes an RGBA8 texture as BC7. Returns `nil` when the device
     /// cannot sample BC, the source is not RGBA8, or upload fails — callers
     /// keep the uncompressed original.

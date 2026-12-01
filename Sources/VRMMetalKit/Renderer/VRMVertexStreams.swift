@@ -17,10 +17,10 @@
 import Metal
 import simd
 
-/// Position-only vertex used by depth, silhouette, and CPU AABB walks.
+/// Position-only vertex used by depth, silhouette, morph base input, and CPU AABB walks.
 ///
-/// `SIMD3<Float>` is 16 bytes, matching the position field of ``VRMVertex``.
-/// Values are not quantized.
+/// `SIMD3<Float>` is 16 bytes, matching Metal's `float3` alignment so compute kernels
+/// can read `vertexBuffer` directly without an extra copy.
 public struct VRMPositionVertex: Sendable {
     public var position: SIMD3<Float> = [0, 0, 0]
 
@@ -29,16 +29,52 @@ public struct VRMPositionVertex: Sendable {
     }
 }
 
-/// Non-position attributes for the main and outline passes.
+/// Three tightly packed 32-bit floats (12 bytes, 4-byte aligned), matching MSL `packed_float3`.
+public struct VRMPackedFloat3: Sendable, Equatable {
+    public var x: Float
+    public var y: Float
+    public var z: Float
+
+    public init(_ v: SIMD3<Float>) {
+        x = v.x
+        y = v.y
+        z = v.z
+    }
+
+    public var simd: SIMD3<Float> { SIMD3<Float>(x, y, z) }
+}
+
+/// Non-position vertex attributes for the main, outline, and skinned depth passes.
 ///
-/// Field values match the corresponding ``VRMVertex`` members; only the
-/// stream split and padding change.
+/// 64-byte lossless layout (1.x used 80 bytes). Every value is stored at the precision the
+/// glTF accessor can carry: float weights, color, UV, and normal, and 16-bit joint indices
+/// (glTF `JOINTS_0` is `UNSIGNED_BYTE` or `UNSIGNED_SHORT`). Matches `AttributeVertexGPU`
+/// in `SkinnedShader.metal`.
+///
+/// | Offset | Field          | Metal format |
+/// |-------:|----------------|--------------|
+/// | 0      | `weights`      | `.float4`    |
+/// | 16     | `color`        | `.float4`    |
+/// | 32     | `texCoord`     | `.float2`    |
+/// | 40     | `jointIndices` | `.ushort4`   |
+/// | 48     | `packedNormal` | `.float3`    |
 public struct VRMAttributeVertex: Sendable {
-    public var normal: SIMD3<Float> = [0, 1, 0]
-    public var texCoord: SIMD2<Float> = [0, 0]
-    public var color: SIMD4<Float> = [1, 1, 1, 1]
-    public var joints: SIMD4<UInt32> = [0, 0, 0, 0]
-    public var weights: SIMD4<Float> = [1, 0, 0, 0]
+    public var weights: SIMD4<Float>
+    public var color: SIMD4<Float>
+    public var texCoord: SIMD2<Float>
+    public var jointIndices: SIMD4<UInt16>
+    public var packedNormal: VRMPackedFloat3
+
+    public var normal: SIMD3<Float> {
+        get { packedNormal.simd }
+        set { packedNormal = VRMPackedFloat3(newValue) }
+    }
+
+    /// Joint indices widened to 32 bits. Values above `UInt16.max` clamp; glTF cannot author them.
+    public var joints: SIMD4<UInt32> {
+        get { SIMD4<UInt32>(truncatingIfNeeded: jointIndices) }
+        set { jointIndices = SIMD4<UInt16>(clamping: newValue) }
+    }
 
     public init(
         normal: SIMD3<Float> = [0, 1, 0],
@@ -47,15 +83,15 @@ public struct VRMAttributeVertex: Sendable {
         joints: SIMD4<UInt32> = [0, 0, 0, 0],
         weights: SIMD4<Float> = [1, 0, 0, 0]
     ) {
-        self.normal = normal
-        self.texCoord = texCoord
-        self.color = color
-        self.joints = joints
         self.weights = weights
+        self.color = color
+        self.texCoord = texCoord
+        self.jointIndices = SIMD4<UInt16>(clamping: joints)
+        self.packedNormal = VRMPackedFloat3(normal)
     }
 }
 
-/// Split / join and per-pass vertex descriptors for leftover #195 (Group 6b).
+/// Split / join and per-pass Metal vertex descriptors for the position and attribute streams.
 public enum VRMVertexStreams {
     public static func split(_ vertex: VRMVertex) -> (VRMPositionVertex, VRMAttributeVertex) {
         (
@@ -105,7 +141,7 @@ public enum VRMVertexStreams {
         descriptor.attributes[0].bufferIndex = posIdx
 
         descriptor.attributes[1].format = .float3
-        descriptor.attributes[1].offset = MemoryLayout<VRMAttributeVertex>.offset(of: \.normal)!
+        descriptor.attributes[1].offset = MemoryLayout<VRMAttributeVertex>.offset(of: \.packedNormal)!
         descriptor.attributes[1].bufferIndex = attrIdx
 
         descriptor.attributes[2].format = .float2
@@ -117,13 +153,7 @@ public enum VRMVertexStreams {
         descriptor.attributes[3].bufferIndex = attrIdx
 
         if skinned {
-            descriptor.attributes[4].format = .uint4
-            descriptor.attributes[4].offset = MemoryLayout<VRMAttributeVertex>.offset(of: \.joints)!
-            descriptor.attributes[4].bufferIndex = attrIdx
-
-            descriptor.attributes[5].format = .float4
-            descriptor.attributes[5].offset = MemoryLayout<VRMAttributeVertex>.offset(of: \.weights)!
-            descriptor.attributes[5].bufferIndex = attrIdx
+            applySkinningAttributes(to: descriptor, bufferIndex: attrIdx)
         }
 
         descriptor.layouts[posIdx].stride = MemoryLayout<VRMPositionVertex>.stride
@@ -140,12 +170,16 @@ public enum VRMVertexStreams {
 
         guard skinned else { return }
         let attrIdx = ResourceIndices.attributeBuffer
-        descriptor.attributes[4].format = .uint4
-        descriptor.attributes[4].offset = MemoryLayout<VRMAttributeVertex>.offset(of: \.joints)!
-        descriptor.attributes[4].bufferIndex = attrIdx
+        applySkinningAttributes(to: descriptor, bufferIndex: attrIdx)
+        descriptor.layouts[attrIdx].stride = MemoryLayout<VRMAttributeVertex>.stride
+    }
+
+    private static func applySkinningAttributes(to descriptor: MTLVertexDescriptor, bufferIndex: Int) {
+        descriptor.attributes[4].format = .ushort4
+        descriptor.attributes[4].offset = MemoryLayout<VRMAttributeVertex>.offset(of: \.jointIndices)!
+        descriptor.attributes[4].bufferIndex = bufferIndex
         descriptor.attributes[5].format = .float4
         descriptor.attributes[5].offset = MemoryLayout<VRMAttributeVertex>.offset(of: \.weights)!
-        descriptor.attributes[5].bufferIndex = attrIdx
-        descriptor.layouts[attrIdx].stride = MemoryLayout<VRMAttributeVertex>.stride
+        descriptor.attributes[5].bufferIndex = bufferIndex
     }
 }

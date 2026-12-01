@@ -119,13 +119,19 @@ public final class VRMSkinningSystem {
     /// changes (in-flight command buffers retain references to the previous buffers until GPU completion),
     /// grows ``identityJointMatricesBuffer`` when needed, and marks all skins dirty on `contentRevision` changes.
     public func syncForSkins(_ skins: [VRMSkin], layoutRevision: UInt64, contentRevision: UInt64) {
-        let skinIDs = skins.map { ObjectIdentifier($0) }
-        let jointCounts = skins.map { $0.joints.count }
-
-        let layoutChanged = lastLayoutRevision != layoutRevision
-            || skinIDs != orderedSkinIDs
-            || jointCounts != lastSyncedJointCounts
+        var layoutChanged = lastLayoutRevision != layoutRevision
+            || skins.count != orderedSkinIDs.count
             || (!skins.isEmpty && paletteBuffers.isEmpty)
+
+        if !layoutChanged {
+            for (idx, skin) in skins.enumerated() {
+                if ObjectIdentifier(skin) != orderedSkinIDs[idx]
+                    || skin.joints.count != lastSyncedJointCounts[idx] {
+                    layoutChanged = true
+                    break
+                }
+            }
+        }
 
         if layoutChanged {
             rebuildLayout(for: skins)
@@ -302,6 +308,10 @@ public final class VRMSkinningSystem {
                 pointer[index] = matrix_identity_float4x4
             }
         }
+    }
+
+    internal func skinPaletteVersion(for skin: VRMSkin) -> UInt64 {
+        skinSlots[ObjectIdentifier(skin)]?.version ?? 0
     }
 
     /// Returns the selected frame's palette, or `nil` if setup did not allocate the ring.
@@ -483,8 +493,6 @@ public final class VRMSkinningSystem {
         }
 
         let vertexCount = primitive.vertexCount
-        let stride = MemoryLayout<VRMAttributeVertex>.stride
-        let pointer = attributeBuffer.contents()
 
         var maxJoint: UInt32 = 0
         var minJoint: UInt32 = UInt32.max
@@ -495,19 +503,19 @@ public final class VRMSkinningSystem {
         vrmLog("📊 [VERTEX VALIDATION] Mesh '\(meshName)' - Scanning \(min(128, vertexCount)) vertices:")
         vrmLog("   Palette size: \(paletteCount) joints")
 
-        let jointsOffset = MemoryLayout<VRMAttributeVertex>.offset(of: \.joints)!
+        let attrPtr = attributeBuffer.contents().bindMemory(to: VRMAttributeVertex.self, capacity: vertexCount)
+        let jointsOffset = MemoryLayout<VRMAttributeVertex>.offset(of: \.jointIndices)!
         let weightsOffset = MemoryLayout<VRMAttributeVertex>.offset(of: \.weights)!
+        let attrStride = MemoryLayout<VRMAttributeVertex>.stride
 
-        vrmLog("📐 [VERTEX LAYOUT] joints offset: \(jointsOffset), weights offset: \(weightsOffset), stride: \(stride)")
+        vrmLog("📐 [VERTEX LAYOUT] joints offset: \(jointsOffset), weights offset: \(weightsOffset), stride: \(attrStride)")
 
         for i in 0..<min(128, vertexCount) {
-            let offset = i * stride
-
-            let jointsPtr = pointer.advanced(by: offset + jointsOffset).assumingMemoryBound(to: UInt32.self)
-            let joints = [jointsPtr[0], jointsPtr[1], jointsPtr[2], jointsPtr[3]]
-
-            let weightsPtr = pointer.advanced(by: offset + weightsOffset).assumingMemoryBound(to: Float.self)
-            let weights = [weightsPtr[0], weightsPtr[1], weightsPtr[2], weightsPtr[3]]
+            let v = attrPtr[i]
+            let j = v.joints
+            let w = v.weights
+            let joints = [j.x, j.y, j.z, j.w]
+            let weights = [w.x, w.y, w.z, w.w]
 
             // Track statistics
             for joint in joints {

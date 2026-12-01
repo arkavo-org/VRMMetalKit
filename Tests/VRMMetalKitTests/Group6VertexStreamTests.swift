@@ -25,10 +25,10 @@ final class Group6VertexStreamTests: XCTestCase {
     func testSplitJoinIsBitIdentical() {
         var vertex = VRMVertex()
         vertex.position = SIMD3<Float>(1.25, -2.5, 3.75)
-        vertex.normal = SIMD3<Float>(0, 0, 1)
+        vertex.normal = SIMD3<Float>(0.267261, 0.534522, 0.801784)
         vertex.texCoord = SIMD2<Float>(0.25, 0.75)
         vertex.color = SIMD4<Float>(0.1, 0.2, 0.3, 0.4)
-        vertex.joints = SIMD4<UInt32>(1, 2, 3, 4)
+        vertex.joints = SIMD4<UInt32>(1, 2, 3, 65535)
         vertex.weights = SIMD4<Float>(0.4, 0.3, 0.2, 0.1)
 
         let (position, attributes) = VRMVertexStreams.split(vertex)
@@ -41,9 +41,16 @@ final class Group6VertexStreamTests: XCTestCase {
         XCTAssertEqual(restored.weights, vertex.weights)
     }
 
-    func testPositionStreamIsSixteenBytes() {
+    func testStreamLayoutsMatchShaderStructs() {
         XCTAssertEqual(MemoryLayout<VRMPositionVertex>.stride, 16)
+        XCTAssertEqual(MemoryLayout<VRMAttributeVertex>.stride, 64)
         XCTAssertLessThan(MemoryLayout<VRMAttributeVertex>.stride, MemoryLayout<VRMVertex>.stride)
+        // `AttributeVertexGPU` in SkinnedShader.metal reads these offsets directly.
+        XCTAssertEqual(MemoryLayout<VRMAttributeVertex>.offset(of: \.weights), 0)
+        XCTAssertEqual(MemoryLayout<VRMAttributeVertex>.offset(of: \.color), 16)
+        XCTAssertEqual(MemoryLayout<VRMAttributeVertex>.offset(of: \.texCoord), 32)
+        XCTAssertEqual(MemoryLayout<VRMAttributeVertex>.offset(of: \.jointIndices), 40)
+        XCTAssertEqual(MemoryLayout<VRMAttributeVertex>.offset(of: \.packedNormal), 48)
     }
 
     func testMainPassDescriptorUsesTwoBuffers() {
@@ -65,6 +72,7 @@ final class Group6VertexStreamTests: XCTestCase {
         let skinned = MTLVertexDescriptor()
         VRMVertexStreams.applyDepth(to: skinned, skinned: true)
         XCTAssertEqual(skinned.attributes[4].bufferIndex, ResourceIndices.attributeBuffer)
+        XCTAssertEqual(skinned.attributes[4].format, .ushort4)
         XCTAssertEqual(skinned.attributes[5].format, .float4)
     }
 

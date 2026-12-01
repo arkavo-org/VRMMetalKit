@@ -18,6 +18,7 @@
 import Foundation
 import simd
 import Metal
+import Synchronization
 
 /// A loaded VRM avatar with GPU-resident geometry, materials, and runtime state.
 ///
@@ -175,9 +176,7 @@ public final class VRMModel: VRMSceneContent, @unchecked Sendable {
                     appendIfNew(primitive.attributeBuffer)
                     appendIfNew(primitive.indexBuffer)
                     appendIfNew(primitive.morphPositionsSoA)
-                    appendIfNew(primitive.morphNormalsSoA)
-                    appendIfNew(primitive.basePositionsBuffer)
-                    appendIfNew(primitive.baseNormalsBuffer)
+                    appendIfNew(primitive.morphBlockMapBuffer)
                     appendIfNew(primitive.firstPersonHiddenFlagsBuffer)
                 }
             }
@@ -467,7 +466,6 @@ public final class VRMModel: VRMSceneContent, @unchecked Sendable {
                 if let l = primitive.attributeBuffer?.length { byteLengths.append(l) }
                 if let l = primitive.indexBuffer?.length { byteLengths.append(l) }
                 if let l = primitive.morphPositionsSoA?.length { byteLengths.append(l) }
-                if let l = primitive.morphNormalsSoA?.length { byteLengths.append(l) }
             }
         }
         model.estimatedHostBufferBytes = try checkedSumBufferBytes(byteLengths, limit: limits.maxTotalBufferBytes)
@@ -1357,6 +1355,70 @@ public final class VRMModel: VRMSceneContent, @unchecked Sendable {
         springBoneGlobalParams?.numPlanes = 0
     }
 
+    private var cachedTopoNodes: ContiguousArray<VRMNode> = []
+    private var cachedTopoParentSlots: ContiguousArray<Int32> = []
+    private var cachedTopoNodeCount: Int = -1
+    private var cachedTopoHierarchyRev: UInt64 = .max
+    private var cachedTopoModelRev: UInt64 = .max
+    // Guards only the cached schedule above. `updateNodeTransforms()` is public and
+    // callable without the model lock, as in 1.x, so the schedule cannot rely on it.
+    private let topoScheduleLock = NSLock()
+
+    @inline(__always)
+    internal func updateNodeTransformsHierarchyOnly() {
+        let count = nodes.count
+        guard count > 0 else { return }
+        topoScheduleLock.lock()
+        defer { topoScheduleLock.unlock() }
+        let hierRev = VRMNode.parentHierarchyRevision.load(ordering: .relaxed)
+        if cachedTopoNodeCount != count
+            || cachedTopoHierarchyRev != hierRev
+            || cachedTopoModelRev != topologyRevision {
+            rebuildTopologicalSchedule(hierarchyRev: hierRev)
+        }
+        let orderedCount = cachedTopoNodes.count
+        for i in 0..<orderedCount {
+            let pSlot = cachedTopoParentSlots[i]
+            if pSlot >= 0 {
+                cachedTopoNodes[i].updateWorldTransformShallow(parentWorld: cachedTopoNodes[Int(pSlot)].worldMatrix)
+            } else {
+                cachedTopoNodes[i].updateWorldTransformShallowRoot()
+            }
+        }
+    }
+
+    private func rebuildTopologicalSchedule(hierarchyRev: UInt64) {
+        cachedTopoNodes.removeAll(keepingCapacity: true)
+        cachedTopoParentSlots.removeAll(keepingCapacity: true)
+        cachedTopoNodes.reserveCapacity(nodes.count)
+        cachedTopoParentSlots.reserveCapacity(nodes.count)
+
+        var visited = Set<ObjectIdentifier>()
+        visited.reserveCapacity(nodes.count)
+
+        func visit(_ node: VRMNode, parentSlot: Int32) {
+            let id = ObjectIdentifier(node)
+            guard visited.insert(id).inserted else { return }
+            let mySlot = Int32(cachedTopoNodes.count)
+            cachedTopoNodes.append(node)
+            cachedTopoParentSlots.append(parentSlot)
+            for child in node.children {
+                visit(child, parentSlot: mySlot)
+            }
+        }
+
+        // Only parentless nodes are roots. A subtree whose parent lives outside
+        // `nodes` (an avatar attached under a host scene node) follows that external
+        // parent, which the host updates; treating it as a root would reset it.
+        for node in nodes where node.parent == nil {
+            visit(node, parentSlot: -1)
+        }
+
+        cachedTopoNodeCount = nodes.count
+        cachedTopoHierarchyRev = hierarchyRev
+        cachedTopoModelRev = topologyRevision
+    }
+
     /// Recalculates world transforms for all nodes based on their local transforms.
     ///
     /// Call this after modifying node local transforms (translation, rotation, scale)
@@ -1365,10 +1427,157 @@ public final class VRMModel: VRMSceneContent, @unchecked Sendable {
     ///
     /// - Complexity: O(n) where n is the number of nodes.
     public func updateNodeTransforms() {
-        for node in nodes where node.parent == nil {
-            node.updateWorldTransform()
-        }
+        updateNodeTransformsHierarchyOnly()
         updateAttachmentWorldTransformsLocked()
+    }
+
+    internal func cloneInstanceModel(device targetDevice: MTLDevice?, enableSpringBone: Bool) throws -> VRMModel {
+        try withLock {
+            try cloneInstanceModelLocked(device: targetDevice ?? self.device, enableSpringBone: enableSpringBone)
+        }
+    }
+
+    private func cloneInstanceModelLocked(device targetDevice: MTLDevice?, enableSpringBone: Bool) throws -> VRMModel {
+        let clonedHumanoid: VRMHumanoid?
+        if let h = humanoid {
+            let copyH = VRMHumanoid()
+            copyH.humanBones = h.humanBones
+            clonedHumanoid = copyH
+        } else {
+            clonedHumanoid = nil
+        }
+
+        let clone = VRMModel(
+            specVersion: specVersion,
+            meta: meta,
+            humanoid: clonedHumanoid,
+            gltf: nil
+        )
+        clone.baseURL = baseURL
+        clone.device = targetDevice
+        clone.estimatedHostBufferBytes = estimatedHostBufferBytes
+        clone.outlineWidthMaskTextureIndices = outlineWidthMaskTextureIndices
+        clone.uvAnimationMaskTextureIndices = uvAnimationMaskTextureIndices
+        clone.vrm0MaterialProperties = vrm0MaterialProperties
+        clone.nodeConstraints = nodeConstraints
+        clone.faceLandmarks = faceLandmarks
+        clone.firstPerson = firstPerson
+        clone.lookAt = lookAt
+        clone.expressions = expressions
+        clone.reservesForeignColliderTail = reservesForeignColliderTail
+        clone.cachedHostSyntheticColliders = cachedHostSyntheticColliders
+
+        var textureMap: [ObjectIdentifier: VRMTexture] = [:]
+        textureMap.reserveCapacity(textures.count)
+        var clonedTextures: [VRMTexture] = []
+        clonedTextures.reserveCapacity(textures.count)
+        for tex in textures {
+            let copy = VRMTexture(name: tex.name, mtlTexture: tex.mtlTexture)
+            copy.sampler = tex.sampler
+            textureMap[ObjectIdentifier(tex)] = copy
+            clonedTextures.append(copy)
+        }
+
+        func remapTexture(_ original: VRMTexture?) -> VRMTexture? {
+            guard let original else { return nil }
+            if let existing = textureMap[ObjectIdentifier(original)] {
+                return existing
+            }
+            let copy = VRMTexture(name: original.name, mtlTexture: original.mtlTexture)
+            copy.sampler = original.sampler
+            textureMap[ObjectIdentifier(original)] = copy
+            clonedTextures.append(copy)
+            return copy
+        }
+
+        var clonedMaterials: [VRMMaterial] = []
+        clonedMaterials.reserveCapacity(materials.count)
+        for material in materials {
+            clonedMaterials.append(VRMMaterial(cloning: material, remapTexture: remapTexture))
+        }
+
+        var clonedMeshes: [VRMMesh] = []
+        clonedMeshes.reserveCapacity(meshes.count)
+        for mesh in meshes {
+            let copy = VRMMesh(name: mesh.name)
+            copy.primitives = mesh.primitives.map { prim in
+                let p = prim.cloneSharingGPUBuffers()
+                if p.firstPersonHiddenFlags.isEmpty {
+                    p.firstPersonHiddenFlagsBuffer = prim.firstPersonHiddenFlagsBuffer
+                }
+                return p
+            }
+            clonedMeshes.append(copy)
+        }
+
+        var nodeMap: [ObjectIdentifier: VRMNode] = [:]
+        nodeMap.reserveCapacity(nodes.count)
+        var clonedNodes: [VRMNode] = []
+        clonedNodes.reserveCapacity(nodes.count)
+        for node in nodes {
+            let copy = VRMNode(
+                index: node.index,
+                name: node.name,
+                translation: node.translation,
+                rotation: node.rotation,
+                scale: node.scale,
+                mesh: node.mesh,
+                skin: node.skin
+            )
+            copy.initialTranslation = node.initialTranslation
+            copy.initialRotation = node.initialRotation
+            copy.initialScale = node.initialScale
+            copy.isHidden = node.isHidden
+            nodeMap[ObjectIdentifier(node)] = copy
+            clonedNodes.append(copy)
+        }
+
+        for (idx, node) in nodes.enumerated() {
+            let clonedParent = clonedNodes[idx]
+            for child in node.children {
+                if let clonedChild = nodeMap[ObjectIdentifier(child)] {
+                    clonedChild.setParentOffline(clonedParent)
+                    clonedParent.children.append(clonedChild)
+                }
+            }
+        }
+
+        var clonedSkins: [VRMSkin] = []
+        clonedSkins.reserveCapacity(skins.count)
+        for skin in skins {
+            let remappedJoints = skin.joints.map { joint in
+                nodeMap[ObjectIdentifier(joint)] ?? joint
+            }
+            let remappedRoot = skin.skeleton.flatMap { nodeMap[ObjectIdentifier($0)] }
+            let copySkin = VRMSkin(name: skin.name)
+            copySkin.joints = remappedJoints
+            copySkin.inverseBindMatrices = skin.inverseBindMatrices
+            copySkin.skeleton = remappedRoot
+            clonedSkins.append(copySkin)
+        }
+
+        clone.textures = clonedTextures
+        clone.materials = clonedMaterials
+        clone.meshes = clonedMeshes
+        clone.nodes = clonedNodes
+        clone.skins = clonedSkins
+        clone.buildNodeLookupTable()
+        clone.updateNodeTransformsHierarchyOnly()
+        clone.finalizeModelLocalBounds()
+
+        if let sb = springBone {
+            clone.springBone = sb
+            clone.didExpandVRM0SpringBoneChains = didExpandVRM0SpringBoneChains
+            if enableSpringBone, let dev = targetDevice {
+                let alreadyAugmented = !sb.syntheticColliders.isEmpty
+                try clone.initializeSpringBoneGPUSystem(
+                    device: dev,
+                    augmentColliders: !alreadyAugmented
+                )
+            }
+        }
+
+        return clone
     }
 
     // MARK: - Index/Accessor Audit
@@ -1543,7 +1752,25 @@ public final class VRMModel: VRMSceneContent, @unchecked Sendable {
 /// Use `validate()` to check if all required bones are present.
 public final class VRMHumanoid {
     /// Maps humanoid bone types to their node references.
-    public var humanBones: [VRMHumanoidBone: VRMHumanBone] = [:]
+    public var humanBones: [VRMHumanoidBone: VRMHumanBone] = [:] {
+        didSet {
+            rebuildOrdinalTable()
+        }
+    }
+
+    private var boneNodesByOrdinal: ContiguousArray<Int32> = ContiguousArray(
+        repeating: -1,
+        count: VRMHumanoidBone.boneCount
+    )
+
+    private func rebuildOrdinalTable() {
+        for i in 0..<VRMHumanoidBone.boneCount {
+            boneNodesByOrdinal[i] = -1
+        }
+        for (bone, entry) in humanBones {
+            boneNodesByOrdinal[bone.ordinal] = Int32(entry.node)
+        }
+    }
 
     /// A reference to a humanoid bone's node.
     public struct VRMHumanBone: Sendable {
@@ -1559,12 +1786,14 @@ public final class VRMHumanoid {
     /// Creates an empty humanoid configuration. Populate ``humanBones`` to map bones to nodes.
     public init() {}
 
-    /// Returns the node index for a humanoid bone.
+    /// Returns the node index for a humanoid bone in O(1) without dictionary hashing.
     ///
     /// - Parameter bone: The bone type to look up (e.g., `.hips`, `.leftHand`).
     /// - Returns: The node index, or `nil` if the bone isn't mapped.
+    @inline(__always)
     public func getBoneNode(_ bone: VRMHumanoidBone) -> Int? {
-        return humanBones[bone]?.node
+        let idx = boneNodesByOrdinal[bone.ordinal]
+        return idx >= 0 ? Int(idx) : nil
     }
 
     /// Validates that all required humanoid bones are present.

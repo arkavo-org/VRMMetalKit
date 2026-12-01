@@ -312,28 +312,25 @@ public final class CrowdFrameStepper {
         return best
     }
 
-    /// Phase 3: composite every avatar into `color`/`depth`. Each avatar is a
-    /// separate render pass into the SAME MSAA `color`/`depth` textures, so the
-    /// store-action contract matters as much as the load-action one: an
-    /// intermediate pass's `.load` only sees a prior avatar's pixels if that
-    /// prior pass actually stored the MSAA color+depth (not just resolved or
-    /// discarded them). First avatar clears, the rest load; every avatar except
-    /// the last stores MSAA color+depth so the next pass's `.load` is valid; only
-    /// the last pass resolves color into the caller's resolve texture and
-    /// discards MSAA depth, since nothing reads either after the frame (design
-    /// §3).
+    /// Phase 3: composite every avatar into `color`/`depth` in one shared compute pass
+    /// and one shared render pass (keeping MSAA color/depth on-chip in tile memory
+    /// across all avatars and resolving once at the end of the pass). The pass
+    /// clears color and depth, resolves color into the descriptor's resolve texture
+    /// when one is set (stores it otherwise), and discards depth.
     @MainActor
     public func drawComposite(color: MTLTexture, depth: MTLTexture,
                               commandBuffer: MTLCommandBuffer, renderPassDescriptor: MTLRenderPassDescriptor) {
-        for (i, avatar) in avatars.enumerated() {
-            let isFirst = i == 0
-            let isLast = i == avatars.count - 1
-            renderPassDescriptor.colorAttachments[0].loadAction = isFirst ? .clear : .load
-            renderPassDescriptor.depthAttachment.loadAction = isFirst ? .clear : .load
-            renderPassDescriptor.colorAttachments[0].storeAction = isLast ? .multisampleResolve : .store
-            renderPassDescriptor.depthAttachment.storeAction = isLast ? .dontCare : .store
-            avatar.renderer.drawOffscreen(
-                to: color, depth: depth, commandBuffer: commandBuffer, renderPassDescriptor: renderPassDescriptor)
-        }
+        let resolves = renderPassDescriptor.colorAttachments[0].resolveTexture != nil
+        renderPassDescriptor.colorAttachments[0].loadAction = .clear
+        renderPassDescriptor.depthAttachment.loadAction = .clear
+        renderPassDescriptor.colorAttachments[0].storeAction = resolves ? .multisampleResolve : .store
+        renderPassDescriptor.depthAttachment.storeAction = .dontCare
+        VRMRenderer.drawComposite(
+            renderers: avatars.map(\.renderer),
+            to: color,
+            depth: depth,
+            commandBuffer: commandBuffer,
+            renderPassDescriptor: renderPassDescriptor
+        )
     }
 }

@@ -236,7 +236,8 @@ public struct VRMLoadingOptimization: OptionSet, Sendable {
     /// while preserving strict error propagation.
     public static let `default`: VRMLoadingOptimization = [
         .skipVerboseLogging,
-        .parallelTextureLoading
+        .parallelTextureLoading,
+        .parallelMeshLoading
     ]
 
     /// Most aggressive optimization preset. Trades some image quality for shortest load time.

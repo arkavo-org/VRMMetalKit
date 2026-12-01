@@ -217,23 +217,33 @@ internal enum VRMResourceLoader {
                     parallelLoader.compressColorTextures = compressColorTextures
 
                     let preloadedCount = textureCount - indicesToDecode.count
+                    let texProgress: (@Sendable (Int, Int) -> Void)?
+                    if context?.options.progressCallback != nil {
+                        texProgress = { completed, _ in
+                            _ = Task {
+                                await context?.updateProgress(
+                                    itemsCompleted: preloadedCount + completed,
+                                    totalItems: textureCount
+                                )
+                            }
+                        }
+                    } else {
+                        texProgress = nil
+                    }
                     let loadedTextures = try await parallelLoader.loadTexturesParallelThrowing(
                         indices: indicesToDecode,
-                        linearTextureIndices: allLinearTextureIndices
-                    ) { completed, _ in
-                        Task {
-                            await context?.updateProgress(
-                                itemsCompleted: preloadedCount + completed,
-                                totalItems: textureCount
-                            )
-                        }
-                    }
+                        linearTextureIndices: allLinearTextureIndices,
+                        progressCallback: texProgress
+                    )
                     for (index, mtlTexture) in loadedTextures {
                         resolvedMTLTextures[index] = mtlTexture
                     }
                 } else {
                     let textureLoader = TextureLoader(device: device, bufferLoader: bufferLoader, document: document, baseURL: baseURL)
                     textureLoader.compressColorTextures = compressColorTextures
+                    // Same image dedupe as ParallelTextureLoader, so both paths
+                    // produce the same texture identities.
+                    var decodedByKey: [TextureLoader.DeduplicationKey: MTLTexture] = [:]
                     for (offset, textureIndex) in indicesToDecode.enumerated() {
                         try await context?.checkCancellation()
                         await context?.updateProgress(
@@ -242,8 +252,14 @@ internal enum VRMResourceLoader {
                         )
 
                         let isLinear = allLinearTextureIndices.contains(textureIndex)
+                        let key = TextureLoader.deduplicationKey(forTextureAt: textureIndex, sRGB: !isLinear, in: document)
+                        if let key, let shared = decodedByKey[key] {
+                            resolvedMTLTextures[textureIndex] = shared
+                            continue
+                        }
                         if let mtlTexture = try await textureLoader.loadTexture(at: textureIndex, sRGB: !isLinear) {
                             resolvedMTLTextures[textureIndex] = mtlTexture
+                            if let key { decodedByKey[key] = mtlTexture }
                         }
                     }
                 }
@@ -294,11 +310,17 @@ internal enum VRMResourceLoader {
                 vrmVersion: specVersion
             )
             let indices = Array(0..<materialCount)
-            let loadedMaterials = await parallelLoader.loadMaterialsParallel(indices: indices) { completed, total in
-                Task {
-                    await context?.updateProgress(itemsCompleted: completed, totalItems: total)
+            let matProgress: (@Sendable (Int, Int) -> Void)?
+            if context?.options.progressCallback != nil {
+                matProgress = { completed, total in
+                    _ = Task {
+                        await context?.updateProgress(itemsCompleted: completed, totalItems: total)
+                    }
                 }
+            } else {
+                matProgress = nil
             }
+            let loadedMaterials = await parallelLoader.loadMaterialsParallel(indices: indices, progressCallback: matProgress)
             var loadedCount = 0
             for materialIndex in 0..<materialCount {
                 if let material = loadedMaterials[materialIndex] {
@@ -456,7 +478,10 @@ internal enum VRMResourceLoader {
             }
         }
 
-        // IRON DOME: Sanitize joint indices
+        // Release memoized float/uint32 accessor caches immediately once mesh & skin decode completes
+        bufferLoader.clearAccessorCaches()
+
+        // IRON DOME: Sanitize joint indices (deduplicated across shared attributeBuffers)
         if sanitizeJoints {
             await context?.updatePhase(.sanitizingJoints, progress: 0.5)
             sanitizeAllMeshJoints(nodes: nodes, meshes: meshes, skins: skins)
@@ -547,7 +572,12 @@ internal enum VRMResourceLoader {
     static func sanitizeAllMeshJoints(nodes: [VRMNode], meshes: [VRMMesh], skins: [VRMSkin]) {
         guard !skins.isEmpty else { return }
 
+        struct SanitizedBuffer: Hashable {
+            let buffer: ObjectIdentifier
+            let maxJointIndex: Int
+        }
         var totalSanitized = 0
+        var sanitizedBufferPairs = Set<SanitizedBuffer>()
         for node in nodes {
             guard let meshIndex = node.mesh,
                   meshIndex < meshes.count,
@@ -561,11 +591,23 @@ internal enum VRMResourceLoader {
             let maxJointIndex = skin.joints.count - 1
             guard maxJointIndex >= 0 else { continue }
 
+            var paletteByBuffer: [ObjectIdentifier: Int] = [:]
             for (primIndex, primitive) in mesh.primitives.enumerated() {
-                let sanitized = primitive.sanitizeJoints(maxJointIndex: maxJointIndex)
-                if sanitized > 0 {
-                    vrmLog("[IRON DOME] Mesh '\(mesh.name ?? "unnamed")' prim \(primIndex): sanitized \(sanitized) joints (max valid: \(maxJointIndex))")
-                    totalSanitized += sanitized
+                if let attrBuf = primitive.attributeBuffer {
+                    let bufID = ObjectIdentifier(attrBuf)
+                    let key = SanitizedBuffer(buffer: bufID, maxJointIndex: maxJointIndex)
+                    if !sanitizedBufferPairs.insert(key).inserted {
+                        if let updatedSize = paletteByBuffer[bufID] {
+                            primitive.requiredPaletteSize = updatedSize
+                        }
+                        continue
+                    }
+                    let sanitized = primitive.sanitizeJoints(maxJointIndex: maxJointIndex)
+                    paletteByBuffer[bufID] = primitive.requiredPaletteSize
+                    if sanitized > 0 {
+                        vrmLog("[IRON DOME] Mesh '\(mesh.name ?? "unnamed")' prim \(primIndex): sanitized \(sanitized) joints (max valid: \(maxJointIndex))")
+                        totalSanitized += sanitized
+                    }
                 }
             }
         }

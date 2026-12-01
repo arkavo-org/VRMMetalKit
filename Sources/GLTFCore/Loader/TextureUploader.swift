@@ -155,22 +155,21 @@ public enum TextureUploader {
                             mipmapped: Bool = false,
                             alphaIsCoverage: Bool = false,
                             blockCompress: Bool = false) -> MTLTexture? {
-        let texture: MTLTexture?
         if let decoded = makeTextureFromStraightDecode(cgImage: cgImage,
                                                        pixelFormat: pixelFormat,
                                                        device: device,
                                                        mipmapped: mipmapped,
-                                                       alphaIsCoverage: alphaIsCoverage) {
-            texture = decoded
-        } else {
-            vrmLog("[TextureUploader] Straight decode unavailable for this image; falling back to premultiplied context")
-            texture = makeTextureFromPremultipliedContext(cgImage: cgImage,
-                                                          pixelFormat: pixelFormat,
-                                                          device: device,
-                                                          mipmapped: mipmapped,
-                                                          alphaIsCoverage: alphaIsCoverage)
+                                                       alphaIsCoverage: alphaIsCoverage,
+                                                       blockCompress: blockCompress) {
+            return decoded
         }
-        return finalize(texture, blockCompress: blockCompress, device: device)
+        vrmLog("[TextureUploader] Straight decode unavailable for this image; falling back to premultiplied context")
+        let fallback = makeTextureFromPremultipliedContext(cgImage: cgImage,
+                                                           pixelFormat: pixelFormat,
+                                                           device: device,
+                                                           mipmapped: mipmapped,
+                                                           alphaIsCoverage: alphaIsCoverage)
+        return finalize(fallback, blockCompress: blockCompress, device: device)
     }
 
     /// Decodes directly into unpremultiplied RGBA8888, so the stored bytes
@@ -179,7 +178,8 @@ public enum TextureUploader {
                                                       pixelFormat: MTLPixelFormat,
                                                       device: MTLDevice,
                                                       mipmapped: Bool,
-                                                      alphaIsCoverage: Bool) -> MTLTexture? {
+                                                      alphaIsCoverage: Bool,
+                                                      blockCompress: Bool) -> MTLTexture? {
         guard var format = vImage_CGImageFormat(
             bitsPerComponent: 8,
             bitsPerPixel: 32,
@@ -195,14 +195,27 @@ public enum TextureUploader {
         guard status == kvImageNoError, let data = buffer.data else { return nil }
         defer { free(data) }
 
-        return upload(straightBytes: data,
-                      width: Int(buffer.width),
-                      height: Int(buffer.height),
-                      bytesPerRow: buffer.rowBytes,
-                      pixelFormat: pixelFormat,
-                      device: device,
-                      mipmapped: mipmapped,
-                      alphaIsCoverage: alphaIsCoverage)
+        if blockCompress && !mipmapped,
+           let direct = TextureBlockCompressor.makeCompressedSingleLevelTexture(
+               straightBytes: data,
+               width: Int(buffer.width),
+               height: Int(buffer.height),
+               bytesPerRow: buffer.rowBytes,
+               pixelFormat: pixelFormat,
+               device: device
+           ) {
+            return direct
+        }
+
+        let uploaded = upload(straightBytes: data,
+                              width: Int(buffer.width),
+                              height: Int(buffer.height),
+                              bytesPerRow: buffer.rowBytes,
+                              pixelFormat: pixelFormat,
+                              device: device,
+                              mipmapped: mipmapped,
+                              alphaIsCoverage: alphaIsCoverage)
+        return finalize(uploaded, blockCompress: blockCompress, device: device)
     }
 
     /// Draws into a premultiplied bitmap context and unpremultiplies, for

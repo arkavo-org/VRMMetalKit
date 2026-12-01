@@ -15,64 +15,7 @@
 //
 
 
-#include <metal_stdlib>
-using namespace metal;
-
-struct SphereCollider {
-    float3 center;
-    float radius;
-    uint groupMask;   // Bitmask of collision groups this collider belongs to (bit i = group i)
-    uint inside;      // 0 = outside-collision (default), 1 = containment (joint pushed inside)
-    float responseScale; // subsystem 4: per-partner push scale (1=full, 0=ghost)
-};
-
-struct CapsuleCollider {
-    float3 p0;
-    float3 p1;
-    float radius;
-    uint groupMask;   // Bitmask of collision groups this collider belongs to (bit i = group i)
-    uint inside;      // 0 = outside-collision (default), 1 = containment (joint pushed inside)
-    float responseScale; // subsystem 4: per-partner push scale (1=full, 0=ghost)
-};
-
-struct PlaneCollider {
-    float3 point;     // Point on the plane
-    float3 normal;    // Plane normal (normalized)
-    uint groupMask;   // Bitmask of collision groups this collider belongs to (bit i = group i)
-};
-
-struct SpringBoneParams {
-    float3 gravity;
-    float dtSub;
-    float windAmplitude;
-    float windFrequency;
-    float windPhase;
-    float3 windDirection;
-    uint substeps;
-    uint numBones;
-    uint numSpheres;
-    uint numCapsules;
-    uint numPlanes;
-    uint settlingFrames;  // Frames remaining in settling period
-};
-
-struct BoneParams {
-    float stiffness;
-    float drag;
-    float radius;
-    uint parentIndex;
-    float gravityPower;       // Multiplier for global gravity (0.0 = no gravity, 1.0 = full)
-    uint colliderGroupMask;   // Bitmask of collision groups this bone collides with
-    float3 gravityDir;        // Direction vector (normalized, typically [0, -1, 0])
-    float angleLimit;         // Max swing angle from bind dir (radians); 0 = no limit
-};
-
-struct SpringBoneCollisionAux {
-    uint ringLeft;            // Left adjacent skirt ring bone index, or 0xFFFFFFFF
-    uint ringRight;           // Right adjacent skirt ring bone index, or 0xFFFFFFFF
-    float syntheticRadius;    // Effective radius for synthetic-group collision (#478)
-    uint flags;               // Bit 0 = participates in skirt ring chord collision
-};
+#include "SpringBoneTypes.h"
 
 // Sphere collision function with group filtering. Handles both the base
 // "outside" collision (joint pushed out of the sphere) and the

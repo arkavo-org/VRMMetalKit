@@ -15,25 +15,7 @@
 //
 
 
-#include <metal_stdlib>
-using namespace metal;
-
-// VRMC_springBone-1.0 §5.1 center-node rigid-follow kernel (VMK#295).
-//
-// One entry per (spring-with-center) per substep, identifying the
-// contiguous bone-buffer range to shift and the 4×4 incremental
-// world-space delta to apply. The host pre-computes all per-substep
-// deltas at the top of `update()` into a single buffer indexed
-// `[substep][record]`, so the per-substep dispatch reads its slice
-// at a fixed offset — avoiding the CPU/GPU race the earlier
-// CPU-shift attempt hit on the shared-command-buffer path.
-struct CenterDeltaRecord {
-    uint boneStart;
-    uint boneCount;
-    uint _pad0;
-    uint _pad1;
-    float4x4 delta;
-};
+#include "SpringBoneTypes.h"
 
 // Apply each record's `delta` to every bone in `[boneStart,
 // boneStart+boneCount)`, on both bonePosCurr and bonePosPrev. PBD's

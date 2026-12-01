@@ -125,10 +125,15 @@ extension VRMRenderer {
         // Create triple-buffered uniform buffers sized for stereo / multi-view
         // compositor frames (256-byte aligned slice per view).
         let bufferLength = Self.uniformViewSliceStride * Self.defaultUniformViewCapacity
+        let materialBufferLength = Self.materialUniformSlotStride * Self.defaultMaterialSlotCapacity
         for _ in 0..<Self.maxBufferedFrames {
             if let buffer = device.makeBuffer(length: bufferLength, options: .storageModeShared) {
                 buffer.label = "Uniform Buffer \(uniformsBuffers.count)"
                 uniformsBuffers.append(buffer)
+            }
+            if let matBuffer = device.makeBuffer(length: materialBufferLength, options: .storageModeShared) {
+                matBuffer.label = "Material Uniform Buffer \(materialUniformsBuffers.count)"
+                materialUniformsBuffers.append(matBuffer)
             }
         }
 
@@ -154,6 +159,7 @@ extension VRMRenderer {
         if let state = device.makeDepthStencilState(descriptor: opaqueDepthDescriptor) {
             depthStencilStates["opaque"] = state
             depthStencilStates["mask"] = state  // Same as opaque
+            opaqueDepthState = state
         }
 
         // Blend state (no depth write)
@@ -162,6 +168,7 @@ extension VRMRenderer {
         blendDepthDescriptor.isDepthWriteEnabled = false
         if let state = device.makeDepthStencilState(descriptor: blendDepthDescriptor) {
             depthStencilStates["blend"] = state
+            blendDepthState = state
         }
 
         // Blend state for `VRMC_materials_mtoon.transparentWithZWrite`: the
@@ -172,6 +179,7 @@ extension VRMRenderer {
         blendZWriteDepthDescriptor.isDepthWriteEnabled = true
         if let state = device.makeDepthStencilState(descriptor: blendZWriteDepthDescriptor) {
             depthStencilStates["blendZWrite"] = state
+            blendZWriteDepthState = state
         }
 
         // Kill switch test state (always pass, no depth write)
@@ -188,6 +196,7 @@ extension VRMRenderer {
         faceDepthDescriptor.isDepthWriteEnabled = true
         if let state = device.makeDepthStencilState(descriptor: faceDepthDescriptor) {
             depthStencilStates["face"] = state
+            faceDepthState = state
         }
 
         // Face overlay depth state - for materials that render on top of face skin (mouth, eyebrows)
@@ -197,6 +206,7 @@ extension VRMRenderer {
         faceOverlayDescriptor.isDepthWriteEnabled = false  // Don't write - prevents Z-fighting
         if let state = device.makeDepthStencilState(descriptor: faceOverlayDescriptor) {
             depthStencilStates["faceOverlay"] = state
+            faceOverlayDepthState = state
         }
 
         // Depth prepass: write opaque depth ahead of the main pass (same as opaque).
@@ -205,6 +215,7 @@ extension VRMRenderer {
         prepassDescriptor.isDepthWriteEnabled = true
         if let state = device.makeDepthStencilState(descriptor: prepassDescriptor) {
             depthStencilStates["prepass"] = state
+            prepassDepthState = state
         }
 
         // Opaque main pass AFTER a depth prepass: test `.lessEqual` against the
@@ -216,6 +227,7 @@ extension VRMRenderer {
         opaqueEqualDescriptor.isDepthWriteEnabled = false
         if let state = device.makeDepthStencilState(descriptor: opaqueEqualDescriptor) {
             depthStencilStates["opaqueEqual"] = state
+            opaqueEqualDepthState = state
         }
 
         #if DEBUG
@@ -257,6 +269,7 @@ extension VRMRenderer {
         samplerDescriptor.maxAnisotropy = 16
         if let sampler = device.makeSamplerState(descriptor: samplerDescriptor) {
             samplerStates["default"] = sampler
+            defaultSamplerState = sampler
         }
     }
 
@@ -636,6 +649,13 @@ extension VRMRenderer {
                 )
                 skinnedDepthPrepassPipelineState = state
                 vrmLog("[SKINNED PSO] Created skinned depth-prepass pipeline successfully")
+            }
+
+            if config.enableComputePreSkinning {
+                skinnedDeformPipelineState = try? VRMPipelineCache.shared.getComputePipelineState(
+                    device: device,
+                    functionName: "skinned_deform_stream"
+                )
             }
         } catch {
             vrmLogError(

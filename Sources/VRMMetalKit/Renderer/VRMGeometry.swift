@@ -27,9 +27,66 @@ import Synchronization
 /// buffer loader are immutable during loading and already shared concurrently by
 /// the across-mesh parallel path; the wrapper only launders their non-Sendable
 /// (cross-module) types past Swift 6 region isolation.
-private struct PrimitiveLoadJob: @unchecked Sendable {
-    let index: Int
-    let primitive: GLTFPrimitive
+/// Shared identity token for multi-primitive meshes that share a single vertex and morph stream.
+internal final class VRMMorphStreamHandle: Sendable {
+    init() {}
+}
+
+/// 12-byte packed float3 matching Metal's `packed_float3` in `MorphAccumulate.metal`.
+internal struct VRMPackedMorphDelta: Sendable {
+    var x: Float
+    var y: Float
+    var z: Float
+
+    @inline(__always)
+    init(_ x: Float = 0, _ y: Float = 0, _ z: Float = 0) {
+        self.x = x
+        self.y = y
+        self.z = z
+    }
+
+    @inline(__always)
+    init(_ v: SIMD3<Float>) {
+        self.x = v.x
+        self.y = v.y
+        self.z = v.z
+    }
+
+    @inline(__always)
+    var simd: SIMD3<Float> { SIMD3<Float>(x, y, z) }
+}
+
+private struct MorphTargetSignature: Hashable, Sendable {
+    let position: Int?
+    let normal: Int?
+    let tangent: Int?
+}
+
+private struct PrimitiveStreamSignature: Hashable, Sendable {
+    let position: Int?
+    let normal: Int?
+    let texCoord: Int?
+    let color: Int?
+    let joints: Int?
+    let weights: Int?
+    let targets: [MorphTargetSignature]
+
+    init(primitive: GLTFPrimitive) {
+        self.position = primitive.attributes["POSITION"]
+        self.normal = primitive.attributes["NORMAL"]
+        self.texCoord = primitive.attributes["TEXCOORD_0"]
+        self.color = primitive.attributes["COLOR_0"]
+        self.joints = primitive.attributes["JOINTS_0"]
+        self.weights = primitive.attributes["WEIGHTS_0"]
+        self.targets = (primitive.targets ?? []).map {
+            MorphTargetSignature(position: $0.position, normal: $0.normal, tangent: $0.tangent)
+        }
+    }
+}
+
+private struct SharedStreamGroupJob: @unchecked Sendable {
+    let groupIndices: [Int]
+    let primitives: [GLTFPrimitive]
     let document: GLTFDocument
     let device: MTLDevice?
     let bufferLoader: BufferLoader
@@ -74,28 +131,69 @@ public final class VRMMesh: @unchecked Sendable {
         let mesh = VRMMesh(name: gltfMesh.name)
         let primitiveCount = gltfMesh.primitives.count
         vrmLog("[VRMMesh] Loading mesh \(gltfMesh.name ?? "unnamed") with \(primitiveCount) primitives")
+        guard primitiveCount > 0 else { return mesh }
 
-        let jobs = gltfMesh.primitives.enumerated().map { index, gltfPrimitive in
-            PrimitiveLoadJob(index: index, primitive: gltfPrimitive,
-                             document: document, device: device, bufferLoader: bufferLoader,
-                             retainCPUMorphDeltas: retainCPUMorphDeltas)
+        // Group primitives by shared vertex + morph-target accessor signature.
+        // VRoid Studio exports split Face.baked / Body.baked into 6-10 material primitives
+        // referencing identical vertex and morph accessors; deduplicating here avoids 6-10x
+        // duplicate GPU vertex/attribute/morph buffers and duplicate per-frame morph dispatches.
+        var signatureOrder: [PrimitiveStreamSignature] = []
+        var groupedIndices: [PrimitiveStreamSignature: [Int]] = [:]
+        for (index, prim) in gltfMesh.primitives.enumerated() {
+            let sig = PrimitiveStreamSignature(primitive: prim)
+            if groupedIndices[sig] == nil {
+                signatureOrder.append(sig)
+                groupedIndices[sig] = [index]
+            } else {
+                groupedIndices[sig]!.append(index)
+            }
         }
-        let maxInFlight = max(1, min(primitiveCount, ProcessInfo.processInfo.activeProcessorCount))
-        let ordered = try await withThrowingTaskGroup(of: (Int, VRMPrimitive).self) { group in
+
+        let jobs: [SharedStreamGroupJob] = signatureOrder.map { sig in
+            let indices = groupedIndices[sig]!
+            return SharedStreamGroupJob(
+                groupIndices: indices,
+                primitives: indices.map { gltfMesh.primitives[$0] },
+                document: document,
+                device: device,
+                bufferLoader: bufferLoader,
+                retainCPUMorphDeltas: retainCPUMorphDeltas
+            )
+        }
+
+        let maxInFlight = max(1, min(jobs.count, ProcessInfo.processInfo.activeProcessorCount))
+        let ordered = try await withThrowingTaskGroup(of: [(Int, VRMPrimitive)].self) { group in
             var nextJob = 0
-            func addJob(_ job: PrimitiveLoadJob) {
+            func addJob(_ job: SharedStreamGroupJob) {
                 group.addTask {
                     try await concurrencyLimiter?.acquire()
                     do {
-                        let primitive = try await VRMPrimitive.load(
-                            from: job.primitive,
+                        let firstIndex = job.groupIndices[0]
+                        let leader = try await VRMPrimitive.load(
+                            from: job.primitives[0],
                             document: job.document,
                             device: job.device,
                             bufferLoader: job.bufferLoader,
                             retainCPUMorphDeltas: job.retainCPUMorphDeltas
                         )
+                        var results: [(Int, VRMPrimitive)] = []
+                        results.reserveCapacity(job.groupIndices.count)
+                        results.append((firstIndex, leader))
+
+                        if job.groupIndices.count > 1 {
+                            for k in 1..<job.groupIndices.count {
+                                let sibling = try VRMPrimitive.loadSharingStream(
+                                    from: job.primitives[k],
+                                    leader: leader,
+                                    document: job.document,
+                                    device: job.device,
+                                    bufferLoader: job.bufferLoader
+                                )
+                                results.append((job.groupIndices[k], sibling))
+                            }
+                        }
                         await concurrencyLimiter?.release()
-                        return (job.index, primitive)
+                        return results
                     } catch {
                         await concurrencyLimiter?.release()
                         throw error
@@ -106,8 +204,10 @@ public final class VRMMesh: @unchecked Sendable {
                 addJob(jobs[nextJob]); nextJob += 1
             }
             var slots = [VRMPrimitive?](repeating: nil, count: primitiveCount)
-            for try await (index, primitive) in group {
-                slots[index] = primitive
+            for try await batch in group {
+                for (index, primitive) in batch {
+                    slots[index] = primitive
+                }
                 if nextJob < jobs.count {
                     addJob(jobs[nextJob]); nextJob += 1
                 }
@@ -177,6 +277,14 @@ public final class VRMPrimitive: @unchecked Sendable {
     internal var _morphTargetCount: Int = 0
     internal var uploadedMorphTargetCount: Int = 0
     internal var uploadedMorphVertexCount: Int = 0
+    internal var morphBlocksPerTarget: Int = 0
+    internal var morphPhysicalBlockCount: Int = 0
+    internal var morphStreamHandle = VRMMorphStreamHandle()
+
+    /// Stable identifier shared across sibling primitives that reference the same vertex & morph stream.
+    internal var morphStreamID: ObjectIdentifier {
+        ObjectIdentifier(morphStreamHandle)
+    }
 
     /// Number of morph targets authored on this primitive.
     public var morphTargetCount: Int {
@@ -187,38 +295,40 @@ public final class VRMPrimitive: @unchecked Sendable {
     public var morphTargets: [VRMMorphTarget] = []
 
     /// Returns the position delta for `vertexIndex` in morph target `targetIndex`,
-    /// reading CPU deltas when retained or falling back to the shared GPU SoA buffer.
+    /// reading CPU deltas when retained or falling back to the 64-vertex block-sparse GPU buffer.
     public func morphPositionDelta(targetIndex: Int, vertexIndex: Int) -> SIMD3<Float> {
         guard targetIndex >= 0, vertexIndex >= 0, targetIndex < morphTargetCount else { return .zero }
         if let deltas = morphTargets[safe: targetIndex]?.positionDeltas, vertexIndex < deltas.count {
             return deltas[vertexIndex]
         }
-        if let soa = morphPositionsSoA,
+        if let blockMap = morphBlockMapBuffer,
+           let deltaBlocks = morphPositionsSoA,
            targetIndex < uploadedMorphTargetCount,
-           vertexIndex < uploadedMorphVertexCount {
-            let (baseOffset, overflow1) = targetIndex.multipliedReportingOverflow(by: uploadedMorphVertexCount)
-            let (elemIndex, overflow2) = baseOffset.addingReportingOverflow(vertexIndex)
-            let (elemEnd, overflow3) = elemIndex.addingReportingOverflow(1)
-            let (byteEnd, overflow4) = elemEnd.multipliedReportingOverflow(by: MemoryLayout<SIMD3<Float>>.stride)
-            guard !overflow1, !overflow2, !overflow3, !overflow4, byteEnd <= soa.length else {
-                return .zero
-            }
-            let capacity = soa.length / MemoryLayout<SIMD3<Float>>.stride
-            let ptr = soa.contents().bindMemory(to: SIMD3<Float>.self, capacity: capacity)
-            return ptr[elemIndex]
+           vertexIndex < uploadedMorphVertexCount,
+           morphBlocksPerTarget > 0 {
+            let blockIdx = vertexIndex >> 6
+            let laneIdx = vertexIndex & 63
+            let mapIndex = targetIndex * morphBlocksPerTarget + blockIdx
+            let mapCap = blockMap.length / MemoryLayout<UInt32>.stride
+            guard mapIndex >= 0, mapIndex < mapCap else { return .zero }
+            let mapPtr = blockMap.contents().bindMemory(to: UInt32.self, capacity: mapCap)
+            let physBlock = mapPtr[mapIndex]
+            if physBlock == 0xFFFFFFFF { return .zero }
+            let elemIndex = (Int(physBlock) << 6) + laneIdx
+            let deltaCap = deltaBlocks.length / MemoryLayout<VRMPackedMorphDelta>.stride
+            guard elemIndex >= 0, elemIndex < deltaCap else { return .zero }
+            let deltaPtr = deltaBlocks.contents().bindMemory(to: VRMPackedMorphDelta.self, capacity: deltaCap)
+            return deltaPtr[elemIndex].simd
         }
         return .zero
     }
 
-    /// Structure-of-Arrays position deltas for the GPU compute morph pass.
-    /// Layout: `[morph0[v0..vN], morph1[v0..vN], ...]`.
+    /// Block-sparse packed position deltas (`VRMPackedMorphDelta`) for the GPU compute morph pass.
     public internal(set) var morphPositionsSoA: MTLBuffer?
-    /// SoA normal deltas matching ``morphPositionsSoA``.
-    public internal(set) var morphNormalsSoA: MTLBuffer?
-    /// Base (rest-pose) positions copied from ``vertexBuffer`` for the compute morph pass.
-    public internal(set) var basePositionsBuffer: MTLBuffer?
-    /// Base (rest-pose) normals for the compute morph pass.
-    public internal(set) var baseNormalsBuffer: MTLBuffer?
+    /// Per-(target, 64-vertex block) physical block map (`0xFFFFFFFF` = all-zero block).
+    internal var morphBlockMapBuffer: MTLBuffer?
+    /// Zero-allocation alias of ``vertexBuffer`` (`VRMPositionVertex` is already 16-byte `SIMD3<Float>`).
+    public var basePositionsBuffer: MTLBuffer? { vertexBuffer }
 
     /// Local-space AABB minimum corner of base positions (pre-skinning, pre-morph). Set by ``load(from:document:device:bufferLoader:retainCPUMorphDeltas:)``.
     public var localMin: SIMD3<Float> = SIMD3<Float>(repeating: 0)
@@ -250,21 +360,32 @@ public final class VRMPrimitive: @unchecked Sendable {
 
     /// Uploads a CPU ``VRMVertex`` array as the split GPU streams.
     public func uploadVertices(_ vertices: [VRMVertex], device: MTLDevice) {
+        morphStreamHandle = VRMMorphStreamHandle()
         vertexCount = vertices.count
         guard !vertices.isEmpty else {
             vertexBuffer = nil
             attributeBuffer = nil
             return
         }
-        let (positions, attributes) = VRMVertexStreams.split(vertices)
-        vertexBuffer = positions.withUnsafeBytes { bytes in
-            device.makeBuffer(bytes: bytes.baseAddress!, length: bytes.count, options: .storageModeShared)
+        let posLength = vertices.count * MemoryLayout<VRMPositionVertex>.stride
+        let attrLength = vertices.count * MemoryLayout<VRMAttributeVertex>.stride
+        guard let posBuf = device.makeBuffer(length: posLength, options: .storageModeShared),
+              let attrBuf = device.makeBuffer(length: attrLength, options: .storageModeShared) else {
+            vertexBuffer = nil
+            attributeBuffer = nil
+            return
         }
-        vertexBuffer?.label = "VRM Positions (mat \(materialIndex.map(String.init) ?? "—"))"
-        attributeBuffer = attributes.withUnsafeBytes { bytes in
-            device.makeBuffer(bytes: bytes.baseAddress!, length: bytes.count, options: .storageModeShared)
+        let posPtr = posBuf.contents().bindMemory(to: VRMPositionVertex.self, capacity: vertices.count)
+        let attrPtr = attrBuf.contents().bindMemory(to: VRMAttributeVertex.self, capacity: vertices.count)
+        for i in 0..<vertices.count {
+            let (p, a) = VRMVertexStreams.split(vertices[i])
+            posPtr[i] = p
+            attrPtr[i] = a
         }
-        attributeBuffer?.label = "VRM Attributes (mat \(materialIndex.map(String.init) ?? "—"))"
+        posBuf.label = "VRM Positions (mat \(materialIndex.map(String.init) ?? "—"))"
+        attrBuf.label = "VRM Attributes (mat \(materialIndex.map(String.init) ?? "—"))"
+        vertexBuffer = posBuf
+        attributeBuffer = attrBuf
     }
 
     /// Uploads 16-bit triangle indices to the GPU index buffer.
@@ -332,213 +453,327 @@ public final class VRMPrimitive: @unchecked Sendable {
         let primitive = VRMPrimitive()
         primitive.materialIndex = gltfPrimitive.material
 
-        // Set primitive type
-        let mode = gltfPrimitive.mode ?? 4 // Default to triangles
+        let mode = gltfPrimitive.mode ?? 4
         primitive.primitiveType = MTLPrimitiveType(gltfMode: mode)
-
-        // Log primitive type for debugging wedge artifacts
         vrmLog("[PRIMITIVE MODE] glTF mode=\(mode) → Metal type=\(primitive.primitiveType)")
-        if mode == 5 {
-            vrmLog("[PRIMITIVE MODE] ⚠️ TRIANGLE_STRIP detected!")
-        } else if mode == 6 {
-            vrmLog("[PRIMITIVE MODE] ⚠️ TRIANGLE_FAN detected (mapped to triangleStrip)!")
-        }
 
-        // UNIFIED PATH: Load all attributes into VertexData struct and interleave manually.
-        // This ensures all primitives, interleaved or not, produce a vertex buffer
-        // with the exact layout expected by the renderer.
-        var vertexData = VertexData()
-
-        // Load positions (required)
-        if let positionAccessorIndex = gltfPrimitive.attributes["POSITION"] {
-            primitive.positionAccessorIndex = positionAccessorIndex
-            let positions = try bufferLoader.loadAccessorAsFloat(positionAccessorIndex)
-            let positionCount = (positions.count / 3) * 3
-            vertexData.positions = stride(from: 0, to: positionCount, by: 3).map { i in
-                SIMD3<Float>(positions[i], positions[i+1], positions[i+2])
-            }
-            primitive.vertexCount = vertexData.positions.count
-            if !vertexData.positions.isEmpty {
-                var lo = vertexData.positions[0]
-                var hi = vertexData.positions[0]
-                for p in vertexData.positions {
-                    lo = simd_min(lo, p)
-                    hi = simd_max(hi, p)
-                }
-                primitive.localMin = lo
-                primitive.localMax = hi
-            }
-        } else {
+        guard let positionAccessorIndex = gltfPrimitive.attributes["POSITION"] else {
             throw GLTFError.missingVertexAttribute(
-                meshIndex: 0, // We don't have meshIndex in this context, but this is a required POSITION attribute
+                meshIndex: 0,
                 attributeName: "POSITION",
                 filePath: bufferLoader.filePath
             )
         }
+        primitive.positionAccessorIndex = positionAccessorIndex
+        let positions = try bufferLoader.loadAccessorAsFloat(positionAccessorIndex)
+        let vCount = positions.count / 3
+        primitive.vertexCount = vCount
 
-        // Load other attributes...
+        let normals: [Float]?
         if let normalAccessorIndex = gltfPrimitive.attributes["NORMAL"] {
-            let normals = try bufferLoader.loadAccessorAsFloat(normalAccessorIndex)
-            let normalCount = (normals.count / 3) * 3
-            vertexData.normals = stride(from: 0, to: normalCount, by: 3).map { i in
-                SIMD3<Float>(normals[i], normals[i+1], normals[i+2])
-            }
+            normals = try bufferLoader.loadAccessorAsFloat(normalAccessorIndex)
             primitive.hasNormals = true
+        } else {
+            normals = nil
         }
 
+        let texCoords: [Float]?
         if let texCoordAccessorIndex = gltfPrimitive.attributes["TEXCOORD_0"] {
-            let texCoords = try bufferLoader.loadAccessorAsFloat(texCoordAccessorIndex)
-            let texCoordCount = (texCoords.count / 2) * 2
-            vertexData.texCoords = stride(from: 0, to: texCoordCount, by: 2).map { i in
-                SIMD2<Float>(texCoords[i], texCoords[i+1])
-            }
+            texCoords = try bufferLoader.loadAccessorAsFloat(texCoordAccessorIndex)
             primitive.hasTexCoords = true
+        } else {
+            texCoords = nil
         }
 
+        let colors: [Float]?
         if let colorAccessorIndex = gltfPrimitive.attributes["COLOR_0"] {
-            let colors = try bufferLoader.loadAccessorAsFloat(colorAccessorIndex)
-            let colorCount = (colors.count / 4) * 4
-            vertexData.colors = stride(from: 0, to: colorCount, by: 4).map { i in
-                SIMD4<Float>(colors[i], colors[i+1], colors[i+2], colors[i+3])
-            }
+            colors = try bufferLoader.loadAccessorAsFloat(colorAccessorIndex)
             primitive.hasColors = true
+        } else {
+            colors = nil
         }
 
+        let joints: [UInt32]?
         if let jointsAccessorIndex = gltfPrimitive.attributes["JOINTS_0"] {
             primitive.jointsAccessorIndex = jointsAccessorIndex
-            let joints = try bufferLoader.loadAccessorAsUInt32(jointsAccessorIndex)
-            let jointCount = (joints.count / 4) * 4
-
-            // SANITIZE: remap exporter sentinels only (UInt16.max / 0xFFFF).
-            // Do not clamp at 255 — VRoid skirt/cloth joints push the palette
-            // past 256, and the right shin/foot often live at 257+. Those are
-            // valid JOINTS_0 values; remapping them to 0 freezes the mesh in
-            // bind pose. Real palette bounds are applied later by
-            // ``sanitizeJoints(maxJointIndex:)`` once the skin size is known.
-            var sanitizedCount = 0
-
-            vertexData.joints = stride(from: 0, to: jointCount, by: 4).map { i in
-                var j0 = joints[i]
-                var j1 = joints[i+1]
-                var j2 = joints[i+2]
-                var j3 = joints[i+3]
-
-                if isSentinelJointIndex(j0) { j0 = 0; sanitizedCount += 1 }
-                if isSentinelJointIndex(j1) { j1 = 0; sanitizedCount += 1 }
-                if isSentinelJointIndex(j2) { j2 = 0; sanitizedCount += 1 }
-                if isSentinelJointIndex(j3) { j3 = 0; sanitizedCount += 1 }
-
-                return SIMD4<UInt32>(j0, j1, j2, j3)
-            }
-
-            // Compute required palette size from SANITIZED joint indices
-            let maxJoint = vertexData.joints.flatMap { [$0.x, $0.y, $0.z, $0.w] }.max() ?? 0
-            primitive.requiredPaletteSize = Int(maxJoint) + 1
+            joints = try bufferLoader.loadAccessorAsUInt32(jointsAccessorIndex)
             primitive.hasJoints = true
-
-            if sanitizedCount > 0 {
-                vrmLog("[VRMPrimitive] ⚠️ SANITIZED \(sanitizedCount) sentinel joint indices (65535)")
-            }
-            vrmLog("[VRMPrimitive] JOINTS_0 loaded: \(jointCount/4) vertices, maxJoint=\(maxJoint), requiredPalette=\(primitive.requiredPaletteSize)")
+        } else {
+            joints = nil
         }
 
+        let weights: [Float]?
         if let weightsAccessorIndex = gltfPrimitive.attributes["WEIGHTS_0"] {
             primitive.weightsAccessorIndex = weightsAccessorIndex
-            let weights = try bufferLoader.loadAccessorAsFloat(weightsAccessorIndex)
-            let weightCount = (weights.count / 4) * 4
-            vertexData.weights = stride(from: 0, to: weightCount, by: 4).map { i in
-                SIMD4<Float>(weights[i], weights[i+1], weights[i+2], weights[i+3])
-            }
+            weights = try bufferLoader.loadAccessorAsFloat(weightsAccessorIndex)
             primitive.hasWeights = true
+        } else {
+            weights = nil
         }
 
-        if let device = device {
-            primitive.uploadVertices(vertexData.interleaved(), device: device)
+        // Single-pass AABB + sentinel joint sanitization + direct GPU buffer packing (zero intermediate Swift arrays).
+        if vCount > 0 {
+            var lo = SIMD3<Float>(positions[0], positions[1], positions[2])
+            var hi = lo
+            var maxJoint: UInt32 = 0
+            var sanitizedCount = 0
+
+            if let device = device,
+               let posBuf = device.makeBuffer(length: vCount * MemoryLayout<VRMPositionVertex>.stride, options: .storageModeShared),
+               let attrBuf = device.makeBuffer(length: vCount * MemoryLayout<VRMAttributeVertex>.stride, options: .storageModeShared) {
+                posBuf.label = "VRM Positions (mat \(primitive.materialIndex.map(String.init) ?? "—"))"
+                attrBuf.label = "VRM Attributes (mat \(primitive.materialIndex.map(String.init) ?? "—"))"
+
+                let posPtr = posBuf.contents().bindMemory(to: VRMPositionVertex.self, capacity: vCount)
+                let attrPtr = attrBuf.contents().bindMemory(to: VRMAttributeVertex.self, capacity: vCount)
+
+                let normalElemCount = (normals?.count ?? 0) / 3
+                let uvElemCount = (texCoords?.count ?? 0) / 2
+                let colorElemCount = (colors?.count ?? 0) / 4
+                let jointElemCount = (joints?.count ?? 0) / 4
+                let weightElemCount = (weights?.count ?? 0) / 4
+
+                positions.withUnsafeBufferPointer { posSrc in
+                    for i in 0..<vCount {
+                        let p3 = i * 3
+                        let p = SIMD3<Float>(posSrc[p3], posSrc[p3 + 1], posSrc[p3 + 2])
+                        lo = simd_min(lo, p)
+                        hi = simd_max(hi, p)
+                        posPtr[i] = VRMPositionVertex(position: p)
+
+                        let normal: SIMD3<Float>
+                        if let normals, i < normalElemCount {
+                            normal = SIMD3<Float>(normals[p3], normals[p3 + 1], normals[p3 + 2])
+                        } else {
+                            normal = [0, 1, 0]
+                        }
+
+                        let uv: SIMD2<Float>
+                        if let texCoords, i < uvElemCount {
+                            let u2 = i * 2
+                            uv = SIMD2<Float>(texCoords[u2], texCoords[u2 + 1])
+                        } else {
+                            uv = .zero
+                        }
+
+                        let color: SIMD4<Float>
+                        if let colors, i < colorElemCount {
+                            let c4 = i * 4
+                            color = SIMD4<Float>(colors[c4], colors[c4 + 1], colors[c4 + 2], colors[c4 + 3])
+                        } else {
+                            color = [1, 1, 1, 1]
+                        }
+
+                        let jointIndices: SIMD4<UInt32>
+                        if let joints, i < jointElemCount {
+                            let j4 = i * 4
+                            var j0 = joints[j4]
+                            var j1 = joints[j4 + 1]
+                            var j2 = joints[j4 + 2]
+                            var j3 = joints[j4 + 3]
+                            if isSentinelJointIndex(j0) { j0 = 0; sanitizedCount += 1 }
+                            if isSentinelJointIndex(j1) { j1 = 0; sanitizedCount += 1 }
+                            if isSentinelJointIndex(j2) { j2 = 0; sanitizedCount += 1 }
+                            if isSentinelJointIndex(j3) { j3 = 0; sanitizedCount += 1 }
+                            let localMax = max(max(j0, j1), max(j2, j3))
+                            if localMax > maxJoint { maxJoint = localMax }
+                            jointIndices = SIMD4<UInt32>(j0, j1, j2, j3)
+                        } else {
+                            jointIndices = .zero
+                        }
+
+                        let weight: SIMD4<Float>
+                        if let weights, i < weightElemCount {
+                            let w4 = i * 4
+                            weight = SIMD4<Float>(weights[w4], weights[w4 + 1], weights[w4 + 2], weights[w4 + 3])
+                        } else {
+                            weight = [1, 0, 0, 0]
+                        }
+
+                        attrPtr[i] = VRMAttributeVertex(
+                            normal: normal,
+                            texCoord: uv,
+                            color: color,
+                            joints: jointIndices,
+                            weights: weight
+                        )
+                    }
+                }
+                primitive.vertexBuffer = posBuf
+                primitive.attributeBuffer = attrBuf
+            } else {
+                // Headless (device == nil) scan for AABB + palette bounds
+                positions.withUnsafeBufferPointer { posSrc in
+                    for i in 0..<vCount {
+                        let p3 = i * 3
+                        let p = SIMD3<Float>(posSrc[p3], posSrc[p3 + 1], posSrc[p3 + 2])
+                        lo = simd_min(lo, p)
+                        hi = simd_max(hi, p)
+                    }
+                }
+                if let joints {
+                    let jointElemCount = joints.count / 4
+                    for i in 0..<min(vCount, jointElemCount) {
+                        let j4 = i * 4
+                        var j0 = joints[j4], j1 = joints[j4 + 1], j2 = joints[j4 + 2], j3 = joints[j4 + 3]
+                        if isSentinelJointIndex(j0) { j0 = 0; sanitizedCount += 1 }
+                        if isSentinelJointIndex(j1) { j1 = 0; sanitizedCount += 1 }
+                        if isSentinelJointIndex(j2) { j2 = 0; sanitizedCount += 1 }
+                        if isSentinelJointIndex(j3) { j3 = 0; sanitizedCount += 1 }
+                        maxJoint = max(maxJoint, max(max(j0, j1), max(j2, j3)))
+                    }
+                }
+            }
+
+            primitive.localMin = lo
+            primitive.localMax = hi
+            if primitive.hasJoints {
+                primitive.requiredPaletteSize = Int(maxJoint) + 1
+                if sanitizedCount > 0 {
+                    vrmLog("[VRMPrimitive] ⚠️ SANITIZED \(sanitizedCount) sentinel joint indices (65535)")
+                }
+            }
         }
 
-        // Load morph targets (which depend on the vertex buffer being created)
-        if let gltfTargets = gltfPrimitive.targets {
+        // Load morph targets: build 64-vertex block-sparse GPU buffers directly from float accessors
+        // without allocating temporary [SIMD3<Float>] arrays or decoding unread normal accessors when retainCPUMorphDeltas is false.
+        if let gltfTargets = gltfPrimitive.targets, !gltfTargets.isEmpty {
+            let needCPU = retainCPUMorphDeltas || device == nil
+            var rawTargetFloats: [[Float]?] = []
+            rawTargetFloats.reserveCapacity(gltfTargets.count)
+            primitive.morphTargets.reserveCapacity(gltfTargets.count)
+
             for (targetIndex, target) in gltfTargets.enumerated() {
                 var morphTarget = VRMMorphTarget(name: "target_\(targetIndex)")
                 if let positionAccessor = target.position {
                     let deltaPositions = try bufferLoader.loadAccessorAsFloat(positionAccessor)
-                    let deltaCount = (deltaPositions.count / 3) * 3
-                    morphTarget.positionDeltas = stride(from: 0, to: deltaCount, by: 3).map { i in
-                        SIMD3<Float>(deltaPositions[i], deltaPositions[i+1], deltaPositions[i+2])
+                    rawTargetFloats.append(deltaPositions)
+                    if needCPU {
+                        let deltaCount = (deltaPositions.count / 3) * 3
+                        var vecs = [SIMD3<Float>]()
+                        vecs.reserveCapacity(deltaCount / 3)
+                        for i in stride(from: 0, to: deltaCount, by: 3) {
+                            vecs.append(SIMD3<Float>(deltaPositions[i], deltaPositions[i + 1], deltaPositions[i + 2]))
+                        }
+                        morphTarget.positionDeltas = vecs
                     }
+                } else {
+                    rawTargetFloats.append(nil)
                 }
-                if let normalAccessor = target.normal {
+                if needCPU, let normalAccessor = target.normal {
                     let deltaNormals = try bufferLoader.loadAccessorAsFloat(normalAccessor)
                     let deltaCount = (deltaNormals.count / 3) * 3
-                    morphTarget.normalDeltas = stride(from: 0, to: deltaCount, by: 3).map { i in
-                        SIMD3<Float>(deltaNormals[i], deltaNormals[i+1], deltaNormals[i+2])
+                    var vecs = [SIMD3<Float>]()
+                    vecs.reserveCapacity(deltaCount / 3)
+                    for i in stride(from: 0, to: deltaCount, by: 3) {
+                        vecs.append(SIMD3<Float>(deltaNormals[i], deltaNormals[i + 1], deltaNormals[i + 2]))
                     }
+                    morphTarget.normalDeltas = vecs
                 }
                 primitive.morphTargets.append(morphTarget)
             }
             primitive._morphTargetCount = primitive.morphTargets.count
-            if !primitive.morphTargets.isEmpty, let device = device {
-                primitive.createMorphTargetBuffers(device: device)
-                let gpuNormalsReady = !primitive.hasNormals || (primitive.morphNormalsSoA != nil && primitive.baseNormalsBuffer != nil)
-                if !retainCPUMorphDeltas,
-                   primitive.morphPositionsSoA != nil,
-                   primitive.basePositionsBuffer != nil,
-                   gpuNormalsReady {
-                    for i in primitive.morphTargets.indices {
-                        primitive.morphTargets[i].positionDeltas = nil
-                        primitive.morphTargets[i].normalDeltas = nil
-                        primitive.morphTargets[i].tangentDeltas = nil
-                    }
-                }
+            if let device = device, vCount > 0 {
+                primitive.buildBlockSparseMorphBuffersFromRawFloats(rawTargetFloats, device: device)
             }
         }
 
-        // Load indices (remains the same, creates a new packed buffer)
-        if let indicesAccessorIndex = gltfPrimitive.indices {
-            let accessor = document.accessors?[safe: indicesAccessorIndex]
-            var indices = try bufferLoader.loadAccessorAsUInt32(indicesAccessorIndex)
-
-            primitive.indexCount = indices.count
-            primitive.indexBufferOffset = 0 // Always 0 for newly created buffers
-
-            // Rebase indices to 0 if they're out of bounds (fixes wedge artifacts)
-            // This handles glTF files where indices are relative to global buffer views
-            if !indices.isEmpty && primitive.vertexCount > 0 {
-                let maxIndex = indices.max()!
-                if maxIndex >= primitive.vertexCount {
-                    let minIndex = indices.min()!
-                    // Rebase: subtract minIndex so indices start at 0
-                    indices = indices.map { $0 - minIndex }
-                    let rebasedMax = indices.max()!
-                    if rebasedMax >= primitive.vertexCount {
-                        fputs("⚠️ [VRMMetalKit] Index out of bounds after rebasing: maxIndex=\(rebasedMax) >= vertexCount=\(primitive.vertexCount)\n", stderr)
-                    }
-                }
-            }
-
-            if let device = device {
-                if accessor?.componentType == 5125 { // UNSIGNED_INT
-                    primitive.indexType = .uint32
-                    primitive.indexBuffer = device.makeBuffer(
-                        bytes: indices,
-                        length: indices.count * MemoryLayout<UInt32>.stride,
-                        options: .storageModeShared
-                    )
-                    primitive.indexBuffer?.label = "VRM Indices u32 (mat \(primitive.materialIndex.map(String.init) ?? "—"))"
-                } else { // UNSIGNED_SHORT or UNSIGNED_BYTE
-                    primitive.indexType = .uint16
-                    let uint16Indices = indices.map { UInt16($0) }
-                    primitive.indexBuffer = device.makeBuffer(
-                        bytes: uint16Indices,
-                        length: uint16Indices.count * MemoryLayout<UInt16>.stride,
-                        options: .storageModeShared
-                    )
-                    primitive.indexBuffer?.label = "VRM Indices u16 (mat \(primitive.materialIndex.map(String.init) ?? "—"))"
-                }
-            }
-        }
-
+        try primitive.loadIndexBuffer(from: gltfPrimitive, document: document, device: device, bufferLoader: bufferLoader)
         return primitive
+    }
+
+    /// Creates a sibling primitive that shares an already-uploaded vertex, attribute, and block-sparse morph stream,
+    /// loading only its own index buffer and material index.
+    internal static func loadSharingStream(
+        from gltfPrimitive: GLTFPrimitive,
+        leader: VRMPrimitive,
+        document: GLTFDocument,
+        device: MTLDevice?,
+        bufferLoader: BufferLoader
+    ) throws -> VRMPrimitive {
+        let primitive = VRMPrimitive()
+        primitive.materialIndex = gltfPrimitive.material
+        primitive.primitiveType = MTLPrimitiveType(gltfMode: gltfPrimitive.mode ?? 4)
+        primitive.vertexBuffer = leader.vertexBuffer
+        primitive.attributeBuffer = leader.attributeBuffer
+        primitive.vertexCount = leader.vertexCount
+        primitive.hasNormals = leader.hasNormals
+        primitive.hasTexCoords = leader.hasTexCoords
+        primitive.hasTangents = leader.hasTangents
+        primitive.hasColors = leader.hasColors
+        primitive.hasJoints = leader.hasJoints
+        primitive.hasWeights = leader.hasWeights
+        primitive.requiredPaletteSize = leader.requiredPaletteSize
+        primitive._morphTargetCount = leader._morphTargetCount
+        primitive.uploadedMorphTargetCount = leader.uploadedMorphTargetCount
+        primitive.uploadedMorphVertexCount = leader.uploadedMorphVertexCount
+        primitive.morphBlocksPerTarget = leader.morphBlocksPerTarget
+        primitive.morphPhysicalBlockCount = leader.morphPhysicalBlockCount
+        primitive.morphStreamHandle = leader.morphStreamHandle
+        primitive.morphTargets = leader.morphTargets
+        primitive.morphPositionsSoA = leader.morphPositionsSoA
+        primitive.morphBlockMapBuffer = leader.morphBlockMapBuffer
+        primitive.localMin = leader.localMin
+        primitive.localMax = leader.localMax
+        primitive.skinningInputSample = leader.skinningInputSample
+        primitive.positionAccessorIndex = leader.positionAccessorIndex
+        primitive.jointsAccessorIndex = leader.jointsAccessorIndex
+        primitive.weightsAccessorIndex = leader.weightsAccessorIndex
+
+        try primitive.loadIndexBuffer(from: gltfPrimitive, document: document, device: device, bufferLoader: bufferLoader)
+        return primitive
+    }
+
+    private func loadIndexBuffer(
+        from gltfPrimitive: GLTFPrimitive,
+        document: GLTFDocument,
+        device: MTLDevice?,
+        bufferLoader: BufferLoader
+    ) throws {
+        guard let indicesAccessorIndex = gltfPrimitive.indices else { return }
+        let accessor = document.accessors?[safe: indicesAccessorIndex]
+        var indices = try bufferLoader.loadAccessorAsUInt32(indicesAccessorIndex)
+
+        indexCount = indices.count
+        indexBufferOffset = 0
+
+        if !indices.isEmpty && vertexCount > 0 {
+            var maxIdx: UInt32 = 0
+            var minIdx: UInt32 = .max
+            for idx in indices {
+                if idx > maxIdx { maxIdx = idx }
+                if idx < minIdx { minIdx = idx }
+            }
+            if maxIdx >= vertexCount {
+                for i in indices.indices {
+                    indices[i] &-= minIdx
+                }
+                let rebasedMax = maxIdx &- minIdx
+                if rebasedMax >= vertexCount {
+                    fputs("⚠️ [VRMMetalKit] Index out of bounds after rebasing: maxIndex=\(rebasedMax) >= vertexCount=\(vertexCount)\n", stderr)
+                }
+            }
+        }
+
+        guard let device = device, !indices.isEmpty else { return }
+        if accessor?.componentType == 5125 {
+            indexType = .uint32
+            indexBuffer = indices.withUnsafeBytes { bytes in
+                device.makeBuffer(bytes: bytes.baseAddress!, length: bytes.count, options: .storageModeShared)
+            }
+            indexBuffer?.label = "VRM Indices u32 (mat \(materialIndex.map(String.init) ?? "—"))"
+        } else {
+            indexType = .uint16
+            let byteLen = indices.count * MemoryLayout<UInt16>.stride
+            if let buf = device.makeBuffer(length: byteLen, options: .storageModeShared) {
+                let dst = buf.contents().bindMemory(to: UInt16.self, capacity: indices.count)
+                for i in 0..<indices.count {
+                    dst[i] = UInt16(truncatingIfNeeded: indices[i])
+                }
+                buf.label = "VRM Indices u16 (mat \(materialIndex.map(String.init) ?? "—"))"
+                indexBuffer = buf
+            }
+        }
     }
 
     // MARK: - Index/Accessor Consistency Audit
@@ -742,118 +977,162 @@ public final class VRMPrimitive: @unchecked Sendable {
         return !hasErrors
     }
 
-    /// Allocates GPU SoA morph buffers (``morphPositionsSoA``, ``morphNormalsSoA``,
-    /// ``basePositionsBuffer``, ``baseNormalsBuffer``) used by the compute morph kernel.
+    /// Allocates 64-vertex block-sparse GPU morph buffers (`morphBlockMapBuffer` + `morphPositionsSoA`).
     public func createMorphTargetBuffers(device: MTLDevice) {
         if morphPositionsSoA != nil,
+           morphBlockMapBuffer != nil,
            !morphTargets.contains(where: { $0.positionDeltas != nil || $0.normalDeltas != nil }) {
             vrmLog("[VRMPrimitive] Skipping createMorphTargetBuffers: CPU morph deltas were already released after GPU upload")
             return
         }
         _morphTargetCount = morphTargets.count
-        vrmLog("[VRMPrimitive] Creating GPU SoA morph buffers for \(morphTargetCount) morph targets")
+        vrmLog("[VRMPrimitive] Creating block-sparse GPU morph buffers for \(morphTargetCount) morph targets")
         createSoAMorphBuffers(device: device)
+    }
+
+    internal func buildBlockSparseMorphBuffersFromRawFloats(_ rawTargetFloats: [[Float]?], device: MTLDevice) {
+        let morphCount = rawTargetFloats.count
+        guard morphCount > 0, vertexCount > 0 else { return }
+
+        let blocksPerTarget = (vertexCount + 63) / 64
+        let totalMapEntries = morphCount * blocksPerTarget
+        var blockMap = [UInt32](repeating: 0xFFFFFFFF, count: totalMapEntries)
+        var packedBlocks: [VRMPackedMorphDelta] = []
+        var physBlockCount: UInt32 = 0
+
+        for morphIdx in 0..<morphCount {
+            guard let floats = rawTargetFloats[morphIdx], !floats.isEmpty else { continue }
+            let availVerts = min(floats.count / 3, vertexCount)
+            floats.withUnsafeBufferPointer { src in
+                for b in 0..<blocksPerTarget {
+                    let vStart = b * 64
+                    if vStart >= availVerts { break }
+                    let vEnd = min(vStart + 64, availVerts)
+                    var nonZero = false
+                    for v in vStart..<vEnd {
+                        let idx = v * 3
+                        if src[idx] != 0 || src[idx + 1] != 0 || src[idx + 2] != 0 {
+                            nonZero = true
+                            break
+                        }
+                    }
+                    guard nonZero else { continue }
+                    blockMap[morphIdx * blocksPerTarget + b] = physBlockCount
+                    physBlockCount &+= 1
+                    packedBlocks.reserveCapacity(packedBlocks.count + 64)
+                    for lane in 0..<64 {
+                        let v = vStart + lane
+                        if v < availVerts {
+                            let idx = v * 3
+                            packedBlocks.append(VRMPackedMorphDelta(src[idx], src[idx + 1], src[idx + 2]))
+                        } else {
+                            packedBlocks.append(VRMPackedMorphDelta())
+                        }
+                    }
+                }
+            }
+        }
+
+        uploadBlockSparseBuffers(
+            morphCount: morphCount,
+            blocksPerTarget: blocksPerTarget,
+            physBlockCount: Int(physBlockCount),
+            blockMap: blockMap,
+            packedBlocks: packedBlocks,
+            device: device
+        )
     }
 
     /// Create Structure-of-Arrays morph buffers for efficient GPU compute
     private func createSoAMorphBuffers(device: MTLDevice) {
-        guard !morphTargets.isEmpty, vertexCount > 0 else { return }
-
-        // Create base position buffer from vertex data
-        if let vertexBuffer = vertexBuffer {
-            let positions = vertexBuffer.contents().bindMemory(to: VRMPositionVertex.self, capacity: vertexCount)
-            let attributes = attributeBuffer?.contents().bindMemory(to: VRMAttributeVertex.self, capacity: vertexCount)
-
-            let basePositionsSize = vertexCount * MemoryLayout<SIMD3<Float>>.stride
-            basePositionsBuffer = device.makeBuffer(length: basePositionsSize, options: .storageModeShared)
-            basePositionsBuffer?.label = "Morph Base Positions"
-
-            if let baseBuffer = basePositionsBuffer {
-                let basePointer = baseBuffer.contents().bindMemory(to: SIMD3<Float>.self, capacity: vertexCount)
-                for i in 0..<vertexCount {
-                    basePointer[i] = positions[i].position
-                }
-            }
-
-            if hasNormals {
-                let baseNormalsSize = vertexCount * MemoryLayout<SIMD3<Float>>.stride
-                baseNormalsBuffer = device.makeBuffer(length: baseNormalsSize, options: .storageModeShared)
-                baseNormalsBuffer?.label = "Morph Base Normals"
-
-                if let normalsBuffer = baseNormalsBuffer {
-                    let normalsPointer = normalsBuffer.contents().bindMemory(to: SIMD3<Float>.self, capacity: vertexCount)
-                    for i in 0..<vertexCount {
-                        normalsPointer[i] = attributes?[i].normal ?? SIMD3<Float>(0, 1, 0)
-                    }
-                }
-            }
-        }
-
-        // Create SoA morph deltas buffer
         let morphCount = morphTargets.count
-        let totalDeltasSize = morphCount * vertexCount * MemoryLayout<SIMD3<Float>>.stride
+        guard morphCount > 0, vertexCount > 0 else { return }
 
-        // Position deltas SoA
-        morphPositionsSoA = device.makeBuffer(length: totalDeltasSize, options: .storageModeShared)
-        morphPositionsSoA?.label = "Morph Position Deltas SoA"
-        if let soaBuffer = morphPositionsSoA {
-            uploadedMorphTargetCount = morphCount
-            uploadedMorphVertexCount = vertexCount
-            let soaPointer = soaBuffer.contents().bindMemory(to: SIMD3<Float>.self, capacity: morphCount * vertexCount)
+        let blocksPerTarget = (vertexCount + 63) / 64
+        let totalMapEntries = morphCount * blocksPerTarget
+        var blockMap = [UInt32](repeating: 0xFFFFFFFF, count: totalMapEntries)
+        var packedBlocks: [VRMPackedMorphDelta] = []
+        var physBlockCount: UInt32 = 0
 
-            // Copy morph deltas in SoA layout
-            for (morphIdx, morphTarget) in morphTargets.enumerated() {
-                let baseOffset = morphIdx * vertexCount
-                if let deltas = morphTarget.positionDeltas {
-                    let deltaCount = min(deltas.count, vertexCount)
-                    for vertexIdx in 0..<deltaCount {
-                        soaPointer[baseOffset + vertexIdx] = deltas[vertexIdx]
-                    }
-                    // Fill remaining with zeros if deltas are shorter than vertexCount
-                    for vertexIdx in deltaCount..<vertexCount {
-                        soaPointer[baseOffset + vertexIdx] = SIMD3<Float>(0, 0, 0)
-                    }
-                } else {
-                    // Fill with zeros if no deltas
-                    for vertexIdx in 0..<vertexCount {
-                        soaPointer[baseOffset + vertexIdx] = SIMD3<Float>(0, 0, 0)
+        for (morphIdx, morphTarget) in morphTargets.enumerated() {
+            guard let deltas = morphTarget.positionDeltas, !deltas.isEmpty else { continue }
+            let availVerts = min(deltas.count, vertexCount)
+            for b in 0..<blocksPerTarget {
+                let vStart = b * 64
+                if vStart >= availVerts { break }
+                let vEnd = min(vStart + 64, availVerts)
+                var nonZero = false
+                for v in vStart..<vEnd {
+                    let d = deltas[v]
+                    if d.x != 0 || d.y != 0 || d.z != 0 {
+                        nonZero = true
+                        break
                     }
                 }
-            }
-        }
-
-        // Normal deltas SoA (if we have normals)
-        if hasNormals {
-            morphNormalsSoA = device.makeBuffer(length: totalDeltasSize, options: .storageModeShared)
-            morphNormalsSoA?.label = "Morph Normal Deltas SoA"
-            if let soaBuffer = morphNormalsSoA {
-                let soaPointer = soaBuffer.contents().bindMemory(to: SIMD3<Float>.self, capacity: morphCount * vertexCount)
-
-                for (morphIdx, morphTarget) in morphTargets.enumerated() {
-                    let baseOffset = morphIdx * vertexCount
-                    if let deltas = morphTarget.normalDeltas {
-                        let deltaCount = min(deltas.count, vertexCount)
-                        for vertexIdx in 0..<deltaCount {
-                            soaPointer[baseOffset + vertexIdx] = deltas[vertexIdx]
-                        }
-                        // Fill remaining with zeros if deltas are shorter than vertexCount
-                        for vertexIdx in deltaCount..<vertexCount {
-                            soaPointer[baseOffset + vertexIdx] = SIMD3<Float>(0, 0, 0)
-                        }
+                guard nonZero else { continue }
+                blockMap[morphIdx * blocksPerTarget + b] = physBlockCount
+                physBlockCount &+= 1
+                packedBlocks.reserveCapacity(packedBlocks.count + 64)
+                for lane in 0..<64 {
+                    let v = vStart + lane
+                    if v < availVerts {
+                        packedBlocks.append(VRMPackedMorphDelta(deltas[v]))
                     } else {
-                        for vertexIdx in 0..<vertexCount {
-                            soaPointer[baseOffset + vertexIdx] = SIMD3<Float>(0, 0, 0)
-                        }
+                        packedBlocks.append(VRMPackedMorphDelta())
                     }
                 }
             }
         }
 
-        vrmLog("[VRMPrimitive] Created SoA morph buffers:")
-        vrmLog("  - Base positions buffer: \(basePositionsBuffer != nil)")
-        vrmLog("  - Base normals buffer: \(baseNormalsBuffer != nil)")
-        vrmLog("  - SoA positions buffer: \(morphPositionsSoA != nil) (\(totalDeltasSize) bytes)")
-        vrmLog("  - SoA normals buffer: \(morphNormalsSoA != nil)")
+        uploadBlockSparseBuffers(
+            morphCount: morphCount,
+            blocksPerTarget: blocksPerTarget,
+            physBlockCount: Int(physBlockCount),
+            blockMap: blockMap,
+            packedBlocks: packedBlocks,
+            device: device
+        )
+    }
+
+    private func uploadBlockSparseBuffers(
+        morphCount: Int,
+        blocksPerTarget: Int,
+        physBlockCount: Int,
+        blockMap: [UInt32],
+        packedBlocks: [VRMPackedMorphDelta],
+        device: MTLDevice
+    ) {
+        morphBlocksPerTarget = blocksPerTarget
+        morphPhysicalBlockCount = physBlockCount
+        uploadedMorphTargetCount = morphCount
+        uploadedMorphVertexCount = vertexCount
+
+        morphBlockMapBuffer = blockMap.withUnsafeBytes { bytes in
+            device.makeBuffer(
+                bytes: bytes.baseAddress!,
+                length: max(bytes.count, MemoryLayout<UInt32>.stride),
+                options: .storageModeShared
+            )
+        }
+        morphBlockMapBuffer?.label = "Morph Sparse BlockMap"
+
+        if packedBlocks.isEmpty {
+            var zero = VRMPackedMorphDelta()
+            morphPositionsSoA = device.makeBuffer(
+                bytes: &zero,
+                length: MemoryLayout<VRMPackedMorphDelta>.stride,
+                options: .storageModeShared
+            )
+        } else {
+            morphPositionsSoA = packedBlocks.withUnsafeBytes { bytes in
+                device.makeBuffer(
+                    bytes: bytes.baseAddress!,
+                    length: bytes.count,
+                    options: .storageModeShared
+                )
+            }
+        }
+        morphPositionsSoA?.label = "Morph Sparse DeltaBlocks"
     }
 
     // MARK: - Iron Dome Sanitization
@@ -1010,11 +1289,12 @@ public final class VRMPrimitive: @unchecked Sendable {
         copy._morphTargetCount = morphTargetCount
         copy.uploadedMorphTargetCount = uploadedMorphTargetCount
         copy.uploadedMorphVertexCount = uploadedMorphVertexCount
+        copy.morphBlocksPerTarget = morphBlocksPerTarget
+        copy.morphPhysicalBlockCount = morphPhysicalBlockCount
+        copy.morphStreamHandle = morphStreamHandle
         copy.morphTargets = morphTargets
         copy.morphPositionsSoA = morphPositionsSoA
-        copy.morphNormalsSoA = morphNormalsSoA
-        copy.basePositionsBuffer = basePositionsBuffer
-        copy.baseNormalsBuffer = baseNormalsBuffer
+        copy.morphBlockMapBuffer = morphBlockMapBuffer
         copy.localMin = localMin
         copy.localMax = localMax
         copy.isHidden = isHidden
@@ -1042,6 +1322,7 @@ public final class VRMPrimitive: @unchecked Sendable {
     internal func scaleGeometryCopyOnWrite(by scale: Float, device: MTLDevice?) {
         guard abs(scale - 1.0) > 1e-5 else { return }
 
+        morphStreamHandle = VRMMorphStreamHandle()
         localMin *= scale
         localMax *= scale
 
@@ -1057,18 +1338,6 @@ public final class VRMPrimitive: @unchecked Sendable {
             }
         }
 
-        if let src = basePositionsBuffer, vertexCount > 0 {
-            let dev = device ?? src.device
-            if let dst = dev.makeBuffer(bytes: src.contents(), length: src.length, options: .storageModeShared) {
-                dst.label = src.label
-                let ptr = dst.contents().bindMemory(to: SIMD3<Float>.self, capacity: vertexCount)
-                for i in 0..<vertexCount {
-                    ptr[i] *= scale
-                }
-                basePositionsBuffer = dst
-            }
-        }
-
         if !morphTargets.isEmpty {
             for idx in morphTargets.indices {
                 if var deltas = morphTargets[idx].positionDeltas {
@@ -1078,15 +1347,16 @@ public final class VRMPrimitive: @unchecked Sendable {
             }
         }
 
-        let effectiveMorphCount = max(morphTargetCount, morphTargets.count)
-        if let src = morphPositionsSoA, effectiveMorphCount > 0 && vertexCount > 0 {
+        if let src = morphPositionsSoA, morphPhysicalBlockCount > 0 {
             let dev = device ?? src.device
             if let dst = dev.makeBuffer(bytes: src.contents(), length: src.length, options: .storageModeShared) {
                 dst.label = src.label
-                let total = effectiveMorphCount * vertexCount
-                let ptr = dst.contents().bindMemory(to: SIMD3<Float>.self, capacity: total)
+                let total = morphPhysicalBlockCount * 64
+                let ptr = dst.contents().bindMemory(to: VRMPackedMorphDelta.self, capacity: total)
                 for i in 0..<total {
-                    ptr[i] *= scale
+                    ptr[i].x *= scale
+                    ptr[i].y *= scale
+                    ptr[i].z *= scale
                 }
                 morphPositionsSoA = dst
             }
@@ -1551,6 +1821,19 @@ public final class VRMNode {
         localMatrix = float4x4(col0, col1, col2, col3)
         localMatrixDirty = false
         localMatrixRebuildCount += 1
+    }
+
+    @inline(__always)
+    internal func updateWorldTransformShallowRoot() {
+        if localMatrixDirty {
+            updateLocalMatrix()
+        }
+        let newWorld = localMatrix
+        if !hasPublishedWorld || newWorld != worldMatrix {
+            worldMatrix = newWorld
+            worldGeneration &+= 1
+            hasPublishedWorld = true
+        }
     }
 
     /// Recomputes ``worldMatrix`` for this node only (no recursion into ``children``)

@@ -159,10 +159,13 @@ public indirect enum OSCPacket: Sendable, Equatable {
         }
     }
 
-    /// Decodes one datagram. Bundles nested deeper than ``maxBundleDepth`` are rejected.
+    /// Decodes one datagram without copying `data` into an intermediate `[UInt8]`.
+    /// Bundles nested deeper than ``maxBundleDepth`` are rejected.
     public static func decode(_ data: Data) throws -> OSCPacket {
-        var reader = OSCReader(bytes: [UInt8](data))
-        return try decode(&reader, depth: 0)
+        try data.withUnsafeBytes { rawBuf in
+            var reader = OSCReader(buffer: rawBuf, fullData: data, start: 0, end: rawBuf.count)
+            return try decode(&reader, depth: 0)
+        }
     }
 
     private static func decode(_ reader: inout OSCReader, depth: Int) throws -> OSCPacket {
@@ -250,7 +253,9 @@ enum OSCCodec {
     }
 
     static func appendString(_ s: String, to data: inout Data) {
-        data.append(contentsOf: Array(s.utf8))
+        s.utf8.withContiguousStorageIfAvailable { buf in
+            data.append(buf)
+        } ?? data.append(contentsOf: s.utf8)
         data.append(0)
         pad(&data)
     }
@@ -261,68 +266,76 @@ enum OSCCodec {
     }
 }
 
-/// Cursor over a shared byte array. Sub-readers for bundle elements share the
-/// storage and narrow the bounds, so nested bundles never copy the datagram.
+/// Zero-copy cursor over an `UnsafeRawBufferPointer` backed by `Data`.
 struct OSCReader {
-    private let bytes: [UInt8]
+    private let buffer: UnsafeRawBufferPointer
+    private let fullData: Data
     private var cursor: Int
     private let end: Int
 
-    init(bytes: [UInt8]) {
-        self.bytes = bytes
-        self.cursor = 0
-        self.end = bytes.count
-    }
-
-    private init(bytes: [UInt8], start: Int, end: Int) {
-        self.bytes = bytes
+    init(buffer: UnsafeRawBufferPointer, fullData: Data, start: Int, end: Int) {
+        self.buffer = buffer
+        self.fullData = fullData
         self.cursor = start
         self.end = end
     }
 
     var remaining: Int { end - cursor }
 
+    @inline(__always)
     func peekByte() -> UInt8? {
-        cursor < end ? bytes[cursor] : nil
+        cursor < end ? buffer[cursor] : nil
     }
 
     /// A reader over the next `count` bytes; advances this reader past them.
     mutating func subreader(count: Int) -> OSCReader {
-        let sub = OSCReader(bytes: bytes, start: cursor, end: cursor + count)
+        let sub = OSCReader(buffer: buffer, fullData: fullData, start: cursor, end: cursor + count)
         cursor += count
         return sub
     }
 
     mutating func readBytes(_ count: Int) -> Data {
-        let slice = Data(bytes[cursor..<cursor + count])
+        let baseStart = fullData.startIndex + cursor
+        let slice = Data(fullData[baseStart..<(baseStart + count)])
         cursor += count
         return slice
     }
 
+    @inline(__always)
     mutating func skipPadding(after size: Int) {
-        let remainder = size % 4
+        let remainder = size & 3
         if remainder != 0 {
             cursor = min(end, cursor + 4 - remainder)
         }
     }
 
     mutating func readString() throws -> String {
-        guard let terminator = bytes[cursor..<end].firstIndex(of: 0) else { throw OSCDecodingError.truncated }
-        let s = String(decoding: bytes[cursor..<terminator], as: UTF8.self)
-        let consumed = terminator - cursor + 1
-        cursor = terminator + 1
+        guard let base = buffer.baseAddress else { throw OSCDecodingError.truncated }
+        let searchLen = end - cursor
+        guard searchLen > 0,
+              let zeroPtr = memchr(base.advanced(by: cursor), 0, searchLen) else {
+            throw OSCDecodingError.truncated
+        }
+        let strLen = base.advanced(by: cursor).distance(to: UnsafeRawPointer(zeroPtr))
+        let slice = UnsafeBufferPointer(
+            start: base.advanced(by: cursor).assumingMemoryBound(to: UInt8.self),
+            count: strLen
+        )
+        let s = String(decoding: slice, as: UTF8.self)
+        let consumed = strLen + 1
+        cursor += consumed
         skipPadding(after: consumed)
         return s
     }
 
+    @inline(__always)
     mutating func readBigEndian<T: FixedWidthInteger>() throws -> T {
         let size = MemoryLayout<T>.size
-        guard remaining >= size else { throw OSCDecodingError.truncated }
-        var value: T = 0
-        for i in 0..<size {
-            value = (value << 8) | T(bytes[cursor + i])
+        guard remaining >= size, let base = buffer.baseAddress else {
+            throw OSCDecodingError.truncated
         }
+        let raw = base.loadUnaligned(fromByteOffset: cursor, as: T.self)
         cursor += size
-        return value
+        return T(bigEndian: raw)
     }
 }

@@ -140,16 +140,31 @@ public final class VMCDriver: @unchecked Sendable {
     // MARK: - Receiving
 
     public func receive(_ packet: OSCPacket) {
-        for message in packet.messages {
-            receive(message)
+        lock.lock()
+        defer { lock.unlock() }
+        let now = Date().timeIntervalSinceReferenceDate
+        receivePacketLocked(packet, now: now)
+    }
+
+    private func receivePacketLocked(_ packet: OSCPacket, now: TimeInterval) {
+        switch packet {
+        case .message(let m):
+            receiveMessageLocked(m, now: now)
+        case .bundle(let b):
+            for element in b.elements {
+                receivePacketLocked(element, now: now)
+            }
         }
     }
 
     public func receive(_ message: OSCMessage) {
         lock.lock()
         defer { lock.unlock() }
+        receiveMessageLocked(message, now: Date().timeIntervalSinceReferenceDate)
+    }
+
+    private func receiveMessageLocked(_ message: OSCMessage, now: TimeInterval) {
         _messageCount += 1
-        let now = Date().timeIntervalSinceReferenceDate
         let args = message.arguments
 
         switch message.address {
@@ -180,7 +195,7 @@ public final class VMCDriver: @unchecked Sendable {
 
         case "/VMC/Ext/Blend/Apply":
             _frame.blendShapes = pendingBlendShapes
-            pendingBlendShapes = [:]
+            pendingBlendShapes.removeAll(keepingCapacity: true)
             _frame.receivedAt = now
 
         case "/VMC/Ext/OK":
@@ -235,9 +250,7 @@ public final class VMCDriver: @unchecked Sendable {
         }
 
         if touched {
-            for node in model.nodes where node.parent == nil {
-                node.updateWorldTransform()
-            }
+            model.updateNodeTransformsHierarchyOnly()
         }
 
         if let controller {

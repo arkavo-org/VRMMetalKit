@@ -20,6 +20,58 @@ import simd
 
 // MARK: - ARKit Face Blend Shapes
 
+// MARK: - Typed ARKit Blend Shape Identifier (2.0)
+
+/// Strongly-typed ordinal identifier for all 52 ARKit facial blend shapes (`0..<52`),
+/// enabling zero-allocation O(1) array indexing on ``ARKitFaceBlendShapes``.
+public enum ARKitBlendShape: Int, CaseIterable, Sendable, Codable {
+    case eyeBlinkLeft = 0, eyeBlinkRight
+    case eyeLookDownLeft, eyeLookDownRight
+    case eyeLookInLeft, eyeLookInRight
+    case eyeLookOutLeft, eyeLookOutRight
+    case eyeLookUpLeft, eyeLookUpRight
+    case eyeSquintLeft, eyeSquintRight
+    case eyeWideLeft, eyeWideRight
+    case jawForward, jawLeft, jawOpen, jawRight
+    case mouthClose, mouthDimpleLeft, mouthDimpleRight
+    case mouthFrownLeft, mouthFrownRight, mouthFunnel
+    case mouthLeft, mouthLowerDownLeft, mouthLowerDownRight
+    case mouthPressLeft, mouthPressRight, mouthPucker
+    case mouthRight, mouthRollLower, mouthRollUpper
+    case mouthShrugLower, mouthShrugUpper
+    case mouthSmileLeft, mouthSmileRight
+    case mouthStretchLeft, mouthStretchRight
+    case mouthUpperUpLeft, mouthUpperUpRight
+    case noseSneerLeft, noseSneerRight
+    case cheekPuff, cheekSquintLeft, cheekSquintRight
+    case browDownLeft, browDownRight, browInnerUp
+    case browOuterUpLeft, browOuterUpRight
+    case tongueOut
+
+    public static let count: Int = 52
+
+    /// Canonical camelCase ARKit blend shape key string.
+    @inline(__always)
+    public var key: String {
+        ARKitFaceBlendShapes.allKeys[rawValue]
+    }
+
+    private static let byKey: [String: ARKitBlendShape] = {
+        var map = [String: ARKitBlendShape](minimumCapacity: 52)
+        for shape in ARKitBlendShape.allCases {
+            map[shape.key] = shape
+        }
+        return map
+    }()
+
+    /// Resolves a canonical ARKit camelCase key string to its typed ordinal case.
+    @inline(__always)
+    public init?(key: String) {
+        guard let found = Self.byKey[key] else { return nil }
+        self = found
+    }
+}
+
 /// Face blend shape data from ARKit, representing facial expression weights.
 ///
 /// This type is transport-agnostic and can be populated from any source that provides
@@ -46,6 +98,9 @@ public struct ARKitFaceBlendShapes: Sendable, Codable {
     /// Dictionary of blend shape names to weights (0-1)
     public let shapes: [String: Float]
 
+    /// Contiguous 52-float table indexed by ``ARKitBlendShape/rawValue`` for O(1) lookup.
+    public let flatWeights: ContiguousArray<Float>
+
     /// Head transform matrix (4x4, column-major) representing head position and rotation
     public let headTransform: simd_float4x4?
 
@@ -54,6 +109,30 @@ public struct ARKitFaceBlendShapes: Sendable, Codable {
         self.timestamp = timestamp
         self.shapes = shapes
         self.headTransform = headTransform
+        var table = ContiguousArray<Float>(repeating: 0, count: ARKitBlendShape.count)
+        for (key, value) in shapes {
+            if let shape = ARKitBlendShape(key: key) {
+                table[shape.rawValue] = value
+            }
+        }
+        self.flatWeights = table
+    }
+
+    /// Creates a blend shape snapshot directly from a 52-element weight buffer indexed by ``ARKitBlendShape/rawValue``.
+    public init(timestamp: TimeInterval, flatWeights: ContiguousArray<Float>, headTransform: simd_float4x4? = nil) {
+        self.timestamp = timestamp
+        self.headTransform = headTransform
+        var table = ContiguousArray<Float>(repeating: 0, count: ARKitBlendShape.count)
+        let copyCount = min(flatWeights.count, ARKitBlendShape.count)
+        for i in 0..<copyCount {
+            table[i] = flatWeights[i]
+        }
+        self.flatWeights = table
+        var dict = [String: Float](minimumCapacity: copyCount)
+        for i in 0..<copyCount where table[i] != 0 {
+            dict[Self.allKeys[i]] = table[i]
+        }
+        self.shapes = dict
     }
 
     // MARK: - Codable
@@ -67,20 +146,22 @@ public struct ARKitFaceBlendShapes: Sendable, Codable {
     /// Decodes a snapshot, reconstructing the head transform from a flat 16-element float array if present.
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        timestamp = try container.decode(TimeInterval.self, forKey: .timestamp)
-        shapes = try container.decode([String: Float].self, forKey: .shapes)
+        let decodedTimestamp = try container.decode(TimeInterval.self, forKey: .timestamp)
+        let decodedShapes = try container.decode([String: Float].self, forKey: .shapes)
 
+        let decodedTransform: simd_float4x4?
         if let transformValues = try container.decodeIfPresent([Float].self, forKey: .headTransform),
            transformValues.count == 16 {
-            headTransform = simd_float4x4(
+            decodedTransform = simd_float4x4(
                 simd_float4(transformValues[0], transformValues[1], transformValues[2], transformValues[3]),
                 simd_float4(transformValues[4], transformValues[5], transformValues[6], transformValues[7]),
                 simd_float4(transformValues[8], transformValues[9], transformValues[10], transformValues[11]),
                 simd_float4(transformValues[12], transformValues[13], transformValues[14], transformValues[15])
             )
         } else {
-            headTransform = nil
+            decodedTransform = nil
         }
+        self.init(timestamp: decodedTimestamp, shapes: decodedShapes, headTransform: decodedTransform)
     }
 
     /// Encodes the snapshot, flattening any head transform into a 16-element float array.
@@ -100,8 +181,18 @@ public struct ARKitFaceBlendShapes: Sendable, Codable {
         }
     }
 
+    /// Returns the weight for a typed ARKit blend shape in O(1) without String hashing.
+    @inline(__always)
+    public func weight(for shape: ARKitBlendShape) -> Float {
+        flatWeights[shape.rawValue]
+    }
+
     /// Get weight for a specific blend shape (returns 0 if not present)
+    @inline(__always)
     public func weight(for key: String) -> Float {
+        if let shape = ARKitBlendShape(key: key) {
+            return flatWeights[shape.rawValue]
+        }
         return shapes[key] ?? 0
     }
 

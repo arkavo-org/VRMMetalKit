@@ -421,7 +421,11 @@ public final class SpriteCacheSystem: @unchecked Sendable {
             mipmapped: false
         )
         depthDescriptor.usage = .renderTarget
+        #if targetEnvironment(simulator)
         depthDescriptor.storageMode = .private
+        #else
+        depthDescriptor.storageMode = device.supportsFamily(.apple1) ? .memoryless : .private
+        #endif
 
         guard let depthTexture = device.makeTexture(descriptor: depthDescriptor) else {
             vrmLog("[SpriteCacheSystem] Failed to create depth texture")

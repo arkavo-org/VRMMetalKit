@@ -170,6 +170,79 @@ public enum VRMHumanoidBone: String, CaseIterable, Sendable {
     public var vrm0Name: String {
         Self.vrm1ToVRM0ThumbRemap[self] ?? rawValue
     }
+
+    /// Total number of standard VRM humanoid bone cases.
+    public static let boneCount: Int = 63
+
+    /// Dense 0-based index matching `allCases` order for O(1) array indexing without dictionary hashing.
+    @inline(__always)
+    public var ordinal: Int {
+        switch self {
+        case .hips: return 0
+        case .spine: return 1
+        case .head: return 2
+        case .chest: return 3
+        case .upperChest: return 4
+        case .neck: return 5
+        case .leftUpperArm: return 6
+        case .leftLowerArm: return 7
+        case .leftHand: return 8
+        case .rightUpperArm: return 9
+        case .rightLowerArm: return 10
+        case .rightHand: return 11
+        case .leftShoulder: return 12
+        case .rightShoulder: return 13
+        case .leftUpperLeg: return 14
+        case .leftLowerLeg: return 15
+        case .leftFoot: return 16
+        case .rightUpperLeg: return 17
+        case .rightLowerLeg: return 18
+        case .rightFoot: return 19
+        case .leftToes: return 20
+        case .rightToes: return 21
+        case .leftUpperArmTwist: return 22
+        case .rightUpperArmTwist: return 23
+        case .leftLowerArmTwist: return 24
+        case .rightLowerArmTwist: return 25
+        case .leftUpperLegTwist: return 26
+        case .rightUpperLegTwist: return 27
+        case .leftLowerLegTwist: return 28
+        case .rightLowerLegTwist: return 29
+        case .leftEye: return 30
+        case .rightEye: return 31
+        case .jaw: return 32
+        case .leftThumbMetacarpal: return 33
+        case .leftThumbProximal: return 34
+        case .leftThumbDistal: return 35
+        case .leftIndexProximal: return 36
+        case .leftIndexIntermediate: return 37
+        case .leftIndexDistal: return 38
+        case .leftMiddleProximal: return 39
+        case .leftMiddleIntermediate: return 40
+        case .leftMiddleDistal: return 41
+        case .leftRingProximal: return 42
+        case .leftRingIntermediate: return 43
+        case .leftRingDistal: return 44
+        case .leftLittleProximal: return 45
+        case .leftLittleIntermediate: return 46
+        case .leftLittleDistal: return 47
+        case .rightThumbMetacarpal: return 48
+        case .rightThumbProximal: return 49
+        case .rightThumbDistal: return 50
+        case .rightIndexProximal: return 51
+        case .rightIndexIntermediate: return 52
+        case .rightIndexDistal: return 53
+        case .rightMiddleProximal: return 54
+        case .rightMiddleIntermediate: return 55
+        case .rightMiddleDistal: return 56
+        case .rightRingProximal: return 57
+        case .rightRingIntermediate: return 58
+        case .rightRingDistal: return 59
+        case .rightLittleProximal: return 60
+        case .rightLittleIntermediate: return 61
+        case .rightLittleDistal: return 62
+        }
+    }
 }
 
 // MARK: - Expression Types

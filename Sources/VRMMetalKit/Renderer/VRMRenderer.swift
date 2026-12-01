@@ -572,6 +572,7 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
     /// Used when ``RendererConfig/enableDepthPrepass`` is set.
     var depthPrepassPipelineState: MTLRenderPipelineState?
     var skinnedDepthPrepassPipelineState: MTLRenderPipelineState?
+    var skinnedDeformPipelineState: MTLComputePipelineState?
 
     /// Optional sprite cache used by hybrid multi-character rendering. Auto-instantiated in ``init(device:config:)``.
     /// See ``SpriteCacheSystem``.
@@ -944,10 +945,37 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
     static let maxBufferedFrames = VRMConstants.Rendering.maxBufferedFrames
     static let uniformViewSliceStride = (MemoryLayout<Uniforms>.stride + 255) & ~255
     static let defaultUniformViewCapacity = 2
+    static let materialUniformSlotStride = (MemoryLayout<MToonMaterialUniforms>.stride + 255) & ~255
+    static let defaultMaterialSlotCapacity = 96
     var uniformsBuffers: [MTLBuffer] = []
+    var materialUniformsBuffers: [MTLBuffer] = []
+    private var frameMaterialSlotCursor: Int = 0
+    private var materialSlotEpoch: UInt64 = 0
     private var currentUniformBufferIndex = 0
     var uniforms = Uniforms()
     let inflightSemaphore: DispatchSemaphore
+
+    struct PreSkinStreamKey: Hashable {
+        let streamID: ObjectIdentifier
+        let skinID: ObjectIdentifier
+    }
+
+    struct PreSkinnedSlotEntry {
+        var buffer: MTLBuffer
+        var geometryRevision: UInt64
+        var morphEpoch: UInt64
+        var skinVersion: UInt64
+        var useDQS: Bool
+        var testIdentityPalette: Int?
+    }
+
+    private var preSkinnedBufferRings: [[PreSkinStreamKey: PreSkinnedSlotEntry]] = Array(
+        repeating: [:],
+        count: VRMConstants.Rendering.maxBufferedFrames
+    )
+    private(set) var activePreSkinnedBuffers: [PreSkinStreamKey: MTLBuffer] = [:]
+    private var compositorPreSkinnedBuffers: [PreSkinStreamKey: MTLBuffer] = [:]
+    private var morphDispatchEpoch: UInt64 = 0
 
     /// When true, `drawCore` skips inflight wait, morphs, SpringBone, and
     /// skin rebuild — used for the second+ eye of ``encodeCompositorViews``.
@@ -959,6 +987,7 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
     private var compositorViewIndex = 0
     private var compositorViewCount = 1
     private var compositorMorphedBuffers: [MorphKey: MTLBuffer] = [:]
+    private var compositePopulateMaterialSlots = false
 
     // MARK: - Camera
 
@@ -1227,6 +1256,18 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
         // Per-mesh primitive index for morph buffer lookup (matches compute pass key)
         let primIdxInMesh: Int
 
+        // Cached per-frame view-independent state populated on view 0 and reused across stereo views.
+        var frameColorMatOffset: Int = -1
+        var frameHullMatOffset: Int = -1
+        var frameMergeOutline: Bool = false
+        var frameResolvedPSO: MTLRenderPipelineState?
+        var frameOutlineColorMatOffset: Int = -1
+        // `materialSlotEpoch` at which the cached offsets above were written. A view
+        // may reuse them only when they belong to the current frame's slot ring; an
+        // item culled in view 0 but visible in a later view resolves afresh.
+        var frameMaterialEpoch: UInt64 = 0
+        var frameOutlineMaterialEpoch: UInt64 = 0
+
         init(
             content: any VRMSceneContent,
             attachment: VRMAttachmentInstance?,
@@ -1297,6 +1338,13 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
 
     // State caching to reduce allocations
     var depthStencilStates: [String: MTLDepthStencilState] = [:]
+    var opaqueDepthState: MTLDepthStencilState?
+    var blendDepthState: MTLDepthStencilState?
+    var blendZWriteDepthState: MTLDepthStencilState?
+    var faceDepthState: MTLDepthStencilState?
+    var faceOverlayDepthState: MTLDepthStencilState?
+    var prepassDepthState: MTLDepthStencilState?
+    var opaqueEqualDepthState: MTLDepthStencilState?
     #if DEBUG
     /// The depth compare each cached state was created with, keyed like
     /// `depthStencilStates`. Test-only visibility: `MTLDepthStencilState`
@@ -1309,6 +1357,7 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
     var depthWriteByKey: [String: Bool] = [:]
     #endif
     var samplerStates: [String: MTLSamplerState] = [:]
+    var defaultSamplerState: MTLSamplerState?
     private var lastPipelineState: MTLRenderPipelineState?
     private var lastMaterialId: ObjectIdentifier? = nil
 
@@ -1466,6 +1515,11 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
         hairHighlightMaterialsKey = nil
         morphedBuffers.removeAll(keepingCapacity: true)
         compositorMorphedBuffers.removeAll(keepingCapacity: true)
+        activePreSkinnedBuffers.removeAll(keepingCapacity: true)
+        compositorPreSkinnedBuffers.removeAll(keepingCapacity: true)
+        for slot in 0..<preSkinnedBufferRings.count {
+            preSkinnedBufferRings[slot].removeAll(keepingCapacity: true)
+        }
         lastMorphWeightsFingerprint = nil
         syncedModelID = ObjectIdentifier(model)
         lastTopologyRevision = model.topologyRevision
@@ -1551,8 +1605,27 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
     /// Package-visible (not `private`) so tests can drive the fingerprint/gate
     /// bookkeeping directly across frames without a full render pass.
     func applyMorphTargetsCompute(commandBuffer: MTLCommandBuffer) -> [MorphKey: MTLBuffer] {
-        guard let model = model,
-              let morphTargetSystem = morphTargetSystem else { return [:] }
+        var sharedEncoder: MTLComputeCommandEncoder?
+        let result = encodeMorphTargetsCompute(commandBuffer: commandBuffer, sharedEncoder: &sharedEncoder)
+        sharedEncoder?.endEncoding()
+        return result
+    }
+
+    private func encodeMorphTargetsCompute(
+        commandBuffer: MTLCommandBuffer,
+        sharedEncoder: inout MTLComputeCommandEncoder?
+    ) -> [MorphKey: MTLBuffer] {
+        guard !disableMorphs,
+              let model = model,
+              let morphTargetSystem = morphTargetSystem else {
+            if !morphedBuffers.isEmpty {
+                morphedBuffers.removeAll(keepingCapacity: true)
+                morphDispatchEpoch &+= 1
+            }
+            return [:]
+        }
+
+        morphTargetSystem.currentFrameSlot = currentUniformBufferIndex
 
         var currentFingerprint: UInt64?
         if let controller = expressionController {
@@ -1567,54 +1640,44 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
             }
         }
 
-        // Decide if compute path is needed (presence of any morphs > 0 or >8 targets anywhere)
         var needsComputePath = false
-
-        // Pre-compute per-mesh morph weights once (avoids double allocation in detection + dispatch)
-        var cachedMeshWeights: [Int: [Float]] = [:]
         var hasActiveMorphs = false
         if let controller = expressionController {
             for (meshIndex, mesh) in model.meshes.enumerated() {
-                let meshMaxMorphCount = mesh.primitives.reduce(0) { max($0, $1.morphTargets.count) }
-                guard meshMaxMorphCount > 0 else { continue }
-                let meshWeights = controller.weightsForMesh(meshIndex, morphCount: meshMaxMorphCount)
-                cachedMeshWeights[meshIndex] = meshWeights
-                if !hasActiveMorphs && meshWeights.contains(where: { $0 > 0.001 }) {
-                    hasActiveMorphs = true
-                }
-            }
-        }
-
-        // Check if any primitive has too many morphs for direct binding
-        if !needsComputePath {
-            for mesh in model.meshes {
-                for primitive in mesh.primitives {
+                var meshHasMorphs = false
+                for primitive in mesh.primitives where !primitive.morphTargets.isEmpty {
+                    meshHasMorphs = true
                     if primitive.morphTargets.count > 8 {
                         needsComputePath = true
-                        if frameCounter % 60 == 0 {
-                            vrmLog("[VRMRenderer] Forcing compute path for primitive with \(primitive.morphTargets.count) morphs")
-                        }
+                    }
+                }
+                guard meshHasMorphs else { continue }
+                if !hasActiveMorphs, let raw = controller.rawWeights(forMesh: meshIndex) {
+                    for w in raw where w > 0.001 {
+                        hasActiveMorphs = true
                         break
                     }
+                }
+            }
+        } else {
+            for mesh in model.meshes {
+                for primitive in mesh.primitives where primitive.morphTargets.count > 8 {
+                    needsComputePath = true
+                    break
                 }
                 if needsComputePath { break }
             }
         }
 
-        // ALWAYS run compute path if we have active morphs, regardless of morph count
-        if !needsComputePath && hasActiveMorphs {
+        if hasActiveMorphs {
             needsComputePath = true
-            if frameCounter % 60 == 0 {
-                vrmLog("[VRMRenderer] FORCING compute path: active morphs detected")
-            }
         }
 
         guard needsComputePath else {
-            // No active morphs and few enough morphs for direct binding
-            if frameCounter % 60 == 0 {
-                vrmLog("[VRMRenderer] Skipping compute pass - no active morphs and <=8 morphs per primitive")
+            if !morphedBuffers.isEmpty {
+                morphedBuffers.removeAll(keepingCapacity: true)
+                morphDispatchEpoch &+= 1
             }
-            morphedBuffers.removeAll(keepingCapacity: true)
             if let fingerprint = currentFingerprint {
                 lastMorphWeightsFingerprint = fingerprint
                 lastMorphGeometryRevision = model.geometryRevision
@@ -1622,32 +1685,24 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
             return [:]
         }
 
-        // Apply morphs to each primitive that has morph targets
-        // Store morphed buffer references for render pass using STABLE KEYS
+        let hadPreviousMorphed = !morphedBuffers.isEmpty
         morphedBuffers.removeAll(keepingCapacity: true)
 
-        // Batch all primitive morph dispatches into a single compute encoder (#194).
-        // Created lazily so we don't emit an empty compute pass when every primitive
-        // has an empty active set.
-        var morphComputeEncoder: MTLComputeCommandEncoder?
-
-        // Tracks whether any primitive was skipped due to missing GPU buffers,
-        // encoder-creation failure, or compute-dispatch failure, leaving
-        // morphedBuffers partial relative to the fingerprint being computed.
+        var dispatchedStreams: [ObjectIdentifier: MTLBuffer] = [:]
+        var emptyActiveStreams: Set<ObjectIdentifier> = []
         var hadPartialFailure = false
 
-        // Capture the single primitive that needs first-frame GPU validation so the
-        // readback blit can run after the batched compute encoder has ended.
-        var validationTarget: (meshIndex: Int, primitiveIndex: Int, primitive: VRMPrimitive, outputBuffer: MTLBuffer)?
-
         for (meshIndex, mesh) in model.meshes.enumerated() {
-            let meshWeights = cachedMeshWeights[meshIndex] ?? []
+            let rawMeshWeights = expressionController?.rawWeights(forMesh: meshIndex) ?? []
 
-            for (primitiveIndex, primitive) in mesh.primitives.enumerated() where !primitive.morphTargets.isEmpty {
-                // Ensure SoA buffers exist
-                if primitive.morphTargets.count > 8 {
-                    assert(primitive.basePositionsBuffer != nil,
-                           "[VRMRenderer] FATAL: Compute path required but basePositionsBuffer is nil for primitive with \(primitive.morphTargets.count) morphs!")
+            for (_, primitive) in mesh.primitives.enumerated() where !primitive.morphTargets.isEmpty {
+                let streamID = primitive.morphStreamID
+                if let existingOutput = dispatchedStreams[streamID] {
+                    morphedBuffers[ObjectIdentifier(primitive)] = existingOutput
+                    continue
+                }
+                if emptyActiveStreams.contains(streamID) {
+                    continue
                 }
 
                 guard let basePositions = primitive.basePositionsBuffer,
@@ -1656,213 +1711,216 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
                           for: primitive,
                           vertexCount: primitive.vertexCount
                       ) else {
-                    // Debug: Log why compute path fails
-                    if primitive.basePositionsBuffer == nil {
-                        vrmLog("[VRMRenderer] ❌ No basePositionsBuffer for primitive with \(primitive.morphTargets.count) morphs")
-                        vrmLog("[VRMRenderer] ❌ This should have been created in createSoAMorphBuffers!")
-                    }
-                    if primitive.morphPositionsSoA == nil {
-                        vrmLog("[VRMRenderer] ❌ No morphPositionsSoA for primitive with \(primitive.morphTargets.count) morphs")
-                    }
                     hadPartialFailure = true
                     continue
                 }
 
-                // Build weights for this primitive from the per-mesh cached weights.
                 let morphCount = primitive.morphTargets.count
-                let localWeights = meshWeights[0..<morphCount]
+                let availableCount = min(rawMeshWeights.count, morphCount)
+                let localWeights = rawMeshWeights[0..<availableCount]
 
-                // Build active set for this primitive (MUST be done before applyMorphsCompute!)
                 performanceTracker?.beginPhase(.morphActiveSet)
-                let primitiveActiveSet = morphTargetSystem.buildActiveSet(weights: localWeights)
+                let primitiveActiveSet = morphTargetSystem.buildActiveSet(
+                    weights: localWeights,
+                    streamKey: streamID
+                )
                 performanceTracker?.endPhase(.morphActiveSet)
 
-                if frameCounter % 60 == 0 && !primitiveActiveSet.isEmpty {
-                    vrmLog("[VRMRenderer] Active morphs for mesh=\(meshIndex) prim=\(primitiveIndex): \(primitiveActiveSet.map{Int($0.index)})")
-                    let nonZeroWeights = localWeights.enumerated().filter { $0.element > 0.001 }
-                    if !nonZeroWeights.isEmpty {
-                        vrmLog("[VRMRenderer]   Weights: \(nonZeroWeights.map { "[\($0.offset)]=\(String(format: "%.3f", $0.element))" }.joined(separator: ", "))")
-                    }
-                }
-
-                // Skip GPU work when no morph weights are active. The renderer binds
-                // the base vertex buffer and a dummy morphedPositionsBuffer with the
-                // hasMorphedPositionsFlag set to 0, so the output buffer does not need
-                // to be populated for inactive primitives (#194).
                 guard !primitiveActiveSet.isEmpty else {
-                    if frameCounter <= 2 || frameCounter % 120 == 0 {
-                        vrmLog("[VRMRenderer] Skipping morph compute: no active morphs for mesh=\(meshIndex) prim=\(primitiveIndex)")
-                    }
+                    emptyActiveStreams.insert(streamID)
                     continue
                 }
 
-                // Lazily create the shared compute encoder the first time we actually
-                // have morph work to dispatch.
-                if morphComputeEncoder == nil {
+                if sharedEncoder == nil {
                     guard let encoder = commandBuffer.makeComputeCommandEncoder() else {
-                        vrmLog("[VRMRenderer] ❌ Failed to create batched morph compute encoder")
                         hadPartialFailure = true
                         continue
                     }
-                    encoder.label = "Morph Accumulate (batched)"
-                    morphComputeEncoder = encoder
+                    encoder.label = "VRM Deformation Compute (batched)"
+                    sharedEncoder = encoder
                 }
+                guard let encoder = sharedEncoder else { continue }
 
-                guard let encoder = morphComputeEncoder else {
-                    continue
+                let success: Bool
+                if let blockMap = primitive.morphBlockMapBuffer, primitive.morphBlocksPerTarget > 0 {
+                    success = morphTargetSystem.applyMorphsBlockSparseCompute(
+                        encoder: encoder,
+                        basePositions: basePositions,
+                        deltaBlocks: deltaPositions,
+                        blockMap: blockMap,
+                        blocksPerTarget: primitive.morphBlocksPerTarget,
+                        outputPositions: outputBuffer,
+                        vertexCount: primitive.vertexCount
+                    )
+                } else {
+                    success = morphTargetSystem.applyMorphsCompute(
+                        encoder: encoder,
+                        basePositions: basePositions,
+                        deltaPositions: deltaPositions,
+                        outputPositions: outputBuffer,
+                        vertexCount: primitive.vertexCount,
+                        morphCount: morphCount
+                    )
                 }
-
-                // Run compute kernel into the shared encoder
-                let success = morphTargetSystem.applyMorphsCompute(
-                    encoder: encoder,
-                    basePositions: basePositions,
-                    deltaPositions: deltaPositions,
-                    outputPositions: outputBuffer,
-                    vertexCount: primitive.vertexCount,
-                    morphCount: primitive.morphTargets.count
-                )
 
                 if success {
-                    let stableKey: MorphKey = ObjectIdentifier(primitive)
-                    morphedBuffers[stableKey] = outputBuffer
-
-                    // Track morph compute dispatch
+                    dispatchedStreams[streamID] = outputBuffer
+                    morphedBuffers[ObjectIdentifier(primitive)] = outputBuffer
                     performanceTracker?.recordMorphCompute()
-
-                    if frameCounter <= 2 || frameCounter % 60 == 0 {
-                        vrmLog("[VRMRenderer] Applied compute morphs: mesh=\(meshIndex) prim=\(primitiveIndex) key=\(stableKey)")
-
-                        // Log active morph weights
-                        let nonZero = localWeights.enumerated().filter { $0.element > 0.001 }
-                        if !nonZero.isEmpty {
-                            vrmLog("   Active weights: \(nonZero.map { "[\($0.offset)]=\(String(format: "%.3f", $0.element))" }.joined(separator: ", "))")
-                        }
-                    }
-
-                    // 🔍 DEBUG: Validate BOTH base and morphed positions for draw 14 (face.baked prim 0)
-                    if frameCounter == 0 && meshIndex == 3 && primitiveIndex == 0 {
-                        validationTarget = (meshIndex: meshIndex, primitiveIndex: primitiveIndex, primitive: primitive, outputBuffer: outputBuffer)
-                    }
                 } else {
-                    vrmLog("[VRMRenderer] ❌ FAILED to apply compute morphs for primitive with \(primitive.morphTargets.count) morphs")
                     hadPartialFailure = true
                 }
             }
         }
 
-        // End the batched compute pass before any downstream blit/render encoders.
-        morphComputeEncoder?.endEncoding()
-
-        // Run first-frame validation readback after the compute encoder has ended.
-        if let target = validationTarget,
-           let basePositions = target.primitive.basePositionsBuffer {
-            let meshIndex = target.meshIndex
-            let primitiveIndex = target.primitiveIndex
-            let primitive = target.primitive
-
-            // First validate BASE positions (input to compute shader)
-            let basePosPointer = basePositions.contents().bindMemory(to: SIMD3<Float>.self, capacity: primitive.vertexCount)
-
-            var baseExtremeCount = 0
-            var baseMaxMag: Float = 0
-
-            for i in 0..<primitive.vertexCount {
-                let pos = basePosPointer[i]
-                let mag = sqrt(pos.x*pos.x + pos.y*pos.y + pos.z*pos.z)
-                baseMaxMag = max(baseMaxMag, mag)
-                if mag > 10.0 || pos.x.isNaN {
-                    baseExtremeCount += 1
-                }
-            }
-
-            vrmLog("")
-            vrmLog("🔍 [BASE POSITIONS VALIDATION] mesh=\(meshIndex) prim=\(primitiveIndex)")
-            vrmLog("   Vertex count: \(primitive.vertexCount)")
-            vrmLog("   Max base position magnitude: \(baseMaxMag)")
-            vrmLog("   Extreme base positions: \(baseExtremeCount)")
-            if baseExtremeCount > 0 {
-                vrmLog("   ❌ BASE POSITIONS CORRUPTED!")
-            } else {
-                vrmLog("   ✅ Base positions OK")
-            }
-
-            // Create a temporary shared buffer to read back the GPU data
-            let readbackSize = primitive.vertexCount * MemoryLayout<SIMD3<Float>>.stride
-            if let readbackBuffer = device.makeBuffer(length: readbackSize, options: .storageModeShared) {
-                // Use blit encoder to copy from private GPU buffer to shared CPU-accessible buffer
-                if let blitEncoder = commandBuffer.makeBlitCommandEncoder() {
-                    blitEncoder.copy(from: target.outputBuffer, sourceOffset: 0,
-                                     to: readbackBuffer, destinationOffset: 0,
-                                     size: readbackSize)
-                    blitEncoder.endEncoding()
-
-                    // OPTIMIZATION: GPU validation only in DEBUG mode, first frame only, async
-                    #if DEBUG
-                    if frameCounter == 0 {
-                        // Prepare thread-safe captures to avoid Sendable warnings
-                        let vertexCount = primitive.vertexCount
-                        let readback = SendableMTLBuffer(readbackBuffer)
-
-                        // Add completion handler to read data after GPU finishes
-                        // Run validation on background queue to avoid blocking render thread
-                        commandBuffer.addCompletedHandler { _ in
-                            DispatchQueue.global(qos: .utility).async {
-                                // Bind the pointer inside the @Sendable closure
-                                let positions = readback.buffer.contents().bindMemory(to: SIMD3<Float>.self, capacity: vertexCount)
-
-                                var extremeCount = 0
-                                var maxMagnitude: Float = 0
-                                var extremeIndices: [Int] = []
-
-                                for i in 0..<vertexCount {
-                                    let pos = positions[i]
-                                    let mag = sqrt(pos.x*pos.x + pos.y*pos.y + pos.z*pos.z)
-                                    maxMagnitude = max(maxMagnitude, mag)
-
-                                    // Flag positions that are way outside normal range (>10 units from origin)
-                                    if mag > 10.0 || pos.x.isNaN || pos.y.isNaN || pos.z.isNaN {
-                                        extremeCount += 1
-                                        if extremeIndices.count < 10 {
-                                            extremeIndices.append(i)
-                                        }
-                                    }
-                                }
-
-                                vrmLog("")
-                                vrmLog("🔍 [GPU MORPHED BUFFER VALIDATION] mesh=\(meshIndex) prim=\(primitiveIndex)")
-                                vrmLog("   Vertex count: \(vertexCount)")
-                                vrmLog("   Max position magnitude: \(maxMagnitude)")
-                                vrmLog("   Extreme positions (>10 units): \(extremeCount)")
-
-                                if extremeCount > 0 {
-                                    vrmLog("   ❌ FOUND EXTREME POSITIONS IN MORPHED BUFFER!")
-                                    vrmLog("   First few extreme vertex indices: \(extremeIndices)")
-                                    for idx in extremeIndices.prefix(5) {
-                                        let pos = positions[idx]
-                                        vrmLog("      v[\(idx)]: (\(pos.x), \(pos.y), \(pos.z)) mag=\(sqrt(pos.x*pos.x + pos.y*pos.y + pos.z*pos.z))")
-                                    }
-                                    vrmLog("   → This is the source of the wedge artifact!")
-                                } else {
-                                    vrmLog("   ✅ All morphed positions within normal range")
-                                }
-                            }
-                        }
-                    }
-                    #endif
-                }
-            }
+        if !morphedBuffers.isEmpty || hadPreviousMorphed {
+            morphDispatchEpoch &+= 1
         }
 
-        // Only record the fingerprint when morphedBuffers is complete for it;
-        // a partial failure invalidates the recorded fingerprint so the next
-        // frame re-dispatches instead of reusing an incomplete dict via the gate.
         if let fingerprint = currentFingerprint {
             lastMorphWeightsFingerprint = hadPartialFailure ? nil : fingerprint
             lastMorphGeometryRevision = model.geometryRevision
         }
 
-        // Return morphed buffers to be used in render pass
         return morphedBuffers
+    }
+
+    private func encodePreSkinnedStreams(
+        model: VRMModel,
+        morphedBuffers: [MorphKey: MTLBuffer],
+        commandBuffer: MTLCommandBuffer,
+        sharedEncoder: inout MTLComputeCommandEncoder?
+    ) -> [PreSkinStreamKey: MTLBuffer] {
+        activePreSkinnedBuffers.removeAll(keepingCapacity: true)
+        guard config.enableComputePreSkinning, !disableSkinning,
+              let pipeline = skinnedDeformPipelineState,
+              let jointBuffer = skinningSystem?.getJointMatricesBuffer() else {
+            return [:]
+        }
+
+        let slot = currentUniformBufferIndex
+        let geomRev = model.geometryRevision
+        let useDQS = config.dualQuaternionSkinning
+        let useDQSFlag: UInt32 = useDQS ? 1 : 0
+        var boundPipeline = false
+
+        for content in model.allSceneContentsLocked() {
+            if (content as? VRMAttachmentInstance)?.isHidden == true { continue }
+            let skins = content.skins
+            guard !skins.isEmpty else { continue }
+
+            for node in content.nodes {
+                guard !node.isEffectivelyHidden,
+                      let meshIndex = node.mesh,
+                      meshIndex >= 0,
+                      meshIndex < content.meshes.count else { continue }
+                let mesh = content.meshes[meshIndex]
+
+                for primitive in mesh.primitives {
+                    guard !primitive.isHidden,
+                          primitive.vertexCount > 0,
+                          let baseVertexBuffer = primitive.vertexBuffer,
+                          let attributeBuffer = primitive.attributeBuffer else { continue }
+
+                    let meshUsesSkinning = primitive.hasJoints && primitive.hasWeights
+                    let skinIndex: Int
+                    if let nodeSkin = node.skin {
+                        skinIndex = nodeSkin
+                    } else if meshUsesSkinning {
+                        skinIndex = 0
+                    } else {
+                        continue
+                    }
+
+                    guard skinIndex >= 0, skinIndex < skins.count else { continue }
+                    let skin = skins[skinIndex]
+                    guard primitive.requiredPaletteSize <= skin.joints.count else { continue }
+
+                    let key = PreSkinStreamKey(
+                        streamID: primitive.morphStreamID,
+                        skinID: ObjectIdentifier(skin)
+                    )
+                    if activePreSkinnedBuffers[key] != nil {
+                        continue
+                    }
+
+                    let requiredBytes = primitive.vertexCount * MemoryLayout<Float>.stride * 6
+                    let skinVer = skinningSystem?.skinPaletteVersion(for: skin) ?? 0
+                    let hasMorphForPrim = morphedBuffers[ObjectIdentifier(primitive)] != nil
+                    let effectiveMorphEpoch: UInt64 = hasMorphForPrim ? morphDispatchEpoch : 0
+
+                    if let cached = preSkinnedBufferRings[slot][key],
+                       cached.buffer.length >= requiredBytes,
+                       cached.geometryRevision == geomRev,
+                       cached.morphEpoch == effectiveMorphEpoch,
+                       cached.skinVersion == skinVer,
+                       cached.useDQS == useDQS,
+                       cached.testIdentityPalette == testIdentityPalette {
+                        activePreSkinnedBuffers[key] = cached.buffer
+                        continue
+                    }
+
+                    let outBuffer: MTLBuffer
+                    if let existing = preSkinnedBufferRings[slot][key]?.buffer,
+                       existing.length >= requiredBytes {
+                        outBuffer = existing
+                    } else {
+                        let allocSize = ((requiredBytes + 255) / 256) * 256
+                        guard let created = device.makeBuffer(length: allocSize, options: .storageModePrivate) else {
+                            continue
+                        }
+                        created.label = "PreSkinned Stream [slot \(slot)] (\(primitive.vertexCount)v)"
+                        outBuffer = created
+                    }
+
+                    if sharedEncoder == nil {
+                        guard let enc = commandBuffer.makeComputeCommandEncoder() else {
+                            continue
+                        }
+                        enc.label = "VRM Deformation Compute (batched)"
+                        sharedEncoder = enc
+                    }
+                    guard let encoder = sharedEncoder else { continue }
+
+                    if !boundPipeline {
+                        encoder.setComputePipelineState(pipeline)
+                        boundPipeline = true
+                    }
+
+                    let inputPos = morphedBuffers[ObjectIdentifier(primitive)] ?? baseVertexBuffer
+                    let skinByteOffset = skinningSystem?.getBufferOffset(for: skin) ?? skin.bufferByteOffset
+                    var vCount = UInt32(primitive.vertexCount)
+                    var dqs = useDQSFlag
+
+                    encoder.setBuffer(inputPos, offset: 0, index: 0)
+                    encoder.setBuffer(attributeBuffer, offset: 0, index: 1)
+                    encoder.setBuffer(jointBuffer, offset: skinByteOffset, index: 2)
+                    encoder.setBytes(&vCount, length: MemoryLayout<UInt32>.size, index: 3)
+                    encoder.setBytes(&dqs, length: MemoryLayout<UInt32>.size, index: 4)
+                    encoder.setBuffer(outBuffer, offset: 0, index: 5)
+
+                    let tgWidth = min(64, pipeline.maxTotalThreadsPerThreadgroup)
+                    let tgSize = MTLSize(width: tgWidth, height: 1, depth: 1)
+                    let numGroups = (primitive.vertexCount + tgWidth - 1) / tgWidth
+                    encoder.dispatchThreadgroups(
+                        MTLSize(width: numGroups, height: 1, depth: 1),
+                        threadsPerThreadgroup: tgSize
+                    )
+
+                    preSkinnedBufferRings[slot][key] = PreSkinnedSlotEntry(
+                        buffer: outBuffer,
+                        geometryRevision: geomRev,
+                        morphEpoch: effectiveMorphEpoch,
+                        skinVersion: skinVer,
+                        useDQS: useDQS,
+                        testIdentityPalette: testIdentityPalette
+                    )
+                    activePreSkinnedBuffers[key] = outBuffer
+                }
+            }
+        }
+
+        return activePreSkinnedBuffers
     }
 
     /// Where ``drawCore(viewport:commandBuffer:renderPassDescriptor:)`` sources
@@ -1889,6 +1947,12 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
         encoderStateCache.setDepthBias(encoder, bias * sign, slopeScale: slopeScale * sign, clamp: clamp * sign)
     }
 
+    private enum DrawExecutionMode {
+        case full(MTLRenderPassDescriptor)
+        case computeOnly(UnsafeMutablePointer<MTLComputeCommandEncoder?>)
+        case renderIntoShared(MTLRenderCommandEncoder)
+    }
+
     /// Thread-safe offscreen draw for headless rendering and render loops that
     /// don't run on the main actor (e.g. a CompositorServices frame loop on
     /// visionOS). Passes the viewport size explicitly from `colorTexture`
@@ -1908,7 +1972,110 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
         drawCore(
             viewport: .explicit(CGSize(width: colorTexture.width, height: colorTexture.height)),
             commandBuffer: commandBuffer,
-            renderPassDescriptor: renderPassDescriptor)
+            mode: .full(renderPassDescriptor))
+    }
+
+    /// Renders multiple avatars into a single shared render pass on `commandBuffer`,
+    /// encoding every avatar's SpringBone, morph, and (opt-in) pre-skinning compute work into
+    /// one `MTLComputeCommandEncoder` followed by one `MTLRenderCommandEncoder`.
+    ///
+    /// Compared with one `drawOffscreen` pass per avatar (`.load`/`.store` between
+    /// them), this avoids `N - 1` intermediate MSAA color/depth stores and loads.
+    /// Avatars are drawn far-to-near by hips view-space depth so translucent parts
+    /// of different avatars blend back to front.
+    ///
+    /// Like ``drawOffscreen(to:depth:commandBuffer:renderPassDescriptor:)``, the
+    /// attachments, load actions and store actions come from `renderPassDescriptor`
+    /// unchanged; `colorTexture` only sizes the viewport.
+    public static func drawComposite(
+        renderers: [VRMRenderer],
+        to colorTexture: MTLTexture,
+        depth depthTexture: MTLTexture,
+        commandBuffer: MTLCommandBuffer,
+        renderPassDescriptor: MTLRenderPassDescriptor
+    ) {
+        let active = renderers.filter { $0.model != nil }
+        guard !active.isEmpty else { return }
+
+        if active.count == 1 {
+            active[0].drawOffscreen(
+                to: colorTexture,
+                depth: depthTexture,
+                commandBuffer: commandBuffer,
+                renderPassDescriptor: renderPassDescriptor
+            )
+            return
+        }
+
+        let ordered: [VRMRenderer] = active.sorted { a, b in
+            let za = a.avatarViewSpaceZ()
+            let zb = b.avatarViewSpaceZ()
+            return za < zb
+        }
+
+        let vp = ViewportSource.explicit(CGSize(width: colorTexture.width, height: colorTexture.height))
+
+        var sharedComputeEncoder: MTLComputeCommandEncoder?
+        withUnsafeMutablePointer(to: &sharedComputeEncoder) { sharedPtr in
+            for r in ordered {
+                r.compositorDeferCompletion = true
+                r.compositorHeldSlot = false
+                r.compositorSkipSimulation = false
+                r.compositePopulateMaterialSlots = false
+                r.compositorViewIndex = 0
+                r.compositorViewCount = 1
+                r.drawCore(
+                    viewport: vp,
+                    commandBuffer: commandBuffer,
+                    mode: .computeOnly(sharedPtr)
+                )
+            }
+        }
+        sharedComputeEncoder?.endEncoding()
+
+        guard let sharedRenderEncoder = commandBuffer.makeRenderCommandEncoder(descriptor: renderPassDescriptor) else {
+            // The compute pass is already encoded and will run when the caller
+            // commits, so release each held in-flight slot only after the GPU is done.
+            for r in ordered {
+                r.compositorDeferCompletion = false
+                if r.compositorHeldSlot {
+                    let semaphore = r.inflightSemaphore
+                    commandBuffer.addCompletedHandler { _ in semaphore.signal() }
+                    r.compositorHeldSlot = false
+                }
+            }
+            return
+        }
+        sharedRenderEncoder.label = "VRM Composite Render Pass (\(ordered.count) avatars)"
+
+        for r in ordered {
+            r.compositorSkipSimulation = true
+            r.compositePopulateMaterialSlots = true
+            r.drawCore(
+                viewport: vp,
+                commandBuffer: commandBuffer,
+                mode: .renderIntoShared(sharedRenderEncoder)
+            )
+            r.compositorSkipSimulation = false
+            r.compositePopulateMaterialSlots = false
+            r.compositorDeferCompletion = false
+            r.finishDeferredCompositorFrame(commandBuffer: commandBuffer)
+        }
+        sharedRenderEncoder.endEncoding()
+    }
+
+    private func avatarViewSpaceZ() -> Float {
+        guard let model else { return 0 }
+        let worldPos: SIMD3<Float>
+        if let hipsIdx = model.humanoid?.getBoneNode(.hips),
+           hipsIdx >= 0, hipsIdx < model.nodes.count {
+            worldPos = model.nodes[hipsIdx].worldPosition
+        } else if let first = model.nodes.first {
+            worldPos = first.worldPosition
+        } else {
+            worldPos = .zero
+        }
+        return (viewMatrix * SIMD4<Float>(worldPos.x, worldPos.y, worldPos.z, 1.0)).z
     }
 
     /// One stereo / multi-view compositor frame: view-independent work
@@ -1981,10 +2148,10 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
     ///
     /// - Important: Ensure `viewMatrix` and `projectionMatrix` are set before calling.
     @MainActor public func draw(in view: MTKView, commandBuffer: MTLCommandBuffer, renderPassDescriptor: MTLRenderPassDescriptor) {
-        drawCore(viewport: .view(view), commandBuffer: commandBuffer, renderPassDescriptor: renderPassDescriptor)
+        drawCore(viewport: .view(view), commandBuffer: commandBuffer, mode: .full(renderPassDescriptor))
     }
 
-    private func drawCore(viewport: ViewportSource, commandBuffer: MTLCommandBuffer, renderPassDescriptor: MTLRenderPassDescriptor) {
+    private func drawCore(viewport: ViewportSource, commandBuffer: MTLCommandBuffer, mode: DrawExecutionMode) {
         // DEBUG: Confirm we're in drawCore
         if frameCounter <= 2 || frameCounter % 60 == 0 {
             vrmLog("[VRMRenderer] drawCore() executing, frame \(frameCounter)")
@@ -2041,6 +2208,11 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
                 hairHighlightMaterialsKey = nil
                 morphedBuffers.removeAll(keepingCapacity: true)
                 compositorMorphedBuffers.removeAll(keepingCapacity: true)
+                activePreSkinnedBuffers.removeAll(keepingCapacity: true)
+                compositorPreSkinnedBuffers.removeAll(keepingCapacity: true)
+                for slot in 0..<preSkinnedBufferRings.count {
+                    preSkinnedBufferRings[slot].removeAll(keepingCapacity: true)
+                }
                 lastMorphWeightsFingerprint = nil
                 expressionController?.refreshBaseMaterialColors(from: model)
             } else {
@@ -2055,13 +2227,21 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
                     hairHighlightMaterialsKey = nil
                     morphedBuffers.removeAll(keepingCapacity: true)
                     compositorMorphedBuffers.removeAll(keepingCapacity: true)
+                    activePreSkinnedBuffers.removeAll(keepingCapacity: true)
+                    compositorPreSkinnedBuffers.removeAll(keepingCapacity: true)
+                    for slot in 0..<preSkinnedBufferRings.count {
+                        preSkinnedBufferRings[slot].removeAll(keepingCapacity: true)
+                    }
                     lastMorphWeightsFingerprint = nil
                     if let morphTargetSystem {
                         var livePrimitives = Set<ObjectIdentifier>()
                         for content in model.allSceneContentsLocked() {
                             for mesh in content.meshes {
                                 for primitive in mesh.primitives {
+                                    // Morph output rings and active-set caches are keyed by
+                                    // the shared stream, not the primitive.
                                     livePrimitives.insert(ObjectIdentifier(primitive))
+                                    livePrimitives.insert(primitive.morphStreamID)
                                 }
                             }
                         }
@@ -2083,9 +2263,7 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
             // opt out via `skipPreDrawTransformUpdate`.
             if !skipPreDrawTransformUpdate {
                 performanceTracker?.beginPhase(.transformUpdate)
-                for node in model.nodes where node.parent == nil {
-                    node.updateWorldTransform()
-                }
+                model.updateNodeTransformsHierarchyOnly()
                 performanceTracker?.endPhase(.transformUpdate)
             }
 
@@ -2163,279 +2341,227 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
             }
         }
 
-        // Run compute pass for morphs BEFORE render encoder
-        let morphedBuffers: [MorphKey: MTLBuffer]
-        if simulate {
-            performanceTracker?.beginPhase(.morphSetup)
-            let computed = applyMorphTargetsCompute(commandBuffer: commandBuffer)
-            performanceTracker?.endPhase(.morphSetup)
-            if !computed.isEmpty {
-                performanceTracker?.recordMorphCompute()
-            }
-            compositorMorphedBuffers = computed
-            morphedBuffers = computed
-        } else {
-            morphedBuffers = compositorMorphedBuffers
-        }
+        let allSkins = model.allSkinsLocked()
+        let hasSkinning = !allSkins.isEmpty
 
-        // Debug: Log morphed buffer count
-        if frameCounter == 1 || frameCounter % 60 == 0 {
-            if !morphedBuffers.isEmpty {
-                vrmLog("[VRMRenderer] Frame \(frameCounter): \(morphedBuffers.count) primitives have morphed positions")
-            }
-        }
-
-        // Debug SpringBone status once
         if !hasLoggedSpringBone {
             vrmLog("[VRMRenderer] Draw called: enableSpringBone=\(enableSpringBone), springBone=\(model.springBone != nil ? "exists" : "nil"), springBoneComputeSystem=\(springBoneComputeSystem != nil ? "exists" : "nil")")
             hasLoggedSpringBone = true
         }
 
         var frameDeltaTime: Float = 1.0 / 60.0
+        let morphedBuffers: [MorphKey: MTLBuffer]
+        let preSkinnedBuffers: [PreSkinStreamKey: MTLBuffer]
+
         if simulate {
-        // Calculate actual deltaTime. `simulationDeltaTime` is the
-        // explicit offline-rendering escape: when set, use it directly
-        // so tests / video extractors / conformance harnesses get a
-        // deterministic physics timestep independent of wall-clock.
-        //
-        // `config.synchronousSpringBone` is the documented offline-render
-        // mode (see RendererConfig.synchronousSpringBone). Offline rendering
-        // and wall-clock pacing are incompatible: the XPBD substep
-        // accumulator picks up a different substep count each frame as
-        // wall-clock pacing varies, and long chains diverge run-to-run
-        // on the same input (#283 conformance reproducer). When sync
-        // mode is on but no explicit `simulationDeltaTime` was supplied,
-        // fall back to a 60Hz fixed step so callers that opt into the
-        // offline mode get reproducibility without also having to know
-        // about `simulationDeltaTime`.
-        let clampedDeltaTime: Float
-        if let override = simulationDeltaTime {
-            clampedDeltaTime = Float(override)
-            lastUpdateTime = CACurrentMediaTime()
-        } else if config.synchronousSpringBone {
-            clampedDeltaTime = 1.0 / 60.0
-            lastUpdateTime = CACurrentMediaTime()
-        } else {
-            let currentTime = CACurrentMediaTime()
-            let deltaTime = lastUpdateTime > 0 ? Float(currentTime - lastUpdateTime) : 1.0 / 60.0
-            lastUpdateTime = currentTime
-            // Clamp deltaTime to reasonable values (prevent huge jumps)
-            clampedDeltaTime = min(deltaTime, 1.0 / 30.0)  // Max 30ms per frame
-        }
-        frameDeltaTime = clampedDeltaTime
-        uvAnimationTime += TimeInterval(clampedDeltaTime)
+            frameMaterialSlotCursor = 0
+            materialSlotEpoch &+= 1
+            baseMToonUniformsByMaterial.removeAll(keepingCapacity: true)
 
-        // Synchronize SpringBone layout automatically if cosmetics with SpringBone were
-        // attached/detached since the previous frame (before SpringBone.update runs).
-        if enableSpringBone, model.physicsRevision != lastPhysicsRevision {
-            model.updateAttachmentWorldTransformsLocked()
-            do {
-                springBoneComputeSystem?.springBoneOverride = self.springBoneOverride
-                try springBoneComputeSystem?.rebuildSpringBoneData(
-                    model: model,
-                    warmupNewChainSteps: 15
-                )
-            } catch {
-                vrmLogPhysics("⚠️ [VRMRenderer] Dynamic SpringBone rebuild failed: \(error)")
+            let clampedDeltaTime: Float
+            if let override = simulationDeltaTime {
+                clampedDeltaTime = Float(override)
+                lastUpdateTime = CACurrentMediaTime()
+            } else if config.synchronousSpringBone {
+                clampedDeltaTime = 1.0 / 60.0
+                lastUpdateTime = CACurrentMediaTime()
+            } else {
+                let currentTime = CACurrentMediaTime()
+                let deltaTime = lastUpdateTime > 0 ? Float(currentTime - lastUpdateTime) : 1.0 / 60.0
+                lastUpdateTime = currentTime
+                clampedDeltaTime = min(deltaTime, 1.0 / 30.0)
             }
-            lastPhysicsRevision = model.physicsRevision
-        }
+            frameDeltaTime = clampedDeltaTime
+            uvAnimationTime += TimeInterval(clampedDeltaTime)
 
-        // Update SpringBone GPU physics BEFORE the render encoder is created.
-        // Spring-bone now shares the renderer's command buffer (audit's #2 bottleneck
-        // fix), so its compute encoder must be opened+closed before any other encoder
-        // (compute or render) is active on the same buffer — Metal forbids overlap.
-        if enableSpringBone, model.hasAnySpringBoneLocked(), model.springBoneBuffers != nil {
-            performanceTracker?.beginPhase(.springBone)
-
-            // Update temporary forces if any
-            updateSpringBoneForces(deltaTime: clampedDeltaTime)
-
-            // Run GPU physics simulation. In the default (async) path the substep
-            // work is piped into the renderer's own command buffer so we don't
-            // pay 1-N extra makeCommandBuffer + commit round trips per frame.
-            // `writeBonesToNodes` then consumes the snapshot the addCompletedHandler
-            // populated for the *previous* frame — visible as a one-frame physics
-            // lag during fast head motion (see #267).
-            //
-            // When `config.synchronousSpringBone` is set, spring-bone runs in its
-            // own command buffer that we commit and wait on here, so the snapshot
-            // populated by the completion handler is for *this* frame before
-            // writeBonesToNodes consumes it.
-            if let springBoneCompute = springBoneComputeSystem {
-                springBoneCompute.performanceTracker = performanceTracker
-                if config.synchronousSpringBone {
-                    springBoneCompute.update(model: model,
-                                             deltaTime: TimeInterval(clampedDeltaTime),
-                                             commandBuffer: nil)
-                    springBoneCompute.waitForPendingFrame()
-                } else {
-                    springBoneCompute.update(model: model,
-                                             deltaTime: TimeInterval(clampedDeltaTime),
-                                             commandBuffer: commandBuffer)
+            if enableSpringBone, model.physicsRevision != lastPhysicsRevision {
+                model.updateAttachmentWorldTransformsLocked()
+                do {
+                    springBoneComputeSystem?.springBoneOverride = self.springBoneOverride
+                    try springBoneComputeSystem?.rebuildSpringBoneData(
+                        model: model,
+                        warmupNewChainSteps: 15
+                    )
+                } catch {
+                    vrmLogPhysics("⚠️ [VRMRenderer] Dynamic SpringBone rebuild failed: \(error)")
                 }
+                lastPhysicsRevision = model.physicsRevision
+            }
 
-                // Read back GPU positions and update node transforms.
-                // `writeBonesToNodes` propagates every mutated chain node and its
-                // descendants directly, so a second full-skeleton `updateNodeTransforms`
-                // walk over untouched bones is redundant.
-                springBoneCompute.writeBonesToNodes(model: model)
+            var localComputeEncoder: MTLComputeCommandEncoder?
+            let encodeIntoExternalCompute: Bool
+            if case .computeOnly = mode {
+                encodeIntoExternalCompute = true
+            } else {
+                encodeIntoExternalCompute = false
+            }
 
-                // Report sleep-gate stats to the performance tracker.
-                performanceTracker?.recordSleepingBones(springBoneCompute.sleepingBoneCount)
+            func withActiveComputeEncoder(_ body: (inout MTLComputeCommandEncoder?) -> Void) {
+                if case .computeOnly(let ptr) = mode {
+                    body(&ptr.pointee)
+                } else {
+                    body(&localComputeEncoder)
+                }
+            }
 
-                // Periodic status logging
-                if frameCounter % 120 == 1 {  // Every 2 seconds at 60fps
-                    vrmLogPhysics("[SpringBone] GPU physics running: \(model.springBoneBuffers?.numBones ?? 0) bones simulated, \(springBoneCompute.sleepingBoneCount) asleep")
+            let hasActiveSpringBone = enableSpringBone && model.hasAnySpringBoneLocked() && model.springBoneBuffers != nil
+
+            if hasActiveSpringBone {
+                performanceTracker?.beginPhase(.springBone)
+                updateSpringBoneForces(deltaTime: clampedDeltaTime)
+
+                // Run GPU physics simulation. In the default (async) path every
+                // substep is encoded into the renderer's shared compute encoder on
+                // its own command buffer, so there are no extra makeCommandBuffer +
+                // commit round trips per frame. `writeBonesToNodes` then consumes the
+                // snapshot the addCompletedHandler populated for the *previous*
+                // frame — a one-frame physics lag during fast head motion (#267).
+                //
+                // When `config.synchronousSpringBone` is set, spring-bone runs in its
+                // own command buffer that we commit and wait on here, so the snapshot
+                // populated by the completion handler is for *this* frame before
+                // writeBonesToNodes consumes it.
+                if let springBoneCompute = springBoneComputeSystem {
+                    springBoneCompute.performanceTracker = performanceTracker
+                    if config.synchronousSpringBone {
+                        springBoneCompute.update(model: model,
+                                                 deltaTime: TimeInterval(clampedDeltaTime),
+                                                 commandBuffer: nil)
+                        springBoneCompute.waitForPendingFrame()
+                        springBoneCompute.writeBonesToNodes(model: model)
+                    } else {
+                        withActiveComputeEncoder { sharedComputeEncoder in
+                            springBoneCompute.updateSharingEncoder(
+                                model: model,
+                                deltaTime: TimeInterval(clampedDeltaTime),
+                                commandBuffer: commandBuffer,
+                                sharedEncoder: &sharedComputeEncoder,
+                                frameBufferSlot: currentUniformBufferIndex
+                            )
+                        }
+                        // `writeBonesToNodes` propagates every mutated chain node and
+                        // its descendants directly, so a second full-skeleton walk over
+                        // untouched bones is redundant.
+                        springBoneCompute.writeBonesToNodes(model: model)
+                    }
+                    performanceTracker?.recordSleepingBones(springBoneCompute.sleepingBoneCount)
+                }
+                performanceTracker?.endPhase(.springBone)
+            }
+
+            if let lookAtController = lookAtController, lookAtController.enabled {
+                lookAtController.cameraPosition = Uniforms.extractCameraWorldPosition(from: viewMatrix)
+                lookAtController.update(deltaTime: frameDeltaTime)
+            }
+
+            model.updateAttachmentWorldTransformsLocked()
+
+            if hasSkinning || lastSkinLayoutRevision != model.skinLayoutRevision || lastSkinContentRevision != model.skinContentRevision {
+                skinningSystem?.syncForSkins(
+                    allSkins,
+                    layoutRevision: model.skinLayoutRevision,
+                    contentRevision: model.skinContentRevision
+                )
+                lastSkinLayoutRevision = model.skinLayoutRevision
+                lastSkinContentRevision = model.skinContentRevision
+            }
+
+            if hasSkinning {
+                skinningSystem?.beginFrame(bufferIndex: currentUniformBufferIndex)
+                performanceTracker?.beginPhase(.skinPalette)
+                if isAnimationActive {
+                    skinningSystem?.markSkinsDirtyIfJointsMoved(allSkins)
+                }
+                for skin in allSkins {
+                    skinningSystem?.updateJointMatrices(for: skin)
+                }
+                performanceTracker?.endPhase(.skinPalette)
+                skinningSystem?.markAllSkinsUpdated(frameNumber: frameCounter)
+            }
+
+            performanceTracker?.beginPhase(.morphSetup)
+            var computedMorphs: [MorphKey: MTLBuffer] = [:]
+            withActiveComputeEncoder { sharedComputeEncoder in
+                computedMorphs = encodeMorphTargetsCompute(
+                    commandBuffer: commandBuffer,
+                    sharedEncoder: &sharedComputeEncoder
+                )
+            }
+            performanceTracker?.endPhase(.morphSetup)
+
+            var computedPreSkinned: [PreSkinStreamKey: MTLBuffer] = [:]
+            if hasSkinning {
+                withActiveComputeEncoder { sharedComputeEncoder in
+                    computedPreSkinned = encodePreSkinnedStreams(
+                        model: model,
+                        morphedBuffers: computedMorphs,
+                        commandBuffer: commandBuffer,
+                        sharedEncoder: &sharedComputeEncoder
+                    )
                 }
             } else {
-                vrmLogPhysics("⚠️ [VRMRenderer] Warning: SpringBone GPU system is nil despite having SpringBone data")
-                if frameCounter % 120 == 1 {
-                    vrmLogPhysics("❌ [SpringBone] ERROR: GPU system is nil despite Spring Bone data present")
-                }
+                activePreSkinnedBuffers.removeAll(keepingCapacity: true)
             }
-            performanceTracker?.endPhase(.springBone)
+            if !encodeIntoExternalCompute {
+                localComputeEncoder?.endEncoding()
+            }
+
+            compositorMorphedBuffers = computedMorphs
+            compositorPreSkinnedBuffers = computedPreSkinned
+            morphedBuffers = computedMorphs
+            preSkinnedBuffers = computedPreSkinned
+        } else {
+            morphedBuffers = compositorMorphedBuffers
+            preSkinnedBuffers = compositorPreSkinnedBuffers
         }
-        } // simulate: deltaTime + SpringBone
 
-        let allSkins = model.allSkinsLocked()
-        let hasSkinning = !allSkins.isEmpty
+        if case .computeOnly = mode {
+            return
+        }
 
-        guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: renderPassDescriptor) else {
-            if strict != .off {
-                do {
-                    try strictValidator?.handle(.encoderCreationFailed(type: "render"))
-                } catch {
-                    vrmLog("❌ [VRMRenderer] Failed to create render encoder: \(error)")
+        let encoder: MTLRenderCommandEncoder
+        let ownsRenderEncoder: Bool
+        switch mode {
+        case .full(let renderPassDescriptor):
+            guard let created = commandBuffer.makeRenderCommandEncoder(descriptor: renderPassDescriptor) else {
+                if strict != .off {
+                    do {
+                        try strictValidator?.handle(.encoderCreationFailed(type: "render"))
+                    } catch {
+                        vrmLog("❌ [VRMRenderer] Failed to create render encoder: \(error)")
+                    }
                 }
+                if simulate && !compositorDeferCompletion {
+                    inflightSemaphore.signal()
+                }
+                return
             }
+            encoder = created
+            ownsRenderEncoder = true
+        case .renderIntoShared(let sharedEncoder):
+            encoder = sharedEncoder
+            ownsRenderEncoder = false
+        case .computeOnly:
             return
         }
         encoderStateCache.reset()
-        baseMToonUniformsByMaterial.removeAll(keepingCapacity: true)
 
-        // Debug: Log rendering statistics
         var totalMeshesWithNodes = 0
         var totalPrimitivesDrawn = 0
         var totalTriangles = 0
 
-        if simulate {
-        // Update LookAt controller
-        if let lookAtController = lookAtController, lookAtController.enabled {
-            // Extract camera position from view matrix
-            // The view matrix transforms world to view space, so we need the inverse
-            // For a view matrix, the camera position in world space is the inverse translation
-            let viewMatrixInv = viewMatrix.inverse
-            let cameraPos = SIMD3<Float>(
-                viewMatrixInv[3][0],
-                viewMatrixInv[3][1],
-                viewMatrixInv[3][2]
-            )
+        encoderStateCache.setDepthStencilState(encoder, opaqueDepthState)
+        encoderStateCache.setCullMode(encoder, .back)
+        encoderStateCache.setFrontFacing(encoder, .counterClockwise)
 
-            lookAtController.cameraPosition = cameraPos
-            lookAtController.update(deltaTime: frameDeltaTime)
-        }
-
-        // SpringBone GPU physics now runs BEFORE the render encoder is created
-        // (moved earlier in this function to satisfy Metal's "one encoder at a time
-        // per command buffer" rule when sharing the renderer's command buffer).
-
-        // Update attachment world transforms after SpringBone + LookAt and before skin palette upload.
-        model.updateAttachmentWorldTransformsLocked()
-
-        // CRITICAL UPDATE ORDER: Update all skinning matrices BEFORE any drawing
-        // This ensures all joint palettes are fresh for the entire frame
-        if hasSkinning || lastSkinLayoutRevision != model.skinLayoutRevision || lastSkinContentRevision != model.skinContentRevision {
-            skinningSystem?.syncForSkins(
-                allSkins,
-                layoutRevision: model.skinLayoutRevision,
-                contentRevision: model.skinContentRevision
-            )
-            lastSkinLayoutRevision = model.skinLayoutRevision
-            lastSkinContentRevision = model.skinContentRevision
-        }
-
-        if hasSkinning {
-            vrmLog("[UPDATE ORDER] Frame \(frameCounter): Updating all skin palettes BEFORE drawing")
-
-            // Reset skinning cache at frame boundary
-            skinningSystem?.beginFrame(bufferIndex: currentUniformBufferIndex)
-
-            // Rebuild only skins whose joints actually moved.
-            performanceTracker?.beginPhase(.skinPalette)
-            if isAnimationActive {
-                skinningSystem?.markSkinsDirtyIfJointsMoved(allSkins)
-            }
-
-            // Update joint matrices for ALL skins (host + attached skinned garments)
-            for (skinIndex, skin) in allSkins.enumerated() {
-                vrmLog("[SKINNING] Updating \(skin.joints.count) joint matrices for skin \(skinIndex) at offset \(skin.matrixOffset)")
-                skinningSystem?.updateJointMatrices(for: skin)
-
-                // PHASE 1 VALIDATION: GPU readback check (every 60 frames)
-                #if DEBUG
-                if frameCounter % 60 == 0 && skinIndex == 0 {
-                    vrmLog("\n═══ PHASE 1: GPU VALIDATION ═══")
-                    skinningSystem?.validateJointMatricesGPU(for: skin, expectNonIdentity: false)
-                }
-                #endif
-            }
-
-            performanceTracker?.endPhase(.skinPalette)
-
-            // PHASE 1 VALIDATION: Vertex attributes check (once at start)
-            if frameCounter == 10 {
-                vrmLog("\n═══ PHASE 1: VERTEX VALIDATION ═══")
-                // Find first skinned mesh and validate its vertices
-                for node in model.nodes {
-                    if let meshIndex = node.mesh, meshIndex < model.meshes.count,
-                       let skinIndex = node.skin, skinIndex < model.skins.count {
-                        let mesh = model.meshes[meshIndex]
-                        let skin = model.skins[skinIndex]
-                        if let firstPrim = mesh.primitives.first, firstPrim.hasJoints && firstPrim.hasWeights {
-                            skinningSystem?.validateVertexAttributes(primitive: firstPrim, meshName: mesh.name ?? "unnamed", paletteCount: skin.joints.count)
-                            break
-                        }
-                    }
-                }
-            }
-
-            // Mark all skins as fresh for this frame
-            skinningSystem?.markAllSkinsUpdated(frameNumber: frameCounter)
-
-            vrmLog("[UPDATE ORDER] All skins updated, now starting draw calls")
-        }
-        } // simulate: lookAt + skin palettes
-
-        // We'll set the pipeline per-mesh based on whether it has a skin
-        encoderStateCache.setDepthStencilState(encoder,depthStencilStates["opaque"])
-
-        // Enable back-face culling for proper rendering
-        encoderStateCache.setCullMode(encoder,.back)
-        encoderStateCache.setFrontFacing(encoder,.counterClockwise) // glTF uses CCW winding
-
-        // Update uniforms with camera matrices
         uniforms.viewMatrix = viewMatrix
         uniforms.projectionMatrix = projectionMatrix
 
-        // Build a frustum from the current view-projection for per-primitive culling.
-        // The world-space VRM bounds use the model's node transforms directly;
-        // VRM 0.0 load-time conversion already rotated them into VRM 1.0 space.
         let frameFrustum = Frustum(viewProjection: simd_mul(projectionMatrix, viewMatrix))
-        // Skinned primitives can move outside their rest-pose AABB during animation;
-        // inflate the model-space bounds by 50% to give room without producing
-        // visible pop-in. This is conservative: tighter per-frame bounds would
-        // require sampling joint world transforms.
         let modelLocalBounds = model.modelLocalBoundsLocked()
         let inflatedHalfExtent = (modelLocalBounds.max - modelLocalBounds.min) * 0.25
         let inflatedModelMin = modelLocalBounds.min - inflatedHalfExtent
         let inflatedModelMax = modelLocalBounds.max + inflatedHalfExtent
-        // Skinned vertices are posed by the joint palette, not the mesh
-        // node's worldMatrix, so the rest-pose bounds must follow the
-        // skeleton — a character that walks away from its load position
-        // would otherwise be culled while visibly on screen (#301). The
-        // translation tracks the hips joint; pose variance is absorbed by
-        // the inflation above.
         let skinnedCullMatrix: matrix_float4x4
         if let hipsIndex = model.humanoid?.getBoneNode(.hips), hipsIndex >= 0, hipsIndex < model.nodes.count {
             skinnedCullMatrix = SkinnedCullBounds.cullModelMatrix(
@@ -2444,6 +2570,15 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
         } else {
             skinnedCullMatrix = matrix_identity_float4x4
         }
+        let skinnedWorldAABB = AABBTransform.worldAABB(
+            localMin: inflatedModelMin,
+            localMax: inflatedModelMax,
+            modelMatrix: skinnedCullMatrix
+        )
+        let skinnedAvatarCulled = frameFrustum.cullsAABB(
+            min: skinnedWorldAABB.min,
+            max: skinnedWorldAABB.max
+        )
         var culledThisFrame = 0
 
         // Use stored light directions directly (world-space lighting)
@@ -2915,11 +3050,10 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
                 encoder: encoder,
                 itemsToRender: itemsToRender,
                 morphedBuffers: morphedBuffers,
+                preSkinnedBuffers: preSkinnedBuffers,
                 model: model,
                 frustum: frameFrustum,
-                inflatedModelMin: inflatedModelMin,
-                inflatedModelMax: inflatedModelMax,
-                skinnedCullMatrix: skinnedCullMatrix,
+                skinnedAvatarCulled: skinnedAvatarCulled,
                 hasSkinning: hasSkinning)
             performanceTracker?.endPhase(.depthPrepass)
         }
@@ -2941,7 +3075,7 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
 
         // Baseline sampler for draws whose material binds no base color
         // texture; materials that do override it per draw below.
-        if let cachedSampler = samplerStates["default"] {
+        if let cachedSampler = defaultSamplerState {
             encoderStateCache.setFragmentSamplerState(encoder, cachedSampler, index: 0)
         }
 
@@ -3216,169 +3350,106 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
             // If wedge artifacts appear, this should be moved to load time and cached
             let primitive = item.primitive
 
-            // Frustum culling: skip primitives whose world-space AABB is entirely
-            // outside the camera frustum. For skinned primitives the rest-pose
-            // local bounds may not capture animated extremes, so we use the
-            // inflated model-space bounds instead.  For rigid primitives we use
-            // their tight local bounds transformed by the node's world matrix.
-            // VRM 0.0 → 1.0 coordinate conversion is applied at load time, so
-            // both paths consume world-space coordinates without a per-frame
-            // version rotation.
-            let cullModelMatrix: matrix_float4x4
-            let cullLocalMin: SIMD3<Float>
-            let cullLocalMax: SIMD3<Float>
-            let contentHasSkinning = !item.content.skins.isEmpty
-            let isSkinnedForCull = (item.node.skin != nil || (item.primitive.hasJoints && item.primitive.hasWeights)) && contentHasSkinning
-            if isSkinnedForCull {
-                cullModelMatrix = skinnedCullMatrix
-                cullLocalMin = inflatedModelMin
-                cullLocalMax = inflatedModelMax
+            let contentSkins = item.content.skins
+            let contentHasSkinning = !contentSkins.isEmpty
+            let nodeHasSkin = item.node.skin != nil
+            let meshUsesSkinning = primitive.hasJoints && primitive.hasWeights
+            let isSkinned = !disableSkinning && (nodeHasSkin || meshUsesSkinning) && contentHasSkinning
+
+            if isSkinned {
+                if skinnedAvatarCulled {
+                    culledThisFrame &+= 1
+                    performanceTracker?.recordCulledDraw()
+                    continue
+                }
             } else {
-                cullModelMatrix = item.node.worldMatrix
-                cullLocalMin = primitive.localMin
-                cullLocalMax = primitive.localMax
-            }
-            let worldAABB = AABBTransform.worldAABB(
-                localMin: cullLocalMin,
-                localMax: cullLocalMax,
-                modelMatrix: cullModelMatrix)
-            if frameFrustum.cullsAABB(min: worldAABB.min, max: worldAABB.max) {
-                culledThisFrame &+= 1
-                performanceTracker?.recordCulledDraw()
-                continue
+                let worldAABB = AABBTransform.worldAABB(
+                    localMin: primitive.localMin,
+                    localMax: primitive.localMax,
+                    modelMatrix: item.node.worldMatrix)
+                if frameFrustum.cullsAABB(min: worldAABB.min, max: worldAABB.max) {
+                    culledThisFrame &+= 1
+                    performanceTracker?.recordCulledDraw()
+                    continue
+                }
             }
 
-            if frameCounter <= 2 {
-                vrmLog("[WEDGE DEBUG] Mesh: '\(meshName)', Primitive: \(meshPrimIndex), Material: '\(item.materialName)'")
-                vrmLog("  - Primitive type: \(primitive.primitiveType == .triangle ? "triangles" : "other(\(primitive.primitiveType.rawValue))")")
-                vrmLog("  - Index type: \(primitive.indexType == .uint16 ? "uint16" : "uint32")")
-                vrmLog("  - Index offset: \(primitive.indexBufferOffset)")
-            }
-
-            // PERFORMANCE: Vertex bounds checking disabled - this was iterating through EVERY VERTEX
-            // of EVERY PRIMITIVE EVERY FRAME (tens of thousands of vertices × 60fps)
-            // If needed for debugging, should be load-time only and cached as a flag
-
-            // Use effective properties from RenderItem (includes overrides)
             let materialAlphaMode = item.effectiveAlphaMode
             let isDoubleSided = item.effectiveDoubleSided
 
-            // Choose pipeline based on skinning AND alpha mode
-            let nodeHasSkin = item.node.skin != nil
-
-            // Debug: Check if this mesh uses skinning even if node doesn't have skin property
-            let meshUsesSkinning = item.primitive.hasJoints && item.primitive.hasWeights
-            if meshUsesSkinning && !nodeHasSkin {
-                vrmLog("[SKINNING DEBUG] Mesh '\(item.mesh.name ?? "unnamed")' has JOINTS/WEIGHTS but node.skin=\(item.node.skin ?? -1)")
-            }
-
-            // A mesh needs skinning if either the node has skin OR the primitive has joint attributes
-            let isSkinned = (nodeHasSkin || meshUsesSkinning) && contentHasSkinning
-
-            // Debug pipeline selection
-            if frameCounter % 60 == 0 && (nodeHasSkin || meshUsesSkinning) {
-                vrmLog("[PIPELINE DEBUG] Node '\(item.node.name ?? "unnamed")': nodeHasSkin=\(nodeHasSkin), meshUsesSkinning=\(meshUsesSkinning), hasSkinning=\(hasSkinning), isSkinned=\(isSkinned)")
-            }
-
-            // Select base pipeline when specialization is off or as fallback.
             let activePipelineState = selectPipelineForDraw(
                 alphaMode: materialAlphaMode,
                 isSkinned: isSkinned,
                 debugWireframe: debugWireframe
             )
-            if frameCounter % 60 == 0 && isSkinned {
-                vrmLog("[PIPELINE SELECT] Using skinned pipeline: \(skinnedOpaquePipelineState != nil ? "exists" : "NIL")")
-            }
 
             guard let pipeline = activePipelineState else {
                 vrmLog("[VRMRenderer] ❌ No pipeline state! isSkinned=\(isSkinned), alphaMode=\(materialAlphaMode)")
                 continue
             }
 
-            // Log which PSO is being used - CRITICAL for debugging
-            if frameCounter < 2 {
-                vrmLog("[PSO] Setting pipeline: \(pipeline.label ?? "UNKNOWN")")
-            }
-            // Defer base PSO bind when function-constant specialization may override it.
-            // This avoids a wasted Metal driver call for ~15/20 draws that switch to
-            // a specialized PSO at line ~3389, saving CPU time that competes with
-            // concurrent LLM inference on shared CPU cores.
             if !willTrySpecialize {
                 encoderStateCache.setRenderPipelineState(encoder, pipeline)
             }
 
-            // Set triangle fill mode for wireframe debug
             #if os(macOS)
             if debugWireframe {
                 encoderStateCache.setTriangleFillMode(encoder, .lines)
             }
             #endif
 
-            // Track pipeline state change (only when we actually set the base PSO)
             if !willTrySpecialize && lastPipelineState !== pipeline {
                 performanceTracker?.recordStateChange(type: .pipeline)
                 lastPipelineState = pipeline
             }
 
-            // DEBUG: Log render pass info for diagnosis
-            if frameCounter <= 2 || (frameCounter % 180 == 0 && item.materialNameLower.contains("body")) {
-                let psoType: String
-                if isSkinned {
-                    psoType = materialAlphaMode == .blend ? "SKINNED_BLEND_PSO" : "SKINNED_OPAQUE_PSO"
-                } else {
-                    psoType = materialAlphaMode == .blend ? "BLEND_PSO" : "OPAQUE_PSO"
-                }
-                let depthWrite = materialAlphaMode != .blend
-                vrmLog("[DRAW CALL] Mesh: \(item.mesh.name ?? "unnamed"), Material: \(item.materialName)")
-                vrmLog("  - Alpha: \(materialAlphaMode), PSO: \(psoType), DepthWrite: \(depthWrite)")
-                let worldPos = item.node.worldMatrix.columns.3
-                vrmLog("  - Node: \(item.node.name ?? "unnamed"), WorldPos: (\(worldPos.x), \(worldPos.y), \(worldPos.z))")
-            }
-
-            // Always use the unified vertex buffer
             guard let vertexBuffer = primitive.vertexBuffer else {
                 vrmLog("[VRMRenderer] Warning: Primitive has no vertex buffer")
                 continue
             }
 
-            // Binding order contract for vertex shader:
-            // Uses ResourceIndices constants for strict validation
+            let resolvedSkin: VRMSkin?
+            let resolvedSkinIndex: Int
+            if isSkinned {
+                if let nodeSkinIndex = item.node.skin {
+                    resolvedSkinIndex = nodeSkinIndex
+                } else if meshUsesSkinning && !contentSkins.isEmpty {
+                    resolvedSkinIndex = 0
+                } else {
+                    resolvedSkinIndex = -1
+                }
+                resolvedSkin = (resolvedSkinIndex >= 0 && resolvedSkinIndex < contentSkins.count) ? contentSkins[resolvedSkinIndex] : nil
+            } else {
+                resolvedSkinIndex = -1
+                resolvedSkin = nil
+            }
 
-            let meshIdx = item.meshIndex
-            let primIdx = item.primIdxInMesh
+            // The wireframe pipeline uses the rigid vertex function, which cannot
+            // read the 24-byte pre-skinned layout.
+            let preSkinnedBuf: MTLBuffer? = debugWireframe ? nil : resolvedSkin.flatMap { skin in
+                preSkinnedBuffers[PreSkinStreamKey(streamID: primitive.morphStreamID, skinID: ObjectIdentifier(skin))]
+            }
             let stableKey: MorphKey = ObjectIdentifier(primitive)
             let morphedPosBuffer: MTLBuffer? = hasAnyMorphedBuffers ? morphedBuffers[stableKey] : nil
 
-            if !primitive.morphTargets.isEmpty && frameCounter < 2 {
-                let meshName = item.mesh.name ?? "?"
-                vrmLog("[DICT LOOKUP] frame=\(frameCounter) draw=\(drawIndex) mesh[\(meshIdx)]='\(meshName)' prim[\(primIdx)] key=\(stableKey) found=\(morphedPosBuffer != nil) dictSize=\(morphedBuffers.count)")
-            }
+            encoderStateCache.setVertexBuffer(encoder, vertexBuffer, offset: 0, index: ResourceIndices.vertexBuffer)
+            bindAttributeStream(encoder, primitive: primitive)
 
-            if let morphedPosBuffer {
-                // Position stream at 0, attributes at 3; morphed positions replace
-                // stage_in position when the flag is set.
-                encoderStateCache.setVertexBuffer(encoder, vertexBuffer, offset: 0, index: ResourceIndices.vertexBuffer)
-                bindAttributeStream(encoder, primitive: primitive)
-
-                // Morphed positions as shader expects
+            if let preSkinnedBuf {
+                encoderStateCache.setVertexBuffer(encoder, preSkinnedBuf, offset: 0, index: ResourceIndices.morphedPositionsBuffer)
+                if lastHasMorphedFlag != 2 {
+                    var hasMorphedFlag: UInt32 = 2
+                    encoder.setVertexBytes(&hasMorphedFlag, length: MemoryLayout<UInt32>.size, index: ResourceIndices.hasMorphedPositionsFlag)
+                    lastHasMorphedFlag = 2
+                }
+            } else if let morphedPosBuffer {
                 encoderStateCache.setVertexBuffer(encoder, morphedPosBuffer, offset: 0, index: ResourceIndices.morphedPositionsBuffer)
-
-                // Signal presence of morphed positions to the shader
                 if lastHasMorphedFlag != 1 {
                     var hasMorphedFlag: UInt32 = 1
                     encoder.setVertexBytes(&hasMorphedFlag, length: MemoryLayout<UInt32>.size, index: ResourceIndices.hasMorphedPositionsFlag)
                     lastHasMorphedFlag = 1
                 }
-
-                if frameCounter % 60 == 0 {
-                    let meshName = item.mesh.name ?? "?"
-                    vrmLog("[VRMRenderer] BINDING morphed buffer: mesh='\(meshName)' draw=\(drawIndex) bufferSize=\(morphedPosBuffer.length) vertices=\(primitive.vertexCount)")
-                }
             } else {
-                encoderStateCache.setVertexBuffer(encoder, vertexBuffer, offset: 0, index: ResourceIndices.vertexBuffer)
-                bindAttributeStream(encoder, primitive: primitive)
-
-                // Bind a small dummy buffer to satisfy Metal debug validation, and set flag=0
                 if emptyFloat3Buffer == nil {
                     emptyFloat3Buffer = device.makeBuffer(length: MemoryLayout<SIMD3<Float>>.stride, options: .storageModeShared)
                 }
@@ -3390,96 +3461,33 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
                 }
             }
 
-            // Skinned draws share identical frame-level Uniforms (identity model/normal
-            // matrices already uploaded to uniformsBuffer), so bind the buffer once via
-            // EncoderStateCache instead of copying 496 bytes via setVertexBytes per draw.
-            // Rigid draws keep setVertexBytes with per-node modelMatrix/normalMatrix.
             if isSkinned {
                 encoderStateCache.setVertexBuffer(encoder, uniformsBuffer, offset: uniformOffset, index: ResourceIndices.uniformsBuffer)
-                if frameCounter % 60 == 0 {
-                    vrmLog("[MATRIX DEBUG] Node '\(item.node.name ?? "unnamed")' isSkinned=true, VRM\(model.isVRM0 ? "0.0" : "1.0") rotation applied")
-                }
             } else {
                 uniforms.modelMatrix = item.node.worldMatrix
                 uniforms.normalMatrix = item.node.normalMatrix
                 encoder.setVertexBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: ResourceIndices.uniformsBuffer)
                 encoderStateCache.invalidateVertexBuffer(index: ResourceIndices.uniformsBuffer)
-                if frameCounter % 60 == 0 {
-                    vrmLog("[MATRIX DEBUG] Node '\(item.node.name ?? "unnamed")' isSkinned=false, VRM\(model.isVRM0 ? "0.0" : "1.0") rotation * WORLD matrix")
-                }
             }
 
-            // Update and set joint matrices for skinned meshes
-            // meshUsesSkinning was already defined above
-            let contentSkins = item.content.skins
-            if contentHasSkinning && (item.node.skin != nil || meshUsesSkinning) {
-                // Determine which skin to use
-                let skinIndex: Int
-                if let nodeSkinIndex = item.node.skin {
-                    skinIndex = nodeSkinIndex
-                } else if meshUsesSkinning && contentSkins.count > 0 {
-                    // If mesh has skinning attributes but node doesn't specify skin, use first skin
-                    // This is common in some GLTF/VRM exporters
-                    skinIndex = 0
-                    if frameCounter % 60 == 0 {
-                        vrmLog("[SKIN FALLBACK] Mesh '\(item.mesh.name ?? "unnamed")' has JOINTS/WEIGHTS, using skin 0")
-                    }
-                } else {
-                    // No skin available
-                    skinIndex = -1
+            if let skin = resolvedSkin {
+                skinningSystem?.verifySkinFreshness(for: skin, frameNumber: frameCounter)
+                if primitive.hasJoints && primitive.hasWeights {
+                    validateSkinningInputs(
+                        primitive: primitive,
+                        paletteCount: skin.joints.count,
+                        meshName: item.node.name ?? "unknown",
+                        materialName: item.materialName,
+                        skinIndex: resolvedSkinIndex
+                    )
                 }
-
-                if skinIndex >= 0 && skinIndex < contentSkins.count {
-                    let skin = contentSkins[skinIndex]
-
-                    // Debug which skin is used for which mesh
-                    if frameCounter % 60 == 0 && primitive === item.mesh.primitives.first {
-                        vrmLog("[SKIN DEBUG] Node '\(item.node.name ?? "unnamed")' mesh \(item.meshIndex) uses skin \(skinIndex)")
-                    }
-
-                    // Verify skin freshness (palette should already be updated at frame start)
-                    skinningSystem?.verifySkinFreshness(for: skin, frameNumber: frameCounter)
-
-                    // VALIDATION: Check joints/weights bounds for first few vertices
-                    let paletteCount = skin.joints.count
-                    if primitive.hasJoints && primitive.hasWeights {
-                        validateSkinningInputs(
-                            primitive: primitive,
-                            paletteCount: paletteCount,
-                            meshName: item.node.name ?? "unknown",
-                            materialName: item.materialName,
-                            skinIndex: skinIndex
-                        )
-                    }
-
-                    // Set the buffer at offset 0 and pass the matrix offset explicitly
-                    if let jointBuffer = skinningSystem?.getJointMatricesBuffer() {
-                        // Debug: Log which skin is being used for which mesh
-                        if frameCounter % 60 == 0 {
-                            vrmLog("[SKIN DEBUG] Mesh \(item.node.name ?? "unnamed") using skin \(skinIndex): offset=\(skin.matrixOffset), joints=\(skin.joints.count)")
-                            if item.node.name == "face" {
-                                vrmLog("[FACE DEBUG] Rendering face with \(skin.joints.count) joints")
-                            }
-                        }
-
-                        // Set the buffer with the correct byte offset for this skin
-                        let byteOffset = skinningSystem?.getBufferOffset(for: skin) ?? skin.bufferByteOffset
-
-                        // Debug: Log what we're doing for face rendering
-                        if frameCounter % 60 == 0 && item.node.name?.contains("face") == true {
-                            vrmLog("[FACE SKIN] Using skin \(skinIndex): matrixOffset=\(skin.matrixOffset), bufferByteOffset=\(byteOffset), joints=\(skin.joints.count)")
-                        }
-
-                        // Debug: Log joint count for shorts to check for buffer overflow
-                        if frameCounter % 60 == 0 && (item.nodeNameLower.contains("short") || item.nodeNameLower.contains("pants") || item.nodeNameLower.contains("body")) {
-                            vrmLog("[SHORTS DEBUG] Mesh '\(item.node.name ?? "unnamed")' using skin \(skinIndex): jointCount=\(skin.joints.count), bufferOffset=\(byteOffset)")
-                        }
-
-                        encoderStateCache.setVertexBuffer(encoder, jointBuffer, offset: byteOffset, index: ResourceIndices.jointMatricesBuffer)
-                    }
-                } else {
-                    // Skin index is out of range - this shouldn't happen
-                    vrmLog("[SKIN ERROR] Node '\(item.node.name ?? "unnamed")' has invalid skin index \(skinIndex) (max: \(model.skins.count - 1))")
+                if preSkinnedBuf == nil, let jointBuffer = skinningSystem?.getJointMatricesBuffer() {
+                    let byteOffset = skinningSystem?.getBufferOffset(for: skin) ?? skin.bufferByteOffset
+                    encoderStateCache.setVertexBuffer(encoder, jointBuffer, offset: byteOffset, index: ResourceIndices.jointMatricesBuffer)
+                } else if let identityJoints = skinningSystem?.identityJointMatricesBuffer {
+                    // Pre-skinned draws never read the palette, but the skinned vertex
+                    // function still declares buffer(25); API validation requires a binding.
+                    encoderStateCache.setVertexBuffer(encoder, identityJoints, offset: 0, index: ResourceIndices.jointMatricesBuffer)
                 }
             } else if hasSkinning {
                 // Rigid mesh in the skinned pipeline (node.skin == nil and the mesh
@@ -3490,17 +3498,8 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
                 if let identityJoints = skinningSystem?.identityJointMatricesBuffer {
                     encoderStateCache.setVertexBuffer(encoder, identityJoints, offset: 0, index: ResourceIndices.jointMatricesBuffer)
                 }
-                if frameCounter % 60 == 0 && primitive === item.mesh.primitives.first {
-                    vrmLog("[SKIN DEBUG] Node '\(item.node.name ?? "unnamed")' mesh \(item.meshIndex) has NO skin - bound identity joint matrices")
-                }
             }
 
-            // Bind per-vertex first-person hidden flags for the skinned vertex shader.
-            // The shader unconditionally reads firstPersonHiddenFlags[vertexID] when
-            // cameraMode == 1, so the buffer MUST be at least vertexCount bytes long.
-            // processFirstPersonAutoFlags allocates this for every skinned primitive at load;
-            // the lazy allocation here is a defensive fallback for the rare case where it
-            // wasn't run (e.g. no Metal device at load time).
             if primitive.firstPersonHiddenFlagsBuffer == nil && primitive.vertexCount > 0 {
                 let length = primitive.vertexCount * MemoryLayout<UInt8>.stride
                 if let buffer = device.makeBuffer(length: length, options: .storageModeShared) {
@@ -3612,7 +3611,7 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
 
                     encoderStateCache.setFragmentSamplerState(
                         encoder,
-                        material.baseColorTexture?.sampler ?? samplerStates["default"],
+                        material.baseColorTexture?.sampler ?? defaultSamplerState,
                         index: 0)
 
                     // Index 0: Base color texture
@@ -3762,246 +3761,103 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
                 vrmLog("  - Will apply special rendering fixes")
             }
 
-            // Single source of truth for this draw's cull mode (precomputed on RenderItem).
             let selectedCullMode = item.selectedCullMode
 
-            // FACE RENDERING: Apply deterministic states per face category
             if let faceCategory = item.faceCategory {
-                // Calculate view-space Z for logging
-                let viewPos = uniforms.viewMatrix * item.node.worldMatrix.columns.3
-                let viewZ = viewPos.z
-
                 switch faceCategory {
                 case "body":
-                    // Body (with lace texture) renders FIRST (order=0)
-                    // Uses lessEqual - later materials win at equal depths
-                    // Depth bias: pushed back slightly to allow clothing/skin to win at seams
-                    if let faceState = depthStencilStates["face"] {
-                        encoderStateCache.setDepthStencilState(encoder,faceState)
-                    } else {
-                        encoderStateCache.setDepthStencilState(encoder,depthStencilStates["opaque"])
-                    }
-                    encoderStateCache.setCullMode(encoder,selectedCullMode)
-                    encoderStateCache.setFrontFacing(encoder,.counterClockwise)
-                    // Z-FIGHTING FIX: body renders first. The constant term is
-                    // sub-ULP and inert; the larger slope scale (4.0 vs the
-                    // overlays' 2.0) pushes the body away from the camera on
-                    // sloped surfaces so overlays win.
+                    encoderStateCache.setDepthStencilState(encoder, faceDepthState ?? opaqueDepthState)
+                    encoderStateCache.setCullMode(encoder, selectedCullMode)
+                    encoderStateCache.setFrontFacing(encoder, .counterClockwise)
                     applyDepthBias(encoder, -0.1, slopeScale: 4.0, clamp: 1.0)
-                    if frameCounter % 60 == 0 {
-                        vrmLog("[FACE] order=body  z=\(viewZ)  mat=\(item.materialName)")
-                    }
 
                 case "clothing":
-                    // Clothing renders AFTER body - wins at overlaps via render order
-                    if let faceState = depthStencilStates["face"] {
-                        encoderStateCache.setDepthStencilState(encoder,faceState)
-                    } else {
-                        encoderStateCache.setDepthStencilState(encoder,depthStencilStates["opaque"])
-                    }
-                    encoderStateCache.setCullMode(encoder,selectedCullMode)
-                    encoderStateCache.setFrontFacing(encoder,.counterClockwise)
-                    // Apply depth bias for clothing (overlay layer)
+                    encoderStateCache.setDepthStencilState(encoder, faceDepthState ?? opaqueDepthState)
+                    encoderStateCache.setCullMode(encoder, selectedCullMode)
+                    encoderStateCache.setFrontFacing(encoder, .counterClockwise)
                     let bias = depthBiasCalculator.depthBias(for: item.materialName, isOverlay: true)
                     applyDepthBias(encoder, bias, slopeScale: depthBiasCalculator.slopeScale, clamp: depthBiasCalculator.clamp)
-                    if frameCounter % 60 == 0 {
-                        vrmLog("[FACE] order=clothing  z=\(viewZ)  mat=\(item.materialName)")
-                    }
 
                 case "skin":
-                    // Face skin renders AFTER body - wins at neck seam via render order
-                    // Z-FIGHTING FIX: Use different depth states for base vs overlay materials
                     let isOverlay = item.materialNameLower.contains("mouth") || item.materialNameLower.contains("eyebrow")
-
                     if isOverlay {
-                        // Overlay materials (mouth, eyebrows): use faceOverlay state
-                        // lessEqual allows winning at equal depth, no depth write prevents Z-fighting
-                        if let overlayState = depthStencilStates["faceOverlay"] {
-                            encoderStateCache.setDepthStencilState(encoder,overlayState)
-                        } else {
-                            encoderStateCache.setDepthStencilState(encoder,depthStencilStates["face"])
-                        }
+                        encoderStateCache.setDepthStencilState(encoder, faceOverlayDepthState ?? faceDepthState)
                     } else {
-                        // Base face skin: use normal face state with depth write
-                        if let faceState = depthStencilStates["face"] {
-                            encoderStateCache.setDepthStencilState(encoder,faceState)
-                        } else {
-                            encoderStateCache.setDepthStencilState(encoder,depthStencilStates["opaque"])
-                        }
+                        encoderStateCache.setDepthStencilState(encoder, faceDepthState ?? opaqueDepthState)
                     }
-
-                    encoderStateCache.setCullMode(encoder,selectedCullMode)
-                    encoderStateCache.setFrontFacing(encoder,.counterClockwise)
-
-                    // Apply material-specific depth bias from calculator
-                    let bias = depthBiasCalculator.depthBias(
-                        for: item.materialName,
-                        isOverlay: isOverlay
-                    )
+                    encoderStateCache.setCullMode(encoder, selectedCullMode)
+                    encoderStateCache.setFrontFacing(encoder, .counterClockwise)
+                    let bias = depthBiasCalculator.depthBias(for: item.materialName, isOverlay: isOverlay)
                     applyDepthBias(encoder, bias, slopeScale: depthBiasCalculator.slopeScale, clamp: depthBiasCalculator.clamp)
 
-                    if frameCounter % 60 == 0 {
-                        vrmLog("[FACE] order=skin  z=\(viewZ)  mat=\(item.materialName)  overlay=\(isOverlay)")
-                    }
-
-                case "faceOverlay":
-                    // Face mouth/lip overlays - render on top of face skin
-                    // Uses face state with depth bias to win depth test
-                    if let faceState = depthStencilStates["face"] {
-                        encoderStateCache.setDepthStencilState(encoder,faceState)
-                    } else {
-                        encoderStateCache.setDepthStencilState(encoder,depthStencilStates["mask"])
-                    }
-                    encoderStateCache.setCullMode(encoder,selectedCullMode)
-                    encoderStateCache.setFrontFacing(encoder,.counterClockwise)
-                    // Apply depth bias for mouth/lip overlays
+                case "faceOverlay", "eyebrow", "eyeline", "eye":
+                    encoderStateCache.setDepthStencilState(encoder, faceDepthState ?? opaqueDepthState)
+                    encoderStateCache.setCullMode(encoder, selectedCullMode)
+                    encoderStateCache.setFrontFacing(encoder, .counterClockwise)
                     let bias = depthBiasCalculator.depthBias(for: item.materialName, isOverlay: true)
                     applyDepthBias(encoder, bias, slopeScale: depthBiasCalculator.slopeScale, clamp: depthBiasCalculator.clamp)
-                    // Face overlays use MASK mode for proper alpha cutout
-                    // This allows mouth/lip shapes to be properly masked without
-                    // edge artifacts from OPAQUE mode blending
 
-                case "eyebrow", "eyeline":
-                    // Face features render after skin - win via render order
-                    if let faceState = depthStencilStates["face"] {
-                        encoderStateCache.setDepthStencilState(encoder,faceState)
-                    } else {
-                        encoderStateCache.setDepthStencilState(encoder,depthStencilStates["mask"])
-                    }
-                    encoderStateCache.setCullMode(encoder,selectedCullMode)
-                    encoderStateCache.setFrontFacing(encoder,.counterClockwise)
-                    // Apply depth bias for eyebrow/eyeline overlays
-                    let bias = depthBiasCalculator.depthBias(for: item.materialName, isOverlay: true)
-                    applyDepthBias(encoder, bias, slopeScale: depthBiasCalculator.slopeScale, clamp: depthBiasCalculator.clamp)
-                    if frameCounter % 60 == 0 {
-                        vrmLog("[FACE] order=\(faceCategory)  z=\(viewZ)  mat=\(item.materialName)")
-                    }
-
-                case "eye":
-                    // Eyes render after skin - win via render order
-                    // Depth bias: higher bias to ensure eyes win over eyelids/face
-                    if let faceState = depthStencilStates["face"] {
-                        encoderStateCache.setDepthStencilState(encoder,faceState)
-                    } else {
-                        encoderStateCache.setDepthStencilState(encoder,depthStencilStates["opaque"])
-                    }
-                    encoderStateCache.setCullMode(encoder,selectedCullMode)
-                    encoderStateCache.setFrontFacing(encoder,.counterClockwise)
-                    // Apply depth bias for eye overlays (highest priority)
-                    let bias = depthBiasCalculator.depthBias(for: item.materialName, isOverlay: true)
-                    applyDepthBias(encoder, bias, slopeScale: depthBiasCalculator.slopeScale, clamp: depthBiasCalculator.clamp)
-                    if frameCounter % 60 == 0 {
-                        vrmLog("[FACE] order=eye  z=\(viewZ)  mat=\(item.materialName)")
-                    }
                 case "highlight":
-                    // Eye highlights render last - win via render order
-                    if let blendDepthState = depthStencilStates["blend"] {
-                        encoderStateCache.setDepthStencilState(encoder,blendDepthState)
-                    } else {
-                        encoderStateCache.setDepthStencilState(encoder,depthStencilStates["opaque"])
-                    }
-                    encoderStateCache.setCullMode(encoder,selectedCullMode)
-                    encoderStateCache.setFrontFacing(encoder,.counterClockwise)
-                    // Apply depth bias for highlight overlays (highest bias)
+                    encoderStateCache.setDepthStencilState(encoder, blendDepthState ?? opaqueDepthState)
+                    encoderStateCache.setCullMode(encoder, selectedCullMode)
+                    encoderStateCache.setFrontFacing(encoder, .counterClockwise)
                     let bias = depthBiasCalculator.depthBias(for: item.materialName, isOverlay: true)
                     applyDepthBias(encoder, bias, slopeScale: depthBiasCalculator.slopeScale, clamp: depthBiasCalculator.clamp)
-                    if frameCounter % 60 == 0 {
-                        vrmLog("[FACE] order=highlight  z=\(viewZ)  mat=\(item.materialName)")
-                    }
 
                 case "transparentZWrite":
-                    // Lace, collar, ribbon, frill and ruffle accessories. The name
-                    // match sets draw order and depth bias only; a translucent
-                    // accessory writes depth only when it authors
-                    // `transparentWithZWrite`, and culling follows `doubleSided`.
-                    let depthStateKey: String
+                    let state: MTLDepthStencilState?
                     if materialAlphaMode == .blend {
                         let writesDepth = drawMaterial?.transparentWithZWrite ?? false
-                        depthStateKey = writesDepth ? "blendZWrite" : "blend"
+                        state = writesDepth ? blendZWriteDepthState : blendDepthState
                     } else {
-                        depthStateKey = "face"
+                        state = faceDepthState
                     }
-                    encoderStateCache.setDepthStencilState(encoder, depthStencilStates[depthStateKey] ?? depthStencilStates["opaque"])
-                    encoderStateCache.setCullMode(encoder,selectedCullMode)
-                    encoderStateCache.setFrontFacing(encoder,.counterClockwise)
+                    encoderStateCache.setDepthStencilState(encoder, state ?? opaqueDepthState)
+                    encoderStateCache.setCullMode(encoder, selectedCullMode)
+                    encoderStateCache.setFrontFacing(encoder, .counterClockwise)
                     let bias = depthBiasCalculator.depthBias(for: item.materialName, isOverlay: true)
                     applyDepthBias(encoder, bias, slopeScale: depthBiasCalculator.slopeScale, clamp: depthBiasCalculator.clamp)
-                    if frameCounter % 60 == 0 {
-                        vrmLog("[FACE] order=transparentZWrite  depth=\(depthStateKey)  z=\(viewZ)  mat=\(item.materialName)")
-                    }
 
                 default:
-                    // Unknown face category - fallback to opaque
-                    encoderStateCache.setDepthStencilState(encoder,depthStencilStates["opaque"])
-                    encoderStateCache.setCullMode(encoder,selectedCullMode)
-                    encoderStateCache.setFrontFacing(encoder,.counterClockwise)
+                    encoderStateCache.setDepthStencilState(encoder, opaqueDepthState)
+                    encoderStateCache.setCullMode(encoder, selectedCullMode)
+                    encoderStateCache.setFrontFacing(encoder, .counterClockwise)
                 }
             } else {
-                // NON-FACE rendering: use standard alpha mode logic
-                // Apply material-specific depth bias for all non-face materials
                 let baseBias = depthBiasCalculator.depthBias(for: item.materialName, isOverlay: false)
-                
+
                 switch materialAlphaMode {
                 case .opaque:
-                    // After a depth prepass, opaque depth is already written: test
-                    // `.lessEqual` and don't re-write (early-Z). Otherwise the
-                    // standard `.less` + write.
-                    let opaqueState = (depthPrepassRan ? depthStencilStates["opaqueEqual"] : nil) ?? depthStencilStates["opaque"]
+                    let opaqueState = (depthPrepassRan ? opaqueEqualDepthState : nil) ?? opaqueDepthState
                     encoderStateCache.setDepthStencilState(encoder, opaqueState)
-                    encoderStateCache.setCullMode(encoder,selectedCullMode)
-                    encoderStateCache.setFrontFacing(encoder,.counterClockwise)
+                    encoderStateCache.setCullMode(encoder, selectedCullMode)
+                    encoderStateCache.setFrontFacing(encoder, .counterClockwise)
                     applyDepthBias(encoder, baseBias, slopeScale: depthBiasCalculator.slopeScale, clamp: depthBiasCalculator.clamp)
 
                 case .mask:
-                    encoderStateCache.setDepthStencilState(encoder,depthStencilStates["mask"])
-                    encoderStateCache.setCullMode(encoder,selectedCullMode)
-                    encoderStateCache.setFrontFacing(encoder,.counterClockwise)
-                    // Apply base depth bias for MASK materials
+                    encoderStateCache.setDepthStencilState(encoder, opaqueDepthState)
+                    encoderStateCache.setCullMode(encoder, selectedCullMode)
+                    encoderStateCache.setFrontFacing(encoder, .counterClockwise)
                     applyDepthBias(encoder, baseBias, slopeScale: depthBiasCalculator.slopeScale, clamp: depthBiasCalculator.clamp)
 
                 case .blend:
                     let writesDepth = drawMaterial?.isTransparentWithZWrite ?? false
-                    if let blendDepthState = depthStencilStates[writesDepth ? "blendZWrite" : "blend"] {
-                        encoderStateCache.setDepthStencilState(encoder,blendDepthState)
-                    } else {
-                        encoderStateCache.setDepthStencilState(encoder,depthStencilStates["opaque"])
-                    }
-                    encoderStateCache.setCullMode(encoder,selectedCullMode)
-                    // Apply base depth bias for BLEND materials
+                    let resolvedBlendState = (writesDepth ? blendZWriteDepthState : blendDepthState) ?? opaqueDepthState
+                    encoderStateCache.setDepthStencilState(encoder, resolvedBlendState)
+                    encoderStateCache.setCullMode(encoder, selectedCullMode)
                     applyDepthBias(encoder, baseBias, slopeScale: depthBiasCalculator.slopeScale, clamp: depthBiasCalculator.clamp)
                 }
             }
 
-            // Debug: Log draw call details for Roblox model
-            if false && (item.mesh.name?.contains("baked") == true || frameCounter <= 3) {
-                vrmLog("[DRAW DEBUG] About to draw:")
-                vrmLog("  - Mesh: \(item.mesh.name ?? "unnamed")")
-                vrmLog("  - Node: \(item.node.name ?? "unnamed")")
-                vrmLog("  - isSkinned: \(isSkinned)")
-                vrmLog("  - Pipeline: \(isSkinned ? "skinned" : "non-skinned")")
-                vrmLog("  - Vertex count: \(primitive.vertexCount)")
-                vrmLog("  - Index count: \(primitive.indexCount)")
-                vrmLog("  - Has joints: \(primitive.hasJoints)")
-                vrmLog("  - Has weights: \(primitive.hasWeights)")
-                vrmLog("  - Node skin: \(item.node.skin ?? -1)")
-                let worldPos = item.node.worldMatrix.columns.3
-                vrmLog("  - World position: (\(worldPos.x), \(worldPos.y), \(worldPos.z))")
-
-                // Check uniform matrices
-                vrmLog("  - Model matrix: \(isSkinned ? "IDENTITY" : "WORLD")")
-
-                // Check if joint buffer is set
-                if isSkinned && hasSkinning {
-                    vrmLog("  - Joint buffer will be set for skin index: \(item.node.skin ?? 0)")
+            let resolveFreshMaterial = simulate || compositePopulateMaterialSlots
+                || item.frameMaterialEpoch != materialSlotEpoch
+            if !resolveFreshMaterial, let cachedPSO = item.frameResolvedPSO {
+                encoderStateCache.setRenderPipelineState(encoder, cachedPSO)
+                if lastPipelineState !== cachedPSO {
+                    performanceTracker?.recordStateChange(type: .pipeline)
+                    lastPipelineState = cachedPSO
                 }
-            }
-
-            // If function-constant specialization is enabled, try to switch
-            // to a per-material compiled variant before the draw. This is done
-            // before the A2C alpha-mode remap so the feature key still sees
-            // MASK as alphaMode == 1; the helper itself skips A2C draws.
-            // Wireframe mode forces the fallback wireframe PSO, so leave it alone.
-            if !debugWireframe,
+            } else if !debugWireframe,
                let specializedPipeline = specializedMToonPipelineIfAvailable(
                 isSkinned: isSkinned,
                 materialAlphaMode: materialAlphaMode,
@@ -4009,20 +3865,20 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
                 lightCount: frameLightCount,
                 usesDebugFragment: usesDebugFrag
             ) {
-                if frameCounter < 2 {
-                    vrmLog("[PSO] Switching to specialized MToon pipeline: \(specializedPipeline.label ?? "UNKNOWN")")
-                }
+                item.frameResolvedPSO = specializedPipeline
                 encoderStateCache.setRenderPipelineState(encoder, specializedPipeline)
                 if lastPipelineState !== specializedPipeline {
                     performanceTracker?.recordStateChange(type: .pipeline)
                     lastPipelineState = specializedPipeline
                 }
-            } else if willTrySpecialize {
-                // Specialization not available for this material — use the base PSO
-                encoderStateCache.setRenderPipelineState(encoder, pipeline)
-                if lastPipelineState !== pipeline {
-                    performanceTracker?.recordStateChange(type: .pipeline)
-                    lastPipelineState = pipeline
+            } else {
+                item.frameResolvedPSO = pipeline
+                if willTrySpecialize {
+                    encoderStateCache.setRenderPipelineState(encoder, pipeline)
+                    if lastPipelineState !== pipeline {
+                        performanceTracker?.recordStateChange(type: .pipeline)
+                        lastPipelineState = pipeline
+                    }
                 }
             }
 
@@ -4033,9 +3889,7 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
                 )
             }
 
-            // Draw with validation
             if let indexBuffer = primitive.indexBuffer {
-                // Validate draw call in strict mode
                 if strict != .off {
                     do {
                         try strictValidator?.recordDrawCall(
@@ -4045,67 +3899,71 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
                         )
                     } catch {
                         if strict == .fail {
-                            encoder.endEncoding()
+                            if ownsRenderEncoder { encoder.endEncoding() }
                             vrmLog("❌ [VRMRenderer] Draw validation failed: \(error)")
                         } else {
                             vrmLog("⚠️ [VRMRenderer] Draw validation warning: \(error)")
                         }
-                        continue  // Skip this primitive
+                        continue
                     }
                 }
 
-                if frameCounter % 180 == 0 {  // Log every 3 seconds
-                    vrmLog("[VRMRenderer] Drawing mesh \(item.meshIndex): indexCount=\(primitive.indexCount), vertexCount=\(primitive.vertexCount)")
+                if resolveFreshMaterial {
+                    if item.attachment == nil,
+                       let materialIndex = primitive.materialIndex,
+                       expressionController?.hasMaterialColorOverrides == true {
+                        if let colorOverride = expressionController?.getMaterialColorOverride(materialIndex: materialIndex, type: .color) {
+                            mtoonUniforms.baseColorFactor = colorOverride
+                        }
+                        if let emissionOverride = expressionController?.getMaterialColorOverride(materialIndex: materialIndex, type: .emissionColor) {
+                            mtoonUniforms.emissiveFactor = SIMD3<Float>(emissionOverride.x, emissionOverride.y, emissionOverride.z)
+                        }
+                        if let shadeOverride = expressionController?.getMaterialColorOverride(materialIndex: materialIndex, type: .shadeColor) {
+                            mtoonUniforms.shadeColorFactor = SIMD3<Float>(shadeOverride.x, shadeOverride.y, shadeOverride.z)
+                        }
+                        if let matcapOverride = expressionController?.getMaterialColorOverride(materialIndex: materialIndex, type: .matcapColor) {
+                            mtoonUniforms.matcapFactor = SIMD3<Float>(matcapOverride.x, matcapOverride.y, matcapOverride.z)
+                        }
+                        if let rimOverride = expressionController?.getMaterialColorOverride(materialIndex: materialIndex, type: .rimColor) {
+                            mtoonUniforms.parametricRimColorFactor = SIMD3<Float>(rimOverride.x, rimOverride.y, rimOverride.z)
+                        }
+                        if let outlineOverride = expressionController?.getMaterialColorOverride(materialIndex: materialIndex, type: .outlineColor) {
+                            mtoonUniforms.outlineColorFactor = SIMD3<Float>(outlineOverride.x, outlineOverride.y, outlineOverride.z)
+                        }
+                    }
+
+                    let mergeOutline: Bool = drawMaterial?.withMToon { mtoon in
+                        MToonOutlineDraw.shouldMerge(
+                            globalOutlineWidth: effectiveOutlineWidthScale,
+                            outlineWidthMode: mtoon.outlineWidthMode,
+                            outlineWidthFactor: mtoon.outlineWidthFactor,
+                            isDoubleSided: isDoubleSided)
+                    } ?? false
+                    item.frameMergeOutline = mergeOutline
+                    item.frameMaterialEpoch = materialSlotEpoch
+                    item.frameColorMatOffset = bindMaterialUniforms(
+                        encoder: encoder,
+                        uniforms: &mtoonUniforms,
+                        reusedOffset: -1
+                    )
+                } else {
+                    _ = bindMaterialUniforms(
+                        encoder: encoder,
+                        uniforms: &mtoonUniforms,
+                        reusedOffset: item.frameColorMatOffset
+                    )
                 }
 
-                // Apply expression-driven material color overrides (base model materials only).
-                if item.attachment == nil,
-                   let materialIndex = primitive.materialIndex,
-                   expressionController?.hasMaterialColorOverrides == true {
-                    if let colorOverride = expressionController?.getMaterialColorOverride(materialIndex: materialIndex, type: .color) {
-                        mtoonUniforms.baseColorFactor = colorOverride
-                    }
-                    if let emissionOverride = expressionController?.getMaterialColorOverride(materialIndex: materialIndex, type: .emissionColor) {
-                        mtoonUniforms.emissiveFactor = SIMD3<Float>(emissionOverride.x, emissionOverride.y, emissionOverride.z)
-                    }
-                    if let shadeOverride = expressionController?.getMaterialColorOverride(materialIndex: materialIndex, type: .shadeColor) {
-                        mtoonUniforms.shadeColorFactor = SIMD3<Float>(shadeOverride.x, shadeOverride.y, shadeOverride.z)
-                    }
-                    if let matcapOverride = expressionController?.getMaterialColorOverride(materialIndex: materialIndex, type: .matcapColor) {
-                        mtoonUniforms.matcapFactor = SIMD3<Float>(matcapOverride.x, matcapOverride.y, matcapOverride.z)
-                    }
-                    if let rimOverride = expressionController?.getMaterialColorOverride(materialIndex: materialIndex, type: .rimColor) {
-                        mtoonUniforms.parametricRimColorFactor = SIMD3<Float>(rimOverride.x, rimOverride.y, rimOverride.z)
-                    }
-                    if let outlineOverride = expressionController?.getMaterialColorOverride(materialIndex: materialIndex, type: .outlineColor) {
-                        mtoonUniforms.outlineColorFactor = SIMD3<Float>(outlineOverride.x, outlineOverride.y, outlineOverride.z)
-                    }
-                }
-
-                let mergeOutline: Bool = drawMaterial?.withMToon { mtoon in
-                    MToonOutlineDraw.shouldMerge(
-                        globalOutlineWidth: effectiveOutlineWidthScale,
-                        outlineWidthMode: mtoon.outlineWidthMode,
-                        outlineWidthFactor: mtoon.outlineWidthFactor,
-                        isDoubleSided: isDoubleSided)
-                } ?? false
+                let mergeOutline = item.frameMergeOutline
+                let encodeMergedHull = MToonOutlineDraw.shouldEncodeMergedHull(merged: mergeOutline, debugMode: debugUVs)
+                // The main vertex functions declare the outline-width texture/sampler
+                // for the merged hull; bind them on every draw so API validation
+                // sees a binding even when this draw has no hull.
                 bindOutlineWidthVertexTexture(
                     encoder: encoder,
                     material: drawMaterial,
                     model: model)
 
-                // Set MToon material uniforms
-                // Note: Both vertex and fragment shaders expect MToonMaterial at buffer(8)
-                // Encode uniforms
-                // (Debug code removed)
-                encoder.setVertexBytes(&mtoonUniforms,
-                                       length: MemoryLayout<MToonMaterialUniforms>.stride,
-                                       index: 8)
-                encoder.setFragmentBytes(&mtoonUniforms,
-                                       length: MemoryLayout<MToonMaterialUniforms>.stride,
-                                       index: 8)
-
-                // Also pass main uniforms to fragment shader for lighting
                 encoderStateCache.setFragmentBuffer(encoder, uniformsBuffer, offset: uniformOffset, index: 1)
 
                 // CRITICAL DEBUG: Test if we're reaching draw code
@@ -4389,20 +4247,17 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
                 totalTriangles += primitive.indexCount / 3
                 performanceTracker?.recordDrawCall(triangles: primitive.indexCount / 3, vertices: primitive.vertexCount)
 
-                if MToonOutlineDraw.shouldEncodeMergedHull(merged: mergeOutline, debugMode: debugUVs) {
-                    encodeMergedOutlineHull(
+                if encodeMergedHull {
+                    item.frameHullMatOffset = encodeMergedOutlineHull(
                         encoder: encoder,
                         primitive: primitive,
                         indexBuffer: indexBuffer,
                         materialIndex: item.attachment == nil ? primitive.materialIndex : nil,
-                        baseUniforms: mtoonUniforms)
-                    // Counted like the dedicated outline pass counts its draws:
-                    // the tracker sees a real GPU draw, the primitive/triangle
-                    // tallies stay a count of scene primitives.
+                        baseUniforms: mtoonUniforms,
+                        reusedOffset: resolveFreshMaterial ? -1 : item.frameHullMatOffset)
                     performanceTracker?.recordDrawCall(triangles: primitive.indexCount / 3, vertices: primitive.vertexCount)
                 }
             } else {
-                // Validate draw call in strict mode
                 if strict != .off {
                     do {
                         try strictValidator?.recordDrawCall(
@@ -4412,25 +4267,29 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
                         )
                     } catch {
                         if strict == .fail {
-                            encoder.endEncoding()
+                            if ownsRenderEncoder { encoder.endEncoding() }
                             vrmLog("❌ [VRMRenderer] Draw validation failed: \(error)")
                         } else {
                             vrmLog("⚠️ [VRMRenderer] Draw validation warning: \(error)")
                         }
-                        continue  // Skip this primitive
+                        continue
                     }
                 }
 
-                // Set MToon material uniforms
-                // Note: Both vertex and fragment shaders expect MToonMaterial at buffer(8)
-                encoder.setVertexBytes(&mtoonUniforms,
-                                       length: MemoryLayout<MToonMaterialUniforms>.stride,
-                                       index: 8)
-                encoder.setFragmentBytes(&mtoonUniforms,
-                                       length: MemoryLayout<MToonMaterialUniforms>.stride,
-                                       index: 8)
-
-                // Also pass main uniforms to fragment shader for lighting
+                if resolveFreshMaterial {
+                    item.frameMaterialEpoch = materialSlotEpoch
+                    item.frameColorMatOffset = bindMaterialUniforms(
+                        encoder: encoder,
+                        uniforms: &mtoonUniforms,
+                        reusedOffset: -1
+                    )
+                } else {
+                    _ = bindMaterialUniforms(
+                        encoder: encoder,
+                        uniforms: &mtoonUniforms,
+                        reusedOffset: item.frameColorMatOffset
+                    )
+                }
                 encoderStateCache.setFragmentBuffer(encoder, uniformsBuffer, offset: uniformOffset, index: 1)
 
                 encoder.drawPrimitives(
@@ -4444,31 +4303,10 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
             }
         }
 
-        // Log rendering statistics periodically
         if !compositorDeferCompletion {
             frameCounter += 1
         }
 
-        // DEBUG: Log animation transforms every second
-        if frameCounter % 60 == 0 {
-            if let hipsNode = model.nodes.first(where: { $0.name?.lowercased().contains("hips") ?? false }) {
-                let pos = hipsNode.worldMatrix.columns.3
-                vrmLog("[ANIMATION DEBUG] Frame \(frameCounter) Hips pos: (\(pos.x), \(pos.y), \(pos.z))")
-            }
-            if let headNode = model.nodes.first(where: { $0.name?.lowercased().contains("head") ?? false }) {
-                let pos = headNode.worldMatrix.columns.3
-                vrmLog("[ANIMATION DEBUG] Frame \(frameCounter) Head pos: (\(pos.x), \(pos.y), \(pos.z))")
-            }
-        }
-        if frameCounter == 1 || frameCounter % 60 == 0 {  // Log on first frame and every 60 frames
-            vrmLog("[VRMRenderer] Frame \(frameCounter) rendering stats:")
-            vrmLog("  - Nodes with meshes: \(totalMeshesWithNodes)")
-            vrmLog("  - Primitives drawn: \(totalPrimitivesDrawn) (expected ~19 for AliciaSolid)")
-            vrmLog("  - Total triangles: \(totalTriangles)")
-            vrmLog("  - All body parts should be visible: hair, skin, outfit, accessories")
-        }
-
-        // Render outlines for MToon mode (inverted hull technique)
         performanceTracker?.beginPhase(.outlinePass)
         renderMToonOutlines(
             encoder: encoder,
@@ -4476,15 +4314,18 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
             model: model,
             uniformsBuffer: uniformsBuffer,
             uniformOffset: uniformOffset,
+            morphedBuffers: morphedBuffers,
+            preSkinnedBuffers: preSkinnedBuffers,
             frustum: frameFrustum,
-            inflatedModelMin: inflatedModelMin,
-            inflatedModelMax: inflatedModelMax,
-            skinnedCullMatrix: skinnedCullMatrix
+            skinnedAvatarCulled: skinnedAvatarCulled,
+            simulate: simulate || compositePopulateMaterialSlots
         )
         performanceTracker?.endPhase(.outlinePass)
 
         performanceTracker?.endPhase(.commandEncode)
-        encoder.endEncoding()
+        if ownsRenderEncoder {
+            encoder.endEncoding()
+        }
 
         if compositorDeferCompletion {
             return
@@ -4494,23 +4335,12 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
     }
 
     private func finishDeferredCompositorFrame(commandBuffer: MTLCommandBuffer) {
-        // `compositorHeldSlot` is the frame's "view 0 got past every early-return
-        // guard" flag. Each guard in `drawCore` (no model, no uniform buffer,
-        // strict-mode validation failure) signals the inflight semaphore itself
-        // and clears the flag, so gating `finishOffscreenFrame` on it is what
-        // keeps a bailed-out frame from double-signalling.
-        //
-        // `frameCounter` is deliberately NOT gated the same way: it counts
-        // submitted compositor frames, once per `encodeCompositorViews` call
-        // rather than once per eye — the property
-        // `testEncodeCompositorViewsTwoViewsDoesNotDeadlock` pins. Its only
-        // consumers are debug-log cadence checks, so counting a frame that bailed
-        // is intended, not an oversight.
         frameCounter += 1
         if compositorHeldSlot {
             finishOffscreenFrame(commandBuffer: commandBuffer)
         }
         compositorMorphedBuffers = [:]
+        compositorPreSkinnedBuffers = [:]
         compositorHeldSlot = false
     }
 
@@ -4742,6 +4572,60 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
 
     // MARK: - MToon Outline Rendering
 
+    @inline(__always)
+    private func bindMaterialUniforms(
+        encoder: MTLRenderCommandEncoder,
+        uniforms: inout MToonMaterialUniforms,
+        reusedOffset: Int
+    ) -> Int {
+        if reusedOffset >= 0,
+           currentUniformBufferIndex < materialUniformsBuffers.count,
+           reusedOffset + MemoryLayout<MToonMaterialUniforms>.stride <= materialUniformsBuffers[currentUniformBufferIndex].length {
+            let buffer = materialUniformsBuffers[currentUniformBufferIndex]
+            encoderStateCache.setVertexBuffer(encoder, buffer, offset: reusedOffset, index: 8)
+            encoderStateCache.setFragmentBuffer(encoder, buffer, offset: reusedOffset, index: 8)
+            return reusedOffset
+        }
+
+        guard currentUniformBufferIndex < materialUniformsBuffers.count else {
+            encoder.setVertexBytes(&uniforms, length: MemoryLayout<MToonMaterialUniforms>.stride, index: 8)
+            encoder.setFragmentBytes(&uniforms, length: MemoryLayout<MToonMaterialUniforms>.stride, index: 8)
+            encoderStateCache.invalidateVertexBuffer(index: 8)
+            encoderStateCache.invalidateFragmentBuffer(index: 8)
+            return -1
+        }
+
+        let slotIndex = frameMaterialSlotCursor
+        frameMaterialSlotCursor += 1
+        let byteOffset = slotIndex * Self.materialUniformSlotStride
+        let requiredLength = (slotIndex + 1) * Self.materialUniformSlotStride
+        var buffer = materialUniformsBuffers[currentUniformBufferIndex]
+        if buffer.length < requiredLength {
+            let newCap = max(requiredLength, buffer.length * 2)
+            if let grown = device.makeBuffer(length: newCap, options: .storageModeShared) {
+                grown.label = "Material Uniform Buffer \(currentUniformBufferIndex)"
+                if byteOffset > 0 {
+                    grown.contents().copyMemory(from: buffer.contents(), byteCount: byteOffset)
+                }
+                materialUniformsBuffers[currentUniformBufferIndex] = grown
+                buffer = grown
+            } else {
+                encoder.setVertexBytes(&uniforms, length: MemoryLayout<MToonMaterialUniforms>.stride, index: 8)
+                encoder.setFragmentBytes(&uniforms, length: MemoryLayout<MToonMaterialUniforms>.stride, index: 8)
+                encoderStateCache.invalidateVertexBuffer(index: 8)
+                encoderStateCache.invalidateFragmentBuffer(index: 8)
+                return -1
+            }
+        }
+
+        buffer.contents()
+            .advanced(by: byteOffset)
+            .copyMemory(from: &uniforms, byteCount: MemoryLayout<MToonMaterialUniforms>.stride)
+        encoderStateCache.setVertexBuffer(encoder, buffer, offset: byteOffset, index: 8)
+        encoderStateCache.setFragmentBuffer(encoder, buffer, offset: byteOffset, index: 8)
+        return byteOffset
+    }
+
     /// Opaque-only depth prepass (experimental, gated by ``RendererConfig/enableDepthPrepass``).
     /// Writes depth for opaque, non-face geometry using the position-only depth
     /// pipelines so the fragment-bound main pass can early-Z reject occluded
@@ -4752,17 +4636,16 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
         encoder: MTLRenderCommandEncoder,
         itemsToRender: [RenderItem],
         morphedBuffers: [MorphKey: MTLBuffer],
+        preSkinnedBuffers: [PreSkinStreamKey: MTLBuffer],
         model: VRMModel,
         frustum: Frustum,
-        inflatedModelMin: SIMD3<Float>,
-        inflatedModelMax: SIMD3<Float>,
-        skinnedCullMatrix: matrix_float4x4,
+        skinnedAvatarCulled: Bool,
         hasSkinning: Bool
     ) -> Bool {
         guard depthPrepassPipelineState != nil || skinnedDepthPrepassPipelineState != nil,
-              let prepassDepthState = depthStencilStates["prepass"] else { return false }
+              let prepassState = prepassDepthState else { return false }
 
-        encoder.setDepthStencilState(prepassDepthState)
+        encoder.setDepthStencilState(prepassState)
         encoder.setCullMode(.back)
         encoder.setFrontFacing(.counterClockwise)
         applyDepthBias(encoder, 0.0, slopeScale: 0.0, clamp: 0.0)
@@ -4770,7 +4653,6 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
         var issued = false
         for item in itemsToRender {
             if item.attachment?.isHidden == true || item.primitive.isHidden || item.node.isEffectivelyHidden { continue }
-            // v1: opaque, non-face only. Blend/mask/face keep current behavior.
             guard item.effectiveAlphaMode == .opaque, !item.isFaceMaterial else { continue }
             let primitive = item.primitive
             guard let vertexBuffer = primitive.vertexBuffer,
@@ -4780,43 +4662,34 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
             let contentHasSkinning = !contentSkins.isEmpty
             let nodeHasSkin = item.node.skin != nil && contentHasSkinning
             let meshUsesSkinning = primitive.hasJoints && primitive.hasWeights
-            let isSkinned = (nodeHasSkin || meshUsesSkinning) && contentHasSkinning
+            let isSkinned = !disableSkinning && (nodeHasSkin || meshUsesSkinning) && contentHasSkinning
 
-            // Same palette-size guard as the main pass: the palette is bound at
-            // the skin's slice base, so a primitive needing more joints than the
-            // bound skin has reads past that slice.
+            var resolvedSkin: VRMSkin?
             if isSkinned {
                 let guardSkinIndex = item.node.skin ?? (meshUsesSkinning ? 0 : -1)
-                if guardSkinIndex >= 0, guardSkinIndex < contentSkins.count,
-                   primitive.requiredPaletteSize > contentSkins[guardSkinIndex].joints.count {
-                    if frameCounter < 2 {
-                        fputs("⚠️ [VRMRenderer] Skin palette too small — skipping depth-prepass draw. " +
-                              "Node '\(item.node.name ?? "?")' mesh '\(item.mesh.name ?? "?")': " +
-                              "needs ≥\(primitive.requiredPaletteSize) joints, bound skin \(guardSkinIndex) " +
-                              "'\(contentSkins[guardSkinIndex].name ?? "?")' has \(contentSkins[guardSkinIndex].joints.count). " +
-                              "Check node.skin assignment in the VRM file.\n", stderr)
+                if guardSkinIndex >= 0, guardSkinIndex < contentSkins.count {
+                    let skin = contentSkins[guardSkinIndex]
+                    if primitive.requiredPaletteSize > skin.joints.count {
+                        continue
                     }
-                    continue
+                    resolvedSkin = skin
                 }
             }
 
-            // Frustum cull identically to the main pass.
-            let cullModel: matrix_float4x4
-            let cullMin: SIMD3<Float>
-            let cullMax: SIMD3<Float>
             if isSkinned {
-                cullModel = skinnedCullMatrix; cullMin = inflatedModelMin; cullMax = inflatedModelMax
+                if skinnedAvatarCulled { continue }
             } else {
-                cullModel = item.node.worldMatrix; cullMin = primitive.localMin; cullMax = primitive.localMax
+                let aabb = AABBTransform.worldAABB(
+                    localMin: primitive.localMin,
+                    localMax: primitive.localMax,
+                    modelMatrix: item.node.worldMatrix)
+                if frustum.cullsAABB(min: aabb.min, max: aabb.max) { continue }
             }
-            let aabb = AABBTransform.worldAABB(localMin: cullMin, localMax: cullMax, modelMatrix: cullModel)
-            if frustum.cullsAABB(min: aabb.min, max: aabb.max) { continue }
 
             let pipeline = isSkinned ? skinnedDepthPrepassPipelineState : depthPrepassPipelineState
             guard let pipeline else { continue }
             encoder.setRenderPipelineState(pipeline)
 
-            // modelMatrix: identity for skinned (baked into joints), world for rigid.
             uniforms.modelMatrix = isSkinned ? matrix_identity_float4x4 : item.node.worldMatrix
 
             encoder.setVertexBuffer(vertexBuffer, offset: 0, index: ResourceIndices.vertexBuffer)
@@ -4824,8 +4697,14 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
                 bindAttributeStream(encoder, primitive: primitive)
             }
 
-            let stableKey: MorphKey = ObjectIdentifier(primitive)
-            if let morphedPosBuffer = morphedBuffers[stableKey] {
+            let preSkinnedBuf = resolvedSkin.flatMap { skin in
+                preSkinnedBuffers[PreSkinStreamKey(streamID: primitive.morphStreamID, skinID: ObjectIdentifier(skin))]
+            }
+            if let preSkinnedBuf {
+                encoder.setVertexBuffer(preSkinnedBuf, offset: 0, index: ResourceIndices.morphedPositionsBuffer)
+                var flag: UInt32 = 2
+                encoder.setVertexBytes(&flag, length: MemoryLayout<UInt32>.size, index: ResourceIndices.hasMorphedPositionsFlag)
+            } else if let morphedPosBuffer = morphedBuffers[ObjectIdentifier(primitive)] {
                 encoder.setVertexBuffer(morphedPosBuffer, offset: 0, index: ResourceIndices.morphedPositionsBuffer)
                 var flag: UInt32 = 1
                 encoder.setVertexBytes(&flag, length: MemoryLayout<UInt32>.size, index: ResourceIndices.hasMorphedPositionsFlag)
@@ -4841,16 +4720,20 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
             encoder.setVertexBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: ResourceIndices.uniformsBuffer)
 
             if isSkinned {
-                let skinIndex = item.node.skin ?? (meshUsesSkinning ? 0 : -1)
-                if skinIndex >= 0, skinIndex < contentSkins.count,
+                if preSkinnedBuf == nil,
+                   let skin = resolvedSkin,
                    let jointBuffer = skinningSystem?.getJointMatricesBuffer() {
-                    let skin = contentSkins[skinIndex]
                     let byteOffset = skinningSystem?.getBufferOffset(for: skin) ?? skin.bufferByteOffset
                     encoder.setVertexBuffer(jointBuffer, offset: byteOffset, index: ResourceIndices.jointMatricesBuffer)
+                } else if let identityJoints = skinningSystem?.identityJointMatricesBuffer {
+                    encoder.setVertexBuffer(identityJoints, offset: 0, index: ResourceIndices.jointMatricesBuffer)
                 }
                 if primitive.firstPersonHiddenFlagsBuffer == nil && primitive.vertexCount > 0 {
-                    let zeros = [UInt8](repeating: 0, count: primitive.vertexCount)
-                    primitive.firstPersonHiddenFlagsBuffer = device.makeBuffer(bytes: zeros, length: zeros.count, options: .storageModeShared)
+                    let length = primitive.vertexCount * MemoryLayout<UInt8>.stride
+                    if let buffer = device.makeBuffer(length: length, options: .storageModeShared) {
+                        memset(buffer.contents(), 0, length)
+                        primitive.firstPersonHiddenFlagsBuffer = buffer
+                    }
                 }
                 if let fpBuffer = primitive.firstPersonHiddenFlagsBuffer {
                     encoder.setVertexBuffer(fpBuffer, offset: 0, index: ResourceIndices.firstPersonHiddenFlagsBuffer)
@@ -4867,8 +4750,6 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
             issued = true
         }
 
-        // The prepass bypassed the encoder state cache; reset it so the main loop
-        // re-binds pipeline/depth/cull/buffers from a known-empty state.
         encoderStateCache.reset()
         return issued
     }
@@ -4885,19 +4766,16 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
             if let outlineTex = mtoon.outlineWidthMultiplyTexture,
                let mtlTexture = outlineTex.mtlTexture {
                 texture = mtlTexture
-                sampler = outlineTex.sampler ?? samplerStates["default"]
+                sampler = outlineTex.sampler ?? defaultSamplerState
             }
             animationMask = mtoon.uvAnimationMaskTexture?.mtlTexture
         }
         if texture == nil {
             texture = outlineWidthFallbackTexture ?? makeOutlineWidthFallbackTexture()
-            sampler = samplerStates["default"]
+            sampler = defaultSamplerState
         }
         encoderStateCache.setVertexTexture(encoder, texture, index: 0)
         encoderStateCache.setVertexSamplerState(encoder, sampler, index: 0)
-
-        // The hull animates the width mask's UVs, scaled by the UV animation
-        // mask, so the vertex stage needs that texture too.
         encoderStateCache.setVertexTexture(encoder, animationMask ?? outlineWidthFallbackTexture ?? makeOutlineWidthFallbackTexture(), index: 1)
     }
 
@@ -4925,39 +4803,42 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
     /// Every following state is re-bound by the next loop iteration, and the
     /// encoder ends right after the dedicated outline pass, so nothing here
     /// needs restoring.
+    @discardableResult
     private func encodeMergedOutlineHull(
         encoder: MTLRenderCommandEncoder,
         primitive: VRMPrimitive,
         indexBuffer: MTLBuffer,
         materialIndex: Int?,
-        baseUniforms: MToonMaterialUniforms
-    ) {
-        guard let hullDepthState = depthStencilStates[MToonOutlineDraw.hullDepthStateKey] else { return }
-
-        var hullUniforms = baseUniforms
-        hullUniforms.outlineWidthFactor *= effectiveOutlineWidthScale
-        hullUniforms.outlineMinPixels = outlineMinimumPixels
-        let globalColor = outlineColor
-        if globalColor.x > 0 || globalColor.y > 0 || globalColor.z > 0 {
-            hullUniforms.outlineColorFactor = globalColor
-        }
-        if let materialIndex,
-           expressionController?.hasMaterialColorOverrides == true,
-           let outlineOverride = expressionController?.getMaterialColorOverride(
-               materialIndex: materialIndex, type: .outlineColor) {
-            hullUniforms.outlineColorFactor = SIMD3<Float>(outlineOverride.x, outlineOverride.y, outlineOverride.z)
-        }
+        baseUniforms: MToonMaterialUniforms,
+        reusedOffset: Int = -1
+    ) -> Int {
+        guard let hullDepthState = blendDepthState ?? depthStencilStates[MToonOutlineDraw.hullDepthStateKey] else { return -1 }
 
         encoderStateCache.setDepthStencilState(encoder, hullDepthState)
         encoderStateCache.setCullMode(encoder, .front)
         applyDepthBias(encoder, 0.0, slopeScale: 0.0, clamp: 0.0)
 
-        encoder.setVertexBytes(&hullUniforms,
-                               length: MemoryLayout<MToonMaterialUniforms>.stride,
-                               index: 8)
-        encoder.setFragmentBytes(&hullUniforms,
-                                 length: MemoryLayout<MToonMaterialUniforms>.stride,
-                                 index: 8)
+        var hullUniforms = baseUniforms
+        if reusedOffset < 0 {
+            hullUniforms.outlineWidthFactor *= effectiveOutlineWidthScale
+            hullUniforms.outlineMinPixels = outlineMinimumPixels
+            let globalColor = outlineColor
+            if globalColor.x > 0 || globalColor.y > 0 || globalColor.z > 0 {
+                hullUniforms.outlineColorFactor = globalColor
+            }
+            if let materialIndex,
+               expressionController?.hasMaterialColorOverrides == true,
+               let outlineOverride = expressionController?.getMaterialColorOverride(
+                   materialIndex: materialIndex, type: .outlineColor) {
+                hullUniforms.outlineColorFactor = SIMD3<Float>(outlineOverride.x, outlineOverride.y, outlineOverride.z)
+            }
+        }
+
+        let offset = bindMaterialUniforms(
+            encoder: encoder,
+            uniforms: &hullUniforms,
+            reusedOffset: reusedOffset
+        )
 
         encoder.drawIndexedPrimitives(
             type: primitive.primitiveType,
@@ -4969,6 +4850,7 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
             baseVertex: 0,
             baseInstance: Int(MToonOutlineDraw.hullInstanceID)
         )
+        return offset
     }
 
     /// Writes the opt-in surface-extension uniforms for one draw. With every
@@ -5028,35 +4910,29 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
         model: VRMModel,
         uniformsBuffer: MTLBuffer,
         uniformOffset: Int,
+        morphedBuffers: [MorphKey: MTLBuffer],
+        preSkinnedBuffers: [PreSkinStreamKey: MTLBuffer],
         frustum: Frustum,
-        inflatedModelMin: SIMD3<Float>,
-        inflatedModelMax: SIMD3<Float>,
-        skinnedCullMatrix: matrix_float4x4
+        skinnedAvatarCulled: Bool,
+        simulate: Bool
     ) {
-        // Only render outlines if we have a pipeline and global outline width is non-zero
         guard mtoonOutlinePipelineState != nil || mtoonSkinnedOutlinePipelineState != nil else {
             return
         }
 
-        // Global outline width of 0 disables all outlines
         guard self.effectiveOutlineWidthScale > 0 else {
             return
         }
 
-        // Cull front faces for inverted hull technique
-        encoderStateCache.setCullMode(encoder,.front)
-        encoderStateCache.setFrontFacing(encoder,.counterClockwise)
+        encoderStateCache.setCullMode(encoder, .front)
+        encoderStateCache.setFrontFacing(encoder, .counterClockwise)
 
-        // Set depth state for outlines (test depth but don't write)
-        // Prevents outlines from incorrectly writing to depth buffer
-        if let outlineDepthState = depthStencilStates[MToonOutlineDraw.hullDepthStateKey] {
-            encoderStateCache.setDepthStencilState(encoder,outlineDepthState)
+        if let outlineDepthState = blendDepthState ?? depthStencilStates[MToonOutlineDraw.hullDepthStateKey] {
+            encoderStateCache.setDepthStencilState(encoder, outlineDepthState)
         }
 
-        // Minimal depth bias for outlines - the real fix is proper vertex skinning
         applyDepthBias(encoder, 0.0, slopeScale: 0.0, clamp: 0.0)
-
-        var outlinesRendered = 0
+        var lastOutlineMorphFlag: UInt32? = nil
 
         for i in 0..<renderItems.count {
             let item = renderItems[i]
@@ -5065,7 +4941,6 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
                 continue
             }
 
-            // Check if material has outline enabled
             let contentMaterials = item.content.materials
             guard let materialIndex = primitive.materialIndex,
                   materialIndex >= 0,
@@ -5075,8 +4950,6 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
 
             let material = contentMaterials[materialIndex]
 
-            // Skip if no MToon data, outline disabled, or merged into the color pass
-            // (borrows `material.mtoon` in place with zero struct copies).
             let shouldDrawDedicatedOutline: Bool = material.withMToon { mtoon in
                 guard mtoon.outlineWidthMode != .none,
                       mtoon.outlineWidthFactor > 0.0001 else {
@@ -5097,102 +4970,77 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
                 continue
             }
 
-            // Determine if this mesh needs skinning
             let contentSkins = item.content.skins
             let contentHasSkinning = !contentSkins.isEmpty
             let nodeHasSkin = item.node.skin != nil && contentHasSkinning
             let meshUsesSkinning = primitive.hasJoints && primitive.hasWeights
-            let isSkinned = (nodeHasSkin || meshUsesSkinning) && contentHasSkinning
+            let isSkinned = !disableSkinning && (nodeHasSkin || meshUsesSkinning) && contentHasSkinning
 
-            // Same palette-size guard as the main pass: the palette is bound at
-            // the skin's slice base, so a primitive needing more joints than the
-            // bound skin has reads past that slice.
-            if isSkinned, let guardSkinIndex = item.node.skin, guardSkinIndex >= 0, guardSkinIndex < contentSkins.count {
-                let guardSkin = contentSkins[guardSkinIndex]
-                if primitive.requiredPaletteSize > guardSkin.joints.count {
-                    if frameCounter < 2 {
-                        fputs("⚠️ [VRMRenderer] Skin palette too small — skipping outline draw. " +
-                              "Node '\(item.node.name ?? "?")' mesh '\(item.mesh.name ?? "?")': " +
-                              "needs ≥\(primitive.requiredPaletteSize) joints, bound skin \(guardSkinIndex) " +
-                              "'\(guardSkin.name ?? "?")' has \(guardSkin.joints.count). " +
-                              "Check node.skin assignment in the VRM file.\n", stderr)
+            var resolvedSkin: VRMSkin?
+            if isSkinned {
+                let guardSkinIndex = item.node.skin ?? (meshUsesSkinning ? 0 : -1)
+                if guardSkinIndex >= 0, guardSkinIndex < contentSkins.count {
+                    let guardSkin = contentSkins[guardSkinIndex]
+                    if primitive.requiredPaletteSize > guardSkin.joints.count {
+                        continue
                     }
+                    resolvedSkin = guardSkin
+                }
+            }
+
+            if isSkinned {
+                if skinnedAvatarCulled {
+                    performanceTracker?.recordCulledDraw()
+                    continue
+                }
+            } else {
+                let outlineAABB = AABBTransform.worldAABB(
+                    localMin: primitive.localMin,
+                    localMax: primitive.localMax,
+                    modelMatrix: item.node.worldMatrix)
+                if frustum.cullsAABB(min: outlineAABB.min, max: outlineAABB.max) {
+                    performanceTracker?.recordCulledDraw()
                     continue
                 }
             }
 
-            // Frustum cull: skip outline draw if primitive's world AABB is outside view.
-            // Use inflated model bounds for skinned, primitive local bounds for rigid.
-            let outlineCullModel: matrix_float4x4
-            let outlineCullMin: SIMD3<Float>
-            let outlineCullMax: SIMD3<Float>
-            if isSkinned {
-                outlineCullModel = skinnedCullMatrix
-                outlineCullMin = inflatedModelMin
-                outlineCullMax = inflatedModelMax
-            } else {
-                outlineCullModel = item.node.worldMatrix
-                outlineCullMin = primitive.localMin
-                outlineCullMax = primitive.localMax
-            }
-            let outlineAABB = AABBTransform.worldAABB(
-                localMin: outlineCullMin,
-                localMax: outlineCullMax,
-                modelMatrix: outlineCullModel)
-            if frustum.cullsAABB(min: outlineAABB.min, max: outlineAABB.max) {
-                performanceTracker?.recordCulledDraw()
+            guard let pipeline = isSkinned ? mtoonSkinnedOutlinePipelineState : mtoonOutlinePipelineState else {
                 continue
             }
 
-            // Select appropriate outline pipeline
-            let outlinePipeline: MTLRenderPipelineState?
-            if isSkinned {
-                outlinePipeline = mtoonSkinnedOutlinePipelineState
-            } else {
-                outlinePipeline = mtoonOutlinePipelineState
-            }
-
-            guard let pipeline = outlinePipeline else {
-                continue
-            }
-
-            // Dedupe the pipeline bind: consecutive outline draws almost always
-            // share the same (skinned) pipeline, so route through the encoder state
-            // cache to skip redundant identical binds. The main draw loop also binds
-            // through this cache, so its tracked state is consistent here. Output is
-            // bit-identical — this only removes no-op state calls.
             encoderStateCache.setRenderPipelineState(encoder, pipeline)
-
-            encoder.setVertexBuffer(vertexBuffer, offset: 0, index: ResourceIndices.vertexBuffer)
+            encoderStateCache.setVertexBuffer(encoder, vertexBuffer, offset: 0, index: ResourceIndices.vertexBuffer)
             bindAttributeStream(encoder, primitive: primitive)
 
-            // Morphed positions, same lookup and dummy-buffer fallback as the
-            // depth prepass. Without them the hull extrudes from the rest
-            // surface while the body draw uses the morphed one, so an active
-            // expression detaches the outline from the geometry it traces.
-            let outlineMorphKey: MorphKey = ObjectIdentifier(primitive)
-            if let morphedPosBuffer = morphedBuffers[outlineMorphKey] {
-                encoder.setVertexBuffer(morphedPosBuffer, offset: 0, index: ResourceIndices.morphedPositionsBuffer)
-                var hasMorphedFlag: UInt32 = 1
-                encoder.setVertexBytes(&hasMorphedFlag, length: MemoryLayout<UInt32>.size, index: ResourceIndices.hasMorphedPositionsFlag)
+            let preSkinnedBuf = resolvedSkin.flatMap { skin in
+                preSkinnedBuffers[PreSkinStreamKey(streamID: primitive.morphStreamID, skinID: ObjectIdentifier(skin))]
+            }
+            if let preSkinnedBuf {
+                encoderStateCache.setVertexBuffer(encoder, preSkinnedBuf, offset: 0, index: ResourceIndices.morphedPositionsBuffer)
+                if lastOutlineMorphFlag != 2 {
+                    var hasMorphedFlag: UInt32 = 2
+                    encoder.setVertexBytes(&hasMorphedFlag, length: MemoryLayout<UInt32>.size, index: ResourceIndices.hasMorphedPositionsFlag)
+                    lastOutlineMorphFlag = 2
+                }
+            } else if let morphedPosBuffer = morphedBuffers[ObjectIdentifier(primitive)] {
+                encoderStateCache.setVertexBuffer(encoder, morphedPosBuffer, offset: 0, index: ResourceIndices.morphedPositionsBuffer)
+                if lastOutlineMorphFlag != 1 {
+                    var hasMorphedFlag: UInt32 = 1
+                    encoder.setVertexBytes(&hasMorphedFlag, length: MemoryLayout<UInt32>.size, index: ResourceIndices.hasMorphedPositionsFlag)
+                    lastOutlineMorphFlag = 1
+                }
             } else {
                 if emptyFloat3Buffer == nil {
                     emptyFloat3Buffer = device.makeBuffer(length: MemoryLayout<SIMD3<Float>>.stride, options: .storageModeShared)
                 }
-                encoder.setVertexBuffer(emptyFloat3Buffer, offset: 0, index: ResourceIndices.morphedPositionsBuffer)
-                var hasMorphedFlag: UInt32 = 0
-                encoder.setVertexBytes(&hasMorphedFlag, length: MemoryLayout<UInt32>.size, index: ResourceIndices.hasMorphedPositionsFlag)
+                encoderStateCache.setVertexBuffer(encoder, emptyFloat3Buffer, offset: 0, index: ResourceIndices.morphedPositionsBuffer)
+                if lastOutlineMorphFlag != 0 {
+                    var hasMorphedFlag: UInt32 = 0
+                    encoder.setVertexBytes(&hasMorphedFlag, length: MemoryLayout<UInt32>.size, index: ResourceIndices.hasMorphedPositionsFlag)
+                    lastOutlineMorphFlag = 0
+                }
             }
 
-            // Per-draw modelMatrix: skinned outlines bake transforms into the
-            // joint palette (so modelMatrix stays identity); rigid outlines need
-            // the node's world transform multiplied in.  Mirrors the main pass
-            // (#181 fix) — without this the outline pass reads whatever
-            // modelMatrix happened to be in the shared uniformsBuffer
-            // (frame-level identity after the #181 fix), which puts rigid
-            // outlines at the origin (regression #185).  VRM 0.0 → 1.0
-            // conversion is applied at load time, so no per-frame Y rotation
-            // is needed here.
             if isSkinned {
                 encoderStateCache.setVertexBuffer(encoder, uniformsBuffer, offset: uniformOffset, index: ResourceIndices.uniformsBuffer)
             } else {
@@ -5202,74 +5050,69 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
                 encoderStateCache.invalidateVertexBuffer(index: ResourceIndices.uniformsBuffer)
             }
 
-            // Set MToon material uniforms (borrowing `material.mtoon` in place)
-            guard var mtoonUniforms = material.withMToon({ mtoon in
-                baseMToonUniforms(material: material, mtoon: mtoon)
-            }) else {
-                continue
+            if simulate || compositePopulateMaterialSlots || item.frameOutlineMaterialEpoch != materialSlotEpoch {
+                guard var mtoonUniforms = material.withMToon({ mtoon in
+                    baseMToonUniforms(material: material, mtoon: mtoon)
+                }) else {
+                    continue
+                }
+                mtoonUniforms.baseColorFactor = material.baseColorFactor
+                mtoonUniforms.vrmVersion = material.vrmVersion == .v0_0 ? 0 : 1
+                mtoonUniforms.outlineWidthFactor *= self.effectiveOutlineWidthScale
+                mtoonUniforms.outlineMinPixels = self.outlineMinimumPixels
+                mtoonUniforms.time = drawUVAnimationTime
+
+                let globalColor = self.outlineColor
+                if globalColor.x > 0 || globalColor.y > 0 || globalColor.z > 0 {
+                    mtoonUniforms.outlineColorFactor = globalColor
+                }
+
+                if item.attachment == nil,
+                   expressionController?.hasMaterialColorOverrides == true,
+                   let outlineOverride = expressionController?.getMaterialColorOverride(materialIndex: materialIndex, type: .outlineColor) {
+                    mtoonUniforms.outlineColorFactor = SIMD3<Float>(outlineOverride.x, outlineOverride.y, outlineOverride.z)
+                }
+
+                item.frameOutlineMaterialEpoch = materialSlotEpoch
+                item.frameOutlineColorMatOffset = bindMaterialUniforms(
+                    encoder: encoder,
+                    uniforms: &mtoonUniforms,
+                    reusedOffset: -1
+                )
+            } else {
+                var dummy = MToonMaterialUniforms()
+                _ = bindMaterialUniforms(
+                    encoder: encoder,
+                    uniforms: &dummy,
+                    reusedOffset: item.frameOutlineColorMatOffset
+                )
             }
-            mtoonUniforms.baseColorFactor = material.baseColorFactor
-            // Preserve source version for shader paths that truly differ
-            // by VRM version (0 = VRM 0.x, 1 = VRM 1.0).
-            mtoonUniforms.vrmVersion = material.vrmVersion == .v0_0 ? 0 : 1
 
-            // Apply the global outline scale multiplier on the per-material width.
-            mtoonUniforms.outlineWidthFactor *= self.effectiveOutlineWidthScale
-            mtoonUniforms.outlineMinPixels = self.outlineMinimumPixels
-            mtoonUniforms.time = drawUVAnimationTime
-
-            // Apply global outline color override (non-black means user set it)
-            let globalColor = self.outlineColor
-            if globalColor.x > 0 || globalColor.y > 0 || globalColor.z > 0 {
-                mtoonUniforms.outlineColorFactor = globalColor
-            }
-
-            // Apply expression-driven material color overrides for outlines (base model only)
-            if item.attachment == nil,
-               expressionController?.hasMaterialColorOverrides == true,
-               let outlineOverride = expressionController?.getMaterialColorOverride(materialIndex: materialIndex, type: .outlineColor) {
-                mtoonUniforms.outlineColorFactor = SIMD3<Float>(outlineOverride.x, outlineOverride.y, outlineOverride.z)
-            }
-
-            // Note: Both vertex and fragment shaders expect MToonMaterial at buffer(8)
-            encoder.setVertexBytes(&mtoonUniforms, length: MemoryLayout<MToonMaterialUniforms>.stride, index: 8)
-            encoder.setFragmentBytes(&mtoonUniforms, length: MemoryLayout<MToonMaterialUniforms>.stride, index: 8)
-
-            // Bind outlineWidthMultiplyTexture to the outline VERTEX stage at
-            // texture(0) so both outline shaders can sample the G channel and
-            // modulate the per-vertex extrusion width per the
-            // VRMC_materials_mtoon-1.0 spec (VMK#289). Both shaders declare the
-            // slot, so this always binds — the shared helper substitutes a white
-            // fallback texture when the material authors none, rather than
-            // leaving the slot unbound.
             bindOutlineWidthVertexTexture(encoder: encoder, material: material, model: model)
 
-            // Set joint matrices for skinned meshes
-            if isSkinned, let skinIndex = item.node.skin, skinIndex >= 0, skinIndex < contentSkins.count {
-                let skin = contentSkins[skinIndex]
-                if let jointBuffer = skinningSystem?.getJointMatricesBuffer() {
+            if isSkinned {
+                if preSkinnedBuf == nil, let skin = resolvedSkin,
+                   let jointBuffer = skinningSystem?.getJointMatricesBuffer() {
                     let byteOffset = skinningSystem?.getBufferOffset(for: skin) ?? skin.bufferByteOffset
-                    encoder.setVertexBuffer(jointBuffer, offset: byteOffset, index: ResourceIndices.jointMatricesBuffer)
+                    encoderStateCache.setVertexBuffer(encoder, jointBuffer, offset: byteOffset, index: ResourceIndices.jointMatricesBuffer)
+                } else if let identityJoints = skinningSystem?.identityJointMatricesBuffer {
+                    encoderStateCache.setVertexBuffer(encoder, identityJoints, offset: 0, index: ResourceIndices.jointMatricesBuffer)
                 }
             }
 
-            // First-person hidden flags, as bound by the color pass and the
-            // depth prepass. In `.firstPerson` the body draw degenerates
-            // head-weighted vertices; without these the hull of that same
-            // primitive is still drawn, putting a dark shell in front of the
-            // camera. Only the skinned outline shader declares the slot.
             if isSkinned {
                 if primitive.firstPersonHiddenFlagsBuffer == nil && primitive.vertexCount > 0 {
-                    let zeros = [UInt8](repeating: 0, count: primitive.vertexCount)
-                    primitive.firstPersonHiddenFlagsBuffer = device.makeBuffer(
-                        bytes: zeros, length: zeros.count, options: .storageModeShared)
+                    let length = primitive.vertexCount * MemoryLayout<UInt8>.stride
+                    if let buffer = device.makeBuffer(length: length, options: .storageModeShared) {
+                        memset(buffer.contents(), 0, length)
+                        primitive.firstPersonHiddenFlagsBuffer = buffer
+                    }
                 }
                 if let fpBuffer = primitive.firstPersonHiddenFlagsBuffer {
-                    encoder.setVertexBuffer(fpBuffer, offset: 0, index: ResourceIndices.firstPersonHiddenFlagsBuffer)
+                    encoderStateCache.setVertexBuffer(encoder, fpBuffer, offset: 0, index: ResourceIndices.firstPersonHiddenFlagsBuffer)
                 }
             }
 
-            // Draw the outline
             encoder.drawIndexedPrimitives(
                 type: primitive.primitiveType,
                 indexCount: primitive.indexCount,
@@ -5278,32 +5121,15 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
                 indexBufferOffset: MToonOutlineDraw.indexBufferOffset(for: primitive)
             )
 
-            // Count the outline pass in the performance tracker. The main
-            // geometry loop records its own draws; the MToon outline is a
-            // separate GPU draw and must be counted too, otherwise benchmark
-            // draw_call / triangle metrics silently omit the outline pass.
-            // (vrm-conformance docs/findings.md 2026-06-14: VMK rendered the
-            // outline but under-counted it because this call was missing.)
             performanceTracker?.recordDrawCall(triangles: primitive.indexCount / 3, vertices: primitive.vertexCount)
-
-            outlinesRendered += 1
         }
 
-        // Restore default cull mode
-        encoderStateCache.setCullMode(encoder,.back)
-
-        // Reset depth bias for subsequent render passes
+        encoderStateCache.setCullMode(encoder, .back)
         applyDepthBias(encoder, 0.0, slopeScale: 0.0, clamp: 0.0)
-
-        // Restore depth state for subsequent render passes
-        if let opaqueState = depthStencilStates["opaque"] {
-            encoderStateCache.setDepthStencilState(encoder,opaqueState)
+        if let opaqueState = opaqueDepthState {
+            encoderStateCache.setDepthStencilState(encoder, opaqueState)
         }
-
-        // The outline pass bypassed EncoderStateCache for raw vertex buffer/bytes
-        // binds (slots 0, 1, 20, 22); reset so any subsequent pass on the same
-        // encoder rebinds from a clean state.
-        encoderStateCache.reset()
+        encoderStateCache.invalidateVertexBuffer(index: ResourceIndices.hasMorphedPositionsFlag)
     }
 
     private func bindAttributeStream(_ encoder: MTLRenderCommandEncoder, primitive: VRMPrimitive) {
@@ -5388,8 +5214,12 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
         descriptor.height = Int(size.height)
         descriptor.pixelFormat = config.colorPixelFormat
         descriptor.sampleCount = config.sampleCount
-        descriptor.usage = [.renderTarget, .shaderRead]
+        descriptor.usage = .renderTarget
+        #if targetEnvironment(simulator)
         descriptor.storageMode = .private
+        #else
+        descriptor.storageMode = device.supportsFamily(.apple1) ? .memoryless : .private
+        #endif
         
         // Debug logging
         vrmLog("[MSAA] Creating texture: \(Int(size.width))x\(Int(size.height)), samples: \(config.sampleCount), format: \(config.colorPixelFormat)")
@@ -5411,7 +5241,9 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
     /// Returns an `MTLRenderPassDescriptor` configured to draw into the renderer's MSAA color texture.
     ///
     /// The descriptor sets `loadAction = .clear` and `storeAction = .multisampleResolve`,
-    /// so Metal automatically resolves to the drawable when the encoder ends.
+    /// so Metal automatically resolves to the drawable when the encoder ends. On Apple
+    /// GPUs the MSAA texture is memoryless: keep `.multisampleResolve` (a store action
+    /// that keeps the samples, such as `.store`, is invalid).
     ///
     /// - Returns: A configured descriptor, or `nil` when MSAA is disabled or the multisample texture has not been allocated.
     public func getMultisampleRenderPassDescriptor() -> MTLRenderPassDescriptor? {
@@ -5431,11 +5263,11 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
         return descriptor
     }
     
-    /// Returns a placeholder `MTLRenderPassDescriptor` for an explicit MSAA resolve pass.
+    /// Returns an empty `MTLRenderPassDescriptor`.
     ///
-    /// Most callers do not need this: when ``getMultisampleRenderPassDescriptor()``
-    /// is used, Metal resolves automatically on encoder end. This method exists
-    /// for hosts that perform a separate blit/resolve pass.
+    /// Resolve happens inside the pass from ``getMultisampleRenderPassDescriptor()``.
+    /// A separate resolve pass cannot read the renderer's MSAA texture, which is
+    /// memoryless on Apple GPUs.
     public func getResolveRenderPassDescriptor() -> MTLRenderPassDescriptor? {
         // For now, return a basic descriptor - actual resolve happens automatically
         // when using .multisampleResolve store action

@@ -14,29 +14,30 @@
 // limitations under the License.
 //
 
-
 #include <metal_stdlib>
 using namespace metal;
 
 #include "MToonShared.h"
 
 constant float WEIGHT_THRESHOLD = 0.001;
-// Last-resort OOB guard. Must be >= the largest legal palette index we
-// accept (VRMConstants.Animation.maxJointCount - 1). Do not use 255:
-// VRoid skirt/cloth joints push the right shin/foot past that.
 constant uint kMaxSafeJointIndex = 1023;
 
-// --- #197 Dual-quaternion skinning (opt-in, quality-above-reference) ----------
-// LBS linearly blends joint MATRICES, which loses volume at high-deformation
-// joints (the deltoid/armpit "candy-wrapper" collapse). DQS blends the joints'
-// dual quaternions instead, preserving rigidity. Assumes RIGID joints (no
-// non-uniform scale) — VRM skeletons are rigid; non-uniform scale corrupts the
-// quaternion extraction (documented DQS caveat). Default-off: LBS is the
-// glTF-standard reference behaviour, so DQS is a deliberate divergence.
+// Pre-skinned object-space vertex written once per frame by `skinned_deform_stream`
+// and reused across depth prepass, main pass, merged/dedicated outline passes, and stereo views.
+struct PreSkinnedVertex {
+    packed_float3 position;
+    packed_float3 normal;
+};
 
-// Unit rotation quaternion (xyzw) from a joint matrix's rotation block
-// (Metal is column-major: m[col][row]). Columns are normalized to drop any
-// uniform scale.
+// 64-byte attribute layout matching `VRMAttributeVertex` in `VRMVertexStreams.swift`.
+struct AttributeVertexGPU {
+    float4 weights;
+    float4 color;
+    float2 texCoord;
+    ushort4 joints;
+    packed_float3 normal;
+};
+
 static inline float4 dqsQuatFromMatrix(float4x4 m) {
     float3 c0 = normalize(m[0].xyz), c1 = normalize(m[1].xyz), c2 = normalize(m[2].xyz);
     float tr = c0.x + c1.y + c2.z;
@@ -57,18 +58,15 @@ static inline float4 dqsQuatFromMatrix(float4x4 m) {
     return normalize(q);
 }
 
-// Hamilton quaternion product (xyzw).
 static inline float4 dqsQuatMul(float4 a, float4 b) {
     return float4(a.w*b.xyz + b.w*a.xyz + cross(a.xyz, b.xyz),
                   a.w*b.w - dot(a.xyz, b.xyz));
 }
 
-// Rotate a vector by a unit quaternion (xyzw).
 static inline float3 dqsQuatRotate(float4 q, float3 v) {
     return v + 2.0 * cross(q.xyz, cross(q.xyz, v) + q.w * v);
 }
 
-// Skin a point + normal by the weighted DQS blend of up to 4 joints.
 static inline void dqsSkin(float4x4 m0, float4x4 m1, float4x4 m2, float4x4 m3,
                            float4 w, thread float3& pos, thread float3& nrm) {
     float4 q0 = dqsQuatFromMatrix(m0);
@@ -77,16 +75,13 @@ static inline void dqsSkin(float4x4 m0, float4x4 m1, float4x4 m2, float4x4 m3,
     for (uint i = 0; i < 4; ++i) {
         if (w[i] <= 0.0) { continue; }
         float4 qj = dqsQuatFromMatrix(mats[i]);
-        if (dot(qj, q0) < 0.0) { qj = -qj; }              // antipodality: same hemisphere
+        if (dot(qj, q0) < 0.0) { qj = -qj; }
         float4 qdj = 0.5 * dqsQuatMul(float4(mats[i][3].xyz, 0.0), qj);
         qr += w[i] * qj;
         qd += w[i] * qdj;
     }
     float n = length(qr);
     if (n < 1e-8) {
-        // Degenerate weights (all four below threshold): match the LBS fallback
-        // and skin by the first joint instead of leaving the vertex untransformed
-        // in bind-local space (Gitar review).
         pos = (m0 * float4(pos, 1.0)).xyz;
         nrm = (m0 * float4(nrm, 0.0)).xyz;
         return;
@@ -98,124 +93,135 @@ static inline void dqsSkin(float4x4 m0, float4x4 m1, float4x4 m2, float4x4 m3,
 }
 
 struct VertexIn {
- float3 position [[attribute(0)]];
- float3 normal [[attribute(1)]];
- float2 texCoord [[attribute(2)]];
- float4 color [[attribute(3)]];
- uint4 joints [[attribute(4)]];  // Changed to uint4 to match VRMVertex.joints (SIMD4<UInt32>)
- float4 weights [[attribute(5)]];
+    float3 position [[attribute(0)]];
+    float3 normal [[attribute(1)]];
+    float2 texCoord [[attribute(2)]];
+    float4 color [[attribute(3)]];
+    ushort4 joints [[attribute(4)]];
+    float4 weights [[attribute(5)]];
 };
 
-// Shared skinning: morph fetch + weight normalisation/gating + LBS/DQS blend +
-// NaN/extreme fallback. The SINGLE source of truth for skinned object-space
-// position, called by both the full vertex shader and the depth-prepass vertex
-// shader so their clip depth is bit-identical (the depth prepass relies on this
-// to write the same Z the main pass tests against). `outNormal` is ignored by
-// the depth path (its position output is independent of the input normal).
 static inline void vrm_skin(float3 basePosition,
                             float3 baseNormal,
                             uint4 joints,
                             float4 weights,
-                            constant float4x4* jointMatrices,
+                            device const float4x4* jointMatrices,
                             bool useDQS,
                             thread float4& outPosition,
                             thread float3& outNormal) {
- // Store RAW weights for threshold check (before normalization)
- float4 rawWeights = weights;
+    float4 rawWeights = weights;
+    float4 normWeights = rawWeights;
+    float weightSum = dot(normWeights, float4(1.0));
+    if (weightSum > 1e-6) {
+        normWeights = normWeights / weightSum;
+    } else {
+        normWeights = float4(1.0, 0.0, 0.0, 0.0);
+    }
 
- // Normalize weights to ensure they sum to 1.0 (prevents partial transforms)
- float4 normWeights = rawWeights;
- float weightSum = dot(normWeights, float4(1.0));
- if (weightSum > 1e-6) {
- normWeights = normWeights / weightSum;
- } else {
- normWeights = float4(1.0, 0.0, 0.0, 0.0); // Fallback to first joint
- }
+    uint4 safeJoints = min(joints, uint4(kMaxSafeJointIndex));
+    float4 gatedWeights = select(float4(0.0), normWeights, rawWeights > WEIGHT_THRESHOLD);
 
- float threshold = WEIGHT_THRESHOLD;
+    float4 skinnedPosition;
+    float3 skinnedNormal;
+    if (useDQS) {
+        float3 dqPos = basePosition;
+        float3 dqNrm = baseNormal;
+        dqsSkin(jointMatrices[safeJoints[0]], jointMatrices[safeJoints[1]],
+                jointMatrices[safeJoints[2]], jointMatrices[safeJoints[3]],
+                gatedWeights, dqPos, dqNrm);
+        skinnedPosition = float4(dqPos, 1.0);
+        skinnedNormal = dqNrm;
+    } else {
+        float4x4 skinMatrix = jointMatrices[safeJoints[0]] * gatedWeights[0]
+                            + jointMatrices[safeJoints[1]] * gatedWeights[1]
+                            + jointMatrices[safeJoints[2]] * gatedWeights[2]
+                            + jointMatrices[safeJoints[3]] * gatedWeights[3];
+        if (skinMatrix[0][0] == 0.0 && skinMatrix[1][1] == 0.0 && skinMatrix[2][2] == 0.0) {
+            skinMatrix = jointMatrices[safeJoints[0]];
+        }
+        skinnedPosition = skinMatrix * float4(basePosition, 1.0);
+        skinnedNormal = (skinMatrix * float4(baseNormal, 0.0)).xyz;
+    }
 
- uint maxJoint = kMaxSafeJointIndex;
- uint4 safeJoints = min(joints, uint4(maxJoint));
-
- // Threshold-gate the (normalized) weights using RAW weights.
- float4 gatedWeights = float4(
-     rawWeights[0] > threshold ? normWeights[0] : 0.0,
-     rawWeights[1] > threshold ? normWeights[1] : 0.0,
-     rawWeights[2] > threshold ? normWeights[2] : 0.0,
-     rawWeights[3] > threshold ? normWeights[3] : 0.0);
-
- float4 skinnedPosition;
- float3 skinnedNormal;
- if (useDQS) {
- float3 dqPos = basePosition;
- float3 dqNrm = baseNormal;
- dqsSkin(jointMatrices[safeJoints[0]], jointMatrices[safeJoints[1]],
-         jointMatrices[safeJoints[2]], jointMatrices[safeJoints[3]],
-         gatedWeights, dqPos, dqNrm);
- skinnedPosition = float4(dqPos, 1.0);
- skinnedNormal = dqNrm;
- } else {
- float4x4 skinMatrix = float4x4(0.0);
- skinMatrix += jointMatrices[safeJoints[0]] * gatedWeights[0];
- skinMatrix += jointMatrices[safeJoints[1]] * gatedWeights[1];
- skinMatrix += jointMatrices[safeJoints[2]] * gatedWeights[2];
- skinMatrix += jointMatrices[safeJoints[3]] * gatedWeights[3];
- if (skinMatrix[0][0] == 0.0 && skinMatrix[1][1] == 0.0 && skinMatrix[2][2] == 0.0) {
- skinMatrix = jointMatrices[safeJoints[0]];
- }
- skinnedPosition = skinMatrix * float4(basePosition, 1.0);
- skinnedNormal = (skinMatrix * float4(baseNormal, 0.0)).xyz;
- }
-
- // Detect NaN/Inf or extreme skinned positions and fall back to original.
- bool posHasNaN = any(isnan(skinnedPosition.xyz)) || any(isinf(skinnedPosition.xyz));
- bool posHasExtreme = length(skinnedPosition.xyz) > 50.0;
- bool normalHasNaN = any(isnan(skinnedNormal)) || any(isinf(skinnedNormal));
- if (posHasNaN || posHasExtreme || normalHasNaN) {
- skinnedPosition = float4(basePosition, 1.0);
- skinnedNormal = baseNormal;
- }
- outPosition = skinnedPosition;
- outNormal = normalize(skinnedNormal);
+    // Detect NaN/Inf or extreme skinned positions and fall back to original.
+    bool posHasNaN = any(isnan(skinnedPosition.xyz)) || any(isinf(skinnedPosition.xyz));
+    bool posHasExtreme = length(skinnedPosition.xyz) > 50.0;
+    bool normalHasNaN = any(isnan(skinnedNormal)) || any(isinf(skinnedNormal));
+    if (posHasNaN || posHasExtreme || normalHasNaN) {
+        skinnedPosition = float4(basePosition, 1.0);
+        skinnedNormal = baseNormal;
+    }
+    outPosition = skinnedPosition;
+    outNormal = normalize(skinnedNormal);
 }
 
-// Depth-only stage_in for the prepass: position + skinning attributes only
-// (normal/uv/color dropped). Joint indices/weights are still required to skin.
+// Compute deformation kernel: skins each unique (vertexStream, skin) once per frame into
+// `outVertices` so depth prepass, main color, merged/dedicated outline, and stereo views
+// fetch pre-skinned positions & normals without repeating LBS/DQS per pass.
+kernel void skinned_deform_stream(
+    device const float3* inputPositions [[buffer(0)]],
+    device const AttributeVertexGPU* attributes [[buffer(1)]],
+    device const float4x4* jointMatrices [[buffer(2)]],
+    constant uint& vertexCount [[buffer(3)]],
+    constant uint& useDQS [[buffer(4)]],
+    device PreSkinnedVertex* outVertices [[buffer(5)]],
+    uint vid [[thread_position_in_grid]]
+) {
+    if (vid >= vertexCount) return;
+
+    AttributeVertexGPU attr = attributes[vid];
+    float3 basePos = inputPositions[vid];
+    float3 baseNrm = float3(attr.normal);
+    uint4 joints = uint4(attr.joints);
+    float4 weights = attr.weights;
+
+    float4 skinnedPos;
+    float3 skinnedNrm;
+    vrm_skin(basePos, baseNrm, joints, weights, jointMatrices, useDQS != 0u, skinnedPos, skinnedNrm);
+
+    PreSkinnedVertex outV;
+    outV.position = packed_float3(skinnedPos.xyz);
+    outV.normal = packed_float3(skinnedNrm);
+    outVertices[vid] = outV;
+}
+
 struct DepthVertexInSkinned {
-    float3 position [[attribute(0)]];
-    uint4  joints   [[attribute(4)]];
-    float4 weights  [[attribute(5)]];
+    float3  position [[attribute(0)]];
+    ushort4 joints   [[attribute(4)]];
+    float4  weights  [[attribute(5)]];
 };
 
-// Skinned depth-prepass vertex shader: emits clip position only, reusing the
-// shared vrm_skin helper so the written Z matches skinned_mtoon_vertex exactly.
 vertex float4 skinned_mtoon_depth_vertex(DepthVertexInSkinned in [[stage_in]],
                                constant Uniforms& uniforms [[buffer(1)]],
-                               constant float4x4* jointMatrices [[buffer(25)]],
+                               device const float4x4* jointMatrices [[buffer(25)]],
                                device const float3* morphedPositions [[buffer(20)]],
                                constant uint& hasMorphed [[buffer(22)]],
                                device const uint8_t* firstPersonHiddenFlags [[buffer(26)]],
                                uint vertexID [[vertex_id]]) {
- float3 basePosition = (hasMorphed > 0) ? float3(morphedPositions[vertexID]) : in.position;
- float4 skinnedPosition;
- float3 skinnedNormal;
- vrm_skin(basePosition, float3(0.0, 0.0, 1.0), in.joints, in.weights,
-          jointMatrices, uniforms.useDualQuaternionSkinning > 0.5,
-          skinnedPosition, skinnedNormal);
- float4 worldPos = uniforms.modelMatrix * skinnedPosition;
- float4 clip = uniforms.projectionMatrix * (uniforms.viewMatrix * worldPos);
- uint8_t hideMask = (uniforms.cameraMode == 1u) ? 0x03u : 0x02u;
- if ((firstPersonHiddenFlags[vertexID] & hideMask) != 0u) {
-     clip = float4(0.0, 0.0, -2.0, 0.0); // w=0 → clipped
- }
- return clip;
+    float4 skinnedPosition;
+    if (hasMorphed == 2u) {
+        PreSkinnedVertex pv = ((device const PreSkinnedVertex*)morphedPositions)[vertexID];
+        skinnedPosition = float4(float3(pv.position), 1.0);
+    } else {
+        float3 basePosition = (hasMorphed > 0u) ? float3(morphedPositions[vertexID]) : in.position;
+        float3 skinnedNormal;
+        vrm_skin(basePosition, float3(0.0, 0.0, 1.0), uint4(in.joints), in.weights,
+                 jointMatrices, uniforms.useDualQuaternionSkinning > 0.5,
+                 skinnedPosition, skinnedNormal);
+    }
+    float4 worldPos = uniforms.modelMatrix * skinnedPosition;
+    float4 clip = uniforms.projectionMatrix * (uniforms.viewMatrix * worldPos);
+    uint8_t hideMask = (uniforms.cameraMode == 1u) ? 0x03u : 0x02u;
+    if ((firstPersonHiddenFlags[vertexID] & hideMask) != 0u) {
+        clip = float4(0.0, 0.0, -2.0, 0.0);
+    }
+    return clip;
 }
 
-// Skinned vertex shader with MToon support
 vertex VertexOut skinned_mtoon_vertex(VertexIn in [[stage_in]],
                                constant Uniforms& uniforms [[buffer(1)]],
                                constant MToonMaterial& material [[buffer(8)]],
-                               constant float4x4* jointMatrices [[buffer(25)]],
+                               device const float4x4* jointMatrices [[buffer(25)]],
                                device const float3* morphedPositions [[buffer(20)]],
                                constant uint& hasMorphed [[buffer(22)]],
                                device const uint8_t* firstPersonHiddenFlags [[buffer(26)]],
@@ -224,136 +230,94 @@ vertex VertexOut skinned_mtoon_vertex(VertexIn in [[stage_in]],
                                sampler outlineWidthSampler [[sampler(0)]],
                                uint vertexID [[vertex_id]],
                                uint instanceId [[instance_id]]) {
- VertexOut out;
- out.instanceId = instanceId;
+    VertexOut out;
+    out.instanceId = instanceId;
 
- // Use morphed positions if available, otherwise use original
- float3 basePosition;
- if (hasMorphed > 0) {
- // Positions from compute shader output (after morph target application)
- basePosition = float3(morphedPositions[vertexID]);
- } else {
- // No morphs - use original position
- basePosition = in.position;
- }
+    float4 skinnedPosition;
+    float3 skinnedNormal;
+    if (hasMorphed == 2u) {
+        PreSkinnedVertex pv = ((device const PreSkinnedVertex*)morphedPositions)[vertexID];
+        skinnedPosition = float4(float3(pv.position), 1.0);
+        skinnedNormal = float3(pv.normal);
+    } else {
+        float3 basePosition = (hasMorphed > 0u) ? float3(morphedPositions[vertexID]) : in.position;
+        vrm_skin(basePosition, in.normal, uint4(in.joints), in.weights,
+                 jointMatrices, uniforms.useDualQuaternionSkinning > 0.5,
+                 skinnedPosition, skinnedNormal);
+    }
 
- // Skinning (morph already applied above): shared with the depth prepass so the
- // written clip Z is identical between the two passes.
- float4 skinnedPosition;
- float3 skinnedNormal;
- vrm_skin(basePosition, in.normal, in.joints, in.weights,
-          jointMatrices, uniforms.useDualQuaternionSkinning > 0.5,
-          skinnedPosition, skinnedNormal);
+    float4 worldPos = uniforms.modelMatrix * skinnedPosition;
+    out.worldPosition = worldPos.xyz;
+    out.worldNormal = normalize((uniforms.normalMatrix * float4(skinnedNormal, 0.0)).xyz);
 
- // Transform to world space
- float4 worldPos = uniforms.modelMatrix * skinnedPosition;
- out.worldPosition = worldPos.xyz;
+    float4 viewPosition = uniforms.viewMatrix * worldPos;
+    out.position = uniforms.projectionMatrix * viewPosition;
 
- // Transform normal to world space
- out.worldNormal = normalize((uniforms.normalMatrix * float4(skinnedNormal, 0.0)).xyz);
+    if (needsViewDirection(material, uniforms)) {
+        float3 cameraWorldPos = resolveCameraWorldPosition(uniforms);
+        out.viewDirection = float3(normalize(cameraWorldPos - out.worldPosition));
+    } else {
+        out.viewDirection = float3(0.0, 0.0, 1.0);
+    }
 
- // Transform to clip space
- float4 viewPosition = uniforms.viewMatrix * worldPos;
- out.position = uniforms.projectionMatrix * viewPosition;
+    if (needsViewNormal(material, uniforms)) {
+        out.viewNormal = float3(normalize((uniforms.viewMatrix * float4(out.worldNormal, 0.0)).xyz));
+    } else {
+        out.viewNormal = float3(0.0, 0.0, 1.0);
+    }
 
- if (needsViewDirection(material, uniforms)) {
- // Calculate view direction (from vertex to camera)
- // Extract camera world position from view matrix: cameraPos = -R^T * translation
- float3x3 viewRotation = float3x3(uniforms.viewMatrix[0].xyz,
-                                   uniforms.viewMatrix[1].xyz,
-                                   uniforms.viewMatrix[2].xyz);
- float3 cameraWorldPos = -(transpose(viewRotation) * uniforms.viewMatrix[3].xyz);
- out.viewDirection = normalize(cameraWorldPos - out.worldPosition);
- } else {
- out.viewDirection = float3(0.0, 0.0, 1.0);
- }
+    out.texCoord = in.texCoord;
+    out.color = in.color;
 
- if (needsViewNormal(material, uniforms)) {
- // Calculate view-space normal for MatCap/rim
- out.viewNormal = normalize((uniforms.viewMatrix * float4(out.worldNormal, 0.0)).xyz);
- } else {
- out.viewNormal = float3(0.0, 0.0, 1.0);
- }
+    if (instanceId == 1u) {
+        applyMToonOutlineExtrusion(out.worldPosition, out.position, out.worldNormal,
+                                   out.texCoord, uniforms, material,
+                                   outlineWidthMultiplyTexture, uvAnimationMaskTexture, outlineWidthSampler,
+                                   material.hasOutlineWidthMultiplyTexture > 0);
+    }
 
- // Pass through texture coordinates and vertex color
- out.texCoord = in.texCoord;
- out.color = in.color;
+    uint8_t hideMask = (uniforms.cameraMode == 1u) ? 0x03u : 0x02u;
+    if ((firstPersonHiddenFlags[vertexID] & hideMask) != 0u) {
+        out.position = float4(0.0, 0.0, -2.0, 0.0);
+    }
 
- if (instanceId == 1u) {
- applyMToonOutlineExtrusion(out.worldPosition, out.position, out.worldNormal,
-                            out.texCoord, uniforms, material,
-                            outlineWidthMultiplyTexture, uvAnimationMaskTexture, outlineWidthSampler,
-                            material.hasOutlineWidthMultiplyTexture > 0);
- }
-
- // First-person head-bone culling (bit 0) and composable body masking (bit 1):
- // degenerate the position so the triangle is clipped. Runs AFTER the hull
- // extrusion because the world-coordinates branch recomputes clipPos from worldPos.
- uint8_t hideMask = (uniforms.cameraMode == 1u) ? 0x03u : 0x02u;
- if ((firstPersonHiddenFlags[vertexID] & hideMask) != 0u) {
-     out.position = float4(0.0, 0.0, -2.0, 0.0); // w=0 → clipped by homogeneous divide
- }
-
- return out;
+    return out;
 }
 
-// Simplified skinned vertex shader for debugging
 vertex VertexOut skinned_vertex(VertexIn in [[stage_in]],
                          constant Uniforms& uniforms [[buffer(1)]],
-                         constant float4x4* jointMatrices [[buffer(25)]],
+                         device const float4x4* jointMatrices [[buffer(25)]],
                          [[maybe_unused]] uint vertexID [[vertex_id]]) {
- VertexOut out;
- out.instanceId = 0;
+    VertexOut out;
+    out.instanceId = 0;
 
- // Skinning through the shared helper, like every other skinned entry point,
- // so this debug shader cannot drift from the path it is used to inspect.
- float4 skinnedPosition;
- float3 skinnedNormal;
- vrm_skin(in.position, in.normal, in.joints, in.weights,
-          jointMatrices, uniforms.useDualQuaternionSkinning > 0.5,
-          skinnedPosition, skinnedNormal);
+    float4 skinnedPosition;
+    float3 skinnedNormal;
+    vrm_skin(in.position, in.normal, uint4(in.joints), in.weights,
+             jointMatrices, uniforms.useDualQuaternionSkinning > 0.5,
+             skinnedPosition, skinnedNormal);
 
- // Transform to world space
- float4 worldPos = uniforms.modelMatrix * skinnedPosition;
- out.worldPosition = worldPos.xyz;
+    float4 worldPos = uniforms.modelMatrix * skinnedPosition;
+    out.worldPosition = worldPos.xyz;
+    out.worldNormal = normalize((uniforms.normalMatrix * float4(skinnedNormal, 0.0)).xyz);
 
- // Transform normal to world space
- out.worldNormal = normalize((uniforms.normalMatrix * float4(skinnedNormal, 0.0)).xyz);
+    float4 viewPosition = uniforms.viewMatrix * worldPos;
+    out.position = uniforms.projectionMatrix * viewPosition;
 
- // Transform to clip space
- float4 viewPosition = uniforms.viewMatrix * worldPos;
- out.position = uniforms.projectionMatrix * viewPosition;
+    float3 cameraWorldPos = resolveCameraWorldPosition(uniforms);
+    out.viewDirection = float3(normalize(cameraWorldPos - out.worldPosition));
+    out.viewNormal = float3(normalize((uniforms.viewMatrix * float4(out.worldNormal, 0.0)).xyz));
 
- // Calculate view direction - extract camera world position from view matrix
- float3x3 viewRotation = float3x3(uniforms.viewMatrix[0].xyz,
-                                   uniforms.viewMatrix[1].xyz,
-                                   uniforms.viewMatrix[2].xyz);
- float3 cameraWorldPos = -(transpose(viewRotation) * uniforms.viewMatrix[3].xyz);
- out.viewDirection = normalize(cameraWorldPos - out.worldPosition);
+    out.texCoord = in.texCoord;
+    out.color = in.color;
 
- // Calculate view-space normal for MatCap
- out.viewNormal = normalize((uniforms.viewMatrix * float4(out.worldNormal, 0.0)).xyz);
-
- // Pass through texture coordinates and vertex color
- out.texCoord = in.texCoord;
- out.color = in.color;
-
- return out;
+    return out;
 }
 
-// Skinned MToon outline vertex shader (inverted hull technique).
-//
-// Takes the same per-vertex inputs as the body shader (morphed positions,
-// first-person hidden flags, outline width multiply texture) and runs the same
-// two shared helpers — `vrm_skin` for the skinning and
-// `applyMToonOutlineExtrusion` for the hull — so a hull drawn by the dedicated
-// pass tracks the surface the body draw produced. This pass is what
-// double-sided materials use (`MToonOutlineDraw.shouldMerge` rejects them), and
-// face/eye items are force-double-sided, so it is the path faces take.
 vertex VertexOut skinned_mtoon_outline_vertex(VertexIn in [[stage_in]],
                                               constant Uniforms& uniforms [[buffer(1)]],
                                               constant MToonMaterial& material [[buffer(8)]],
-                                              constant float4x4* jointMatrices [[buffer(25)]],
+                                              device const float4x4* jointMatrices [[buffer(25)]],
                                               device const float3* morphedPositions [[buffer(20)]],
                                               constant uint& hasMorphed [[buffer(22)]],
                                               device const uint8_t* firstPersonHiddenFlags [[buffer(26)]],
@@ -361,53 +325,44 @@ vertex VertexOut skinned_mtoon_outline_vertex(VertexIn in [[stage_in]],
                                               texture2d<float> uvAnimationMaskTexture [[texture(1)]],
                                               sampler outlineWidthSampler [[sampler(0)]],
                                               uint vertexID [[vertex_id]]) {
- VertexOut out;
- out.instanceId = 0;
+    VertexOut out;
+    out.instanceId = 0;
 
- // Morph before skinning, exactly as the body shader does; otherwise the hull
- // sits at the rest silhouette while an expression moves the surface.
- float3 basePosition = (hasMorphed > 0) ? float3(morphedPositions[vertexID]) : in.position;
+    float4 skinnedPosition;
+    float3 skinnedNormal;
+    if (hasMorphed == 2u) {
+        PreSkinnedVertex pv = ((device const PreSkinnedVertex*)morphedPositions)[vertexID];
+        skinnedPosition = float4(float3(pv.position), 1.0);
+        skinnedNormal = float3(pv.normal);
+    } else {
+        float3 basePosition = (hasMorphed > 0u) ? float3(morphedPositions[vertexID]) : in.position;
+        vrm_skin(basePosition, in.normal, uint4(in.joints), in.weights,
+                 jointMatrices, uniforms.useDualQuaternionSkinning > 0.5,
+                 skinnedPosition, skinnedNormal);
+    }
 
- // Skin the outline hull with the SAME path as the body (#197) via the
- // shared vrm_skin helper, so the inverted-hull outline tracks the
- // DQS-skinned surface instead of an LBS one.
- float4 skinnedPosition;
- float3 skinnedNormal;
- vrm_skin(basePosition, in.normal, in.joints, in.weights,
-          jointMatrices, uniforms.useDualQuaternionSkinning > 0.5,
-          skinnedPosition, skinnedNormal);
+    float4 worldPos = uniforms.modelMatrix * skinnedPosition;
+    float3 worldNormal = normalize((uniforms.normalMatrix * float4(skinnedNormal, 0.0)).xyz);
+    float3 cameraWorldPos = resolveCameraWorldPosition(uniforms);
 
- // Transform to world space
- float4 worldPos = uniforms.modelMatrix * skinnedPosition;
- float3 worldNormal = normalize((uniforms.normalMatrix * float4(skinnedNormal, 0.0)).xyz);
+    out.worldPosition = worldPos.xyz;
+    out.worldNormal = worldNormal;
+    out.position = uniforms.projectionMatrix * (uniforms.viewMatrix * worldPos);
+    out.texCoord = in.texCoord;
+    out.color = in.color;
 
- float3x3 viewRotation = float3x3(uniforms.viewMatrix[0].xyz,
-                                   uniforms.viewMatrix[1].xyz,
-                                   uniforms.viewMatrix[2].xyz);
- float3 cameraWorldPos = -(transpose(viewRotation) * uniforms.viewMatrix[3].xyz);
+    applyMToonOutlineExtrusion(out.worldPosition, out.position, out.worldNormal,
+                               out.texCoord, uniforms, material,
+                               outlineWidthMultiplyTexture, uvAnimationMaskTexture, outlineWidthSampler,
+                               material.hasOutlineWidthMultiplyTexture > 0);
 
- out.worldPosition = worldPos.xyz;
- out.worldNormal = worldNormal;
- out.position = uniforms.projectionMatrix * (uniforms.viewMatrix * worldPos);
- out.texCoord = in.texCoord;
- out.color = in.color;
+    out.viewDirection = float3(normalize(cameraWorldPos - out.worldPosition));
+    out.viewNormal = float3(normalize((uniforms.viewMatrix * float4(out.worldNormal, 0.0)).xyz));
 
- // Shared with the merged hull in `skinned_mtoon_vertex`, so both hull paths
- // extrude identically and both honour outlineWidthMultiplyTexture (VMK#289).
- applyMToonOutlineExtrusion(out.worldPosition, out.position, out.worldNormal,
-                            out.texCoord, uniforms, material,
-                            outlineWidthMultiplyTexture, uvAnimationMaskTexture, outlineWidthSampler,
-                            material.hasOutlineWidthMultiplyTexture > 0);
+    uint8_t hideMask = (uniforms.cameraMode == 1u) ? 0x03u : 0x02u;
+    if ((firstPersonHiddenFlags[vertexID] & hideMask) != 0u) {
+        out.position = float4(0.0, 0.0, -2.0, 0.0);
+    }
 
- out.viewDirection = normalize(cameraWorldPos - out.worldPosition);
- out.viewNormal = normalize((uniforms.viewMatrix * float4(out.worldNormal, 0.0)).xyz);
-
- // First-person head-bone culling (bit 0) and composable body masking (bit 1),
- // after extrusion because the world-coordinates branch rebuilds clipPos.
- uint8_t hideMask = (uniforms.cameraMode == 1u) ? 0x03u : 0x02u;
- if ((firstPersonHiddenFlags[vertexID] & hideMask) != 0u) {
-     out.position = float4(0.0, 0.0, -2.0, 0.0); // w=0 → clipped by homogeneous divide
- }
-
- return out;
+    return out;
 }

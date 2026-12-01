@@ -185,6 +185,19 @@ public struct RendererConfig: Sendable {
     /// non-uniform scale).
     public var dualQuaternionSkinning: Bool = false
 
+    /// Opt-in compute pre-skinning. When `true`, each frame skins every skinned
+    /// vertex (with morphs applied) once in a compute pass, and the depth prepass,
+    /// color pass, outlines and stereo views read the result instead of skinning in
+    /// their vertex stages. Default `false`: skinning stays in the vertex stage.
+    ///
+    /// Measure before enabling. On an A18 Pro (iPhone 16 Pro Max) it added ~1.6 ms of
+    /// GPU time for four avatars, because vertex-stage skinning on a tile-based GPU
+    /// overlaps fragment work that a separate compute pass cannot; it is most likely
+    /// to pay off when many passes or views re-skin the same vertices. Results can
+    /// differ from vertex-stage skinning by a few silhouette pixels (floating-point
+    /// contraction differs between the compute and vertex compilers).
+    public var enableComputePreSkinning: Bool = false
+
     /// Opt-in on-disk pipeline persistence. When `true`, ``VRMRenderer``
     /// persists its compiled pipeline states to an `MTLBinaryArchive` and
     /// reloads them on the next launch, eliminating cold first-launch pipeline
@@ -296,6 +309,7 @@ public struct RendererConfig: Sendable {
         alphaToCoverageForMASK: Bool = false,
         synchronousSpringBone: Bool = false,
         dualQuaternionSkinning: Bool = false,
+        enableComputePreSkinning: Bool = false,
         enablePipelineArchive: Bool = false,
         pipelineArchiveDirectory: URL? = nil,
         enableMToonFunctionConstants: Bool = true,
@@ -325,6 +339,7 @@ public struct RendererConfig: Sendable {
         self.alphaToCoverageForMASK = alphaToCoverageForMASK
         self.synchronousSpringBone = synchronousSpringBone
         self.dualQuaternionSkinning = dualQuaternionSkinning
+        self.enableComputePreSkinning = enableComputePreSkinning
         self.enablePipelineArchive = enablePipelineArchive
         self.pipelineArchiveDirectory = pipelineArchiveDirectory
         self.enableMToonFunctionConstants = enableMToonFunctionConstants

@@ -70,6 +70,7 @@ let package = Package(
                 "Shaders/SpringBoneCollision.metal",
                 "Shaders/SpringBoneKinematic.metal",
                 "Shaders/SpringBoneCenterDelta.metal",
+                "Shaders/SpringBoneTypes.h",
                 "Shaders/DebugShaders.metal",
                 "Shaders/MToonShader.metal",
                 "Shaders/SkinnedShader.metal",

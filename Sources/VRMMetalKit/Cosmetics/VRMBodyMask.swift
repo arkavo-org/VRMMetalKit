@@ -134,13 +134,17 @@ extension VRMModel {
             }
 
             let skin = skins[skinIndex]
-            var targetJointIndices = Set<UInt32>()
+            let jointCount = skin.joints.count
+            guard jointCount > 0 else { continue }
+            var isTargetJoint = ContiguousArray<Bool>(repeating: false, count: jointCount)
+            var hasAnyTargetJoint = false
             for (jointIdx, jointNode) in skin.joints.enumerated() {
                 if targetNodeIndices.contains(jointNode.index) {
-                    targetJointIndices.insert(UInt32(jointIdx))
+                    isTargetJoint[jointIdx] = true
+                    hasAnyTargetJoint = true
                 }
             }
-            guard !targetJointIndices.isEmpty else { continue }
+            guard hasAnyTargetJoint else { continue }
 
             for primitive in mesh.primitives {
                 guard primitive.hasJoints && primitive.hasWeights,
@@ -159,13 +163,14 @@ extension VRMModel {
                         capacity: primitive.vertexCount
                     )
                     for i in 0..<primitive.vertexCount {
-                        let j = attrs[i].joints
+                        let j = attrs[i].jointIndices
                         let w = attrs[i].weights
                         var totalWeight: Float = 0
-                        if targetJointIndices.contains(j.x) { totalWeight += w.x }
-                        if targetJointIndices.contains(j.y) { totalWeight += w.y }
-                        if targetJointIndices.contains(j.z) { totalWeight += w.z }
-                        if targetJointIndices.contains(j.w) { totalWeight += w.w }
+                        let jx = Int(j.x), jy = Int(j.y), jz = Int(j.z), jw = Int(j.w)
+                        if jx < jointCount && isTargetJoint[jx] { totalWeight += w.x }
+                        if jy < jointCount && isTargetJoint[jy] { totalWeight += w.y }
+                        if jz < jointCount && isTargetJoint[jz] { totalWeight += w.z }
+                        if jw < jointCount && isTargetJoint[jw] { totalWeight += w.w }
                         if totalWeight >= weightThreshold {
                             flags[i] = 1
                             anyHidden = true
@@ -180,10 +185,11 @@ extension VRMModel {
                         let j = verts[i].joints
                         let w = verts[i].weights
                         var totalWeight: Float = 0
-                        if targetJointIndices.contains(j.x) { totalWeight += w.x }
-                        if targetJointIndices.contains(j.y) { totalWeight += w.y }
-                        if targetJointIndices.contains(j.z) { totalWeight += w.z }
-                        if targetJointIndices.contains(j.w) { totalWeight += w.w }
+                        let jx = Int(j.x), jy = Int(j.y), jz = Int(j.z), jw = Int(j.w)
+                        if jx < jointCount && isTargetJoint[jx] { totalWeight += w.x }
+                        if jy < jointCount && isTargetJoint[jy] { totalWeight += w.y }
+                        if jz < jointCount && isTargetJoint[jz] { totalWeight += w.z }
+                        if jw < jointCount && isTargetJoint[jw] { totalWeight += w.w }
                         if totalWeight >= weightThreshold {
                             flags[i] = 1
                             anyHidden = true

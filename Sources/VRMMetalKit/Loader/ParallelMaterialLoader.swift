@@ -104,8 +104,10 @@ public final class ParallelMaterialLoader: @unchecked Sendable {
                 if let material {
                     results[index] = material
                 }
-                await MainActor.run {
-                    progressCallback?(loaded, totalCount)
+                if let progressCallback {
+                    await MainActor.run {
+                        progressCallback(loaded, totalCount)
+                    }
                 }
             }
         }

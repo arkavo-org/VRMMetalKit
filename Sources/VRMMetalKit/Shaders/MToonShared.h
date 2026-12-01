@@ -156,11 +156,11 @@ struct MToonMaterial {
  float ssaoStrength;                        // 4 bytes; 0 = no crease AO
  int hasFinishMapTexture;                   // 4 bytes; non-zero = per-pixel finish map at texture(9)
 
- // Block 16: 16 bytes - Outline minimum-width guard band
+ // Block 16: 16 bytes - Outline minimum-width guard band + precomputed baseColor cos/sin
  float outlineMinPixels;                    // 4 bytes; 0 = authored width only
- float _extensionPad1;                      // 4 bytes padding
- float _extensionPad2;                      // 4 bytes padding
- float _extensionPad3;                      // 4 bytes padding
+ float baseColorCos;                        // 4 bytes: precomputed cos(textureTransformRotation)
+ float baseColorSin;                        // 4 bytes: precomputed sin(textureTransformRotation)
+ float baseColorTrigValid;                  // 4 bytes: >0.5 when baseColorCos/Sin are populated
  // Blocks 17-34: KHR_texture_transform of every texture except baseColor
  // (blocks 13-14), as two affine rows applied by `applyUvRows`:
  // uv' = (dot(row0.xyz, (u, v, 1)), dot(row1.xyz, (u, v, 1))). w is unused.
@@ -199,8 +199,15 @@ struct VertexOut {
  float4 color;
  float3 viewDirection;
  float3 viewNormal; // For MatCap sampling
- uint instanceId;   // 0 = shaded surface, 1 = inverted-hull outline
+ uint instanceId [[flat]];   // 0 = shaded surface, 1 = inverted-hull outline
 };
+
+static inline float3 resolveCameraWorldPosition(constant Uniforms& uniforms) {
+ float3x3 viewRotation = float3x3(uniforms.viewMatrix[0].xyz,
+                                  uniforms.viewMatrix[1].xyz,
+                                  uniforms.viewMatrix[2].xyz);
+ return -(transpose(viewRotation) * uniforms.viewMatrix[3].xyz);
+}
 
 // Keep in sync with `effectiveHasParametricRim` in MToonShader.metal and
 // `MToonFunctionConstantKey.hasParametricRim` in MToonShader.swift.

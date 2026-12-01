@@ -68,6 +68,12 @@ final class EncoderStateCache {
         }
     }
 
+    func invalidateFragmentBuffer(index: Int) {
+        if index >= 0 && index < fragmentBuffers.count {
+            fragmentBuffers[index] = nil
+        }
+    }
+
     func setVertexTexture(_ encoder: MTLRenderCommandEncoder, _ texture: MTLTexture?, index: Int) {
         guard index >= 0 && index < vertexTextures.count else {
             encoder.setVertexTexture(texture, index: index)
