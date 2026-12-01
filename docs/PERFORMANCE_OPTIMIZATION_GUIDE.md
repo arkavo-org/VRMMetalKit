@@ -509,6 +509,57 @@ let metrics = renderer.getPerformanceMetrics()  // fps, p50/p95/p99 frame time,
   `make bench-visionos` runs the stereo reverse-Z compositor bench
   (preferred vs host submit).
 
+## Crowds
+
+For many avatars of one VRM, load it once as a `VRMAsset`, make one `VRMInstance` per
+avatar, and draw them with `VRMCrowdRenderer`. Instances share textures and mesh
+buffers; the crowd renderer skips avatars outside the view before any compute work and
+draws the rest in one pass with `VRMRenderer.drawComposite`.
+
+```swift
+let asset = try await VRMAsset.load(from: url, device: device)
+var avatars: [VRMCrowdRenderer.Avatar] = []
+for i in 0..<64 {
+    let instance = try asset.makeInstance()
+    let renderer = VRMRenderer(device: device, config: config)
+    renderer.loadModel(instance.runtimeModel)
+    renderer.viewMatrix = view * placement(i)      // or move root nodes
+    renderer.projectionMatrix = projection
+    let player = AnimationPlayer()
+    player.load(clip)
+    player.play()
+    avatars.append(.init(renderer: renderer, player: player))
+}
+let crowd = VRMCrowdRenderer(avatars: avatars, policy: .balanced)
+
+// Per frame (pass descriptor configured by the host: clear, store or resolve):
+crowd.draw(deltaTime: 1.0 / 60, to: color, depth: depth,
+           commandBuffer: commandBuffer, renderPassDescriptor: pass)
+```
+
+`Policy.full` updates every visible avatar every frame; its output is identical to
+`drawComposite`. `Policy.balanced` keeps the eight nearest at full quality. The rest sample
+animation at 30 Hz (playback speed is preserved), step physics with each sample at low
+quality, and freeze expression morphs. Mark avatars that drive gameplay or contacts with
+`alwaysUpdate`, and change priorities at runtime with `updateAvatar(at:alwaysUpdate:springBoneQuality:)`.
+
+What the budget saves depends on where the frame time goes. Measured with
+AvatarSample_U, `Walk.vrma`, SpringBone at ultra quality, 1024×1024:
+
+| Device | Avatars | Policy | Frame (median) | GPU (median) | Memory |
+|---|---:|---|---:|---:|---:|
+| M4 Max (`make bench-crowd`) | 64 | full | 10.7 ms | 4.6 ms | 305 MiB Metal |
+| | 64 | balanced | 8.6 ms | 2.4 ms | 301 MiB Metal |
+| iPhone 16 Pro Max (A18 Pro) | 32 | full | 15.0 ms | 7.8 ms | 482 MiB peak |
+| | 32 | balanced | 14.8 ms | 7.9 ms | 473 MiB peak |
+
+On the Mac, physics for 64 ultra-quality avatars dominates the GPU, so the budget halves
+GPU time. On the A18 Pro, drawing 32 avatars dominates and the budget saves only about
+6% of CPU time; lower the resolution, outline width or avatar count there instead.
+Measure your own scene with `VRMBenchmark --mode crowd` (`--crowd-policy`,
+`--crowd-load instance|separate`, `--frames-in-flight`); baselines are only compared
+against runs with the same crowd workload.
+
 ## Performance Targets
 
 | Model Size | Textures | Meshes | Target Time | Required Optimizations |

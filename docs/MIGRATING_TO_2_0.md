@@ -117,6 +117,8 @@ engine.encodeFrame(instances: dancers, to: colorTexture, depth: depthTexture,
 
 What an instance costs: its own nodes, skins, materials and controllers, plus one `VRMRenderer` with per-frame joint palettes, morph outputs and SpringBone buffers (and, with `enableComputePreSkinning`, about 1.4–2.4 MiB of pre-skinned vertices for VRoid-sized avatars). What it saves: the textures and mesh buffers, which dominate an avatar's memory (see [Performance](#performance)).
 
+For larger crowds, `VRMCrowdRenderer` adds offscreen culling and a full-quality budget over the same single pass; see the crowd section of the performance optimization guide.
+
 Treat the asset as read-only once instances exist: an edit to it (for example `VRMPrimitive.sanitizeJoints`, or editing the template model) is seen by every instance that shares the edited buffer. For stereo (visionOS) rendering of a single avatar, use `engine.renderer(for: instance).encodeCompositorViews(commandBuffer:views:)`. Multi-avatar stereo is not part of 2.0.
 
 ## Materials and MToon
