@@ -48,6 +48,31 @@ final class SimulationAdvanceTests: XCTestCase {
         }
     }
 
+    func testAdvanceSimulationMatchesOffscreenDrawsOnTheAsynchronousSpringPath() throws {
+        let drawn = try makeChainModel()
+        let stepped = try makeChainModel()
+        let drawRenderer = makeRenderer(model: drawn, config: RendererConfig())
+        let stepRenderer = makeRenderer(model: stepped, config: RendererConfig())
+        let bind = springPositions(drawn)
+        let targets = try makeTargets()
+
+        for _ in 0..<Self.stepCount {
+            try draw(drawRenderer, targets: targets)
+            try advance(stepRenderer)
+        }
+
+        let drawnPositions = springPositions(drawn)
+        let steppedPositions = springPositions(stepped)
+        let tip = try XCTUnwrap(drawnPositions.indices.last)
+        XCTAssertLessThan(drawnPositions[tip].y, bind[tip].y - 0.01,
+            "The chain did not fall under drawOffscreen, so the comparison below is vacuous")
+        XCTAssertEqual(drawnPositions.count, steppedPositions.count)
+        for (index, (a, b)) in zip(drawnPositions, steppedPositions).enumerated() {
+            XCTAssertLessThan(simd_distance(a, b), 1e-4,
+                "Joint \(index): drawOffscreen simulated it to \(a), advanceSimulation to \(b)")
+        }
+    }
+
     func testAdvanceSimulationAdvancesUVAnimationTimeByTheSimulationStep() throws {
         let renderer = makeRenderer(model: try makeChainModel())
 
@@ -123,6 +148,14 @@ final class SimulationAdvanceTests: XCTestCase {
         let colour: MTLTexture
         let depth: MTLTexture
         let descriptor: MTLRenderPassDescriptor
+    }
+
+    /// Simulated joint positions read from the GPU-side spring state, which does
+    /// not depend on when the asynchronous readback reaches the model's nodes.
+    private func springPositions(_ model: VRMModel) -> [SIMD3<Float>] {
+        guard let buffers = model.springBoneBuffers, let current = buffers.bonePosCurr else { return [] }
+        let pointer = current.contents().bindMemory(to: SIMD3<Float>.self, capacity: buffers.numBones)
+        return Array(UnsafeBufferPointer(start: pointer, count: buffers.numBones))
     }
 
     private func reportedMissingDrawCalls(_ renderer: VRMRenderer) -> Bool {

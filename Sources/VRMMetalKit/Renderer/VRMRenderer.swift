@@ -2238,9 +2238,9 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
     /// Runs everything a draw does before it renders: node transforms, expression
     /// weights, spring bones, look-at, morph and skinning compute, and the
     /// ``uvAnimationTime`` advance, using the same timestep rule (``simulationDeltaTime``
-    /// when set). A sequence of these calls followed by a draw therefore renders the
-    /// same frame as the same number of draws. Use it to step an offline simulation
-    /// between the frames you capture.
+    /// when set). N of these calls followed by a draw therefore render the frame the
+    /// last of N + 1 draws would. Use it to step an offline simulation between the
+    /// frames you capture.
     ///
     /// - Parameter commandBuffer: Receives the frame's compute work. Commit it: the
     ///   frame holds one of the renderer's in-flight slots until the buffer completes,

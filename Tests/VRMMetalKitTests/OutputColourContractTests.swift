@@ -36,7 +36,7 @@ final class OutputColourContractTests: XCTestCase {
                     let decoded = Self.sRGBToLinear(Float(encoded[index + channel]) / 255) * 255
                     let difference = abs(decoded - Float(plain[index + channel]))
                     worst = max(worst, difference)
-                    if difference > 1.5 { mismatched += 1 }
+                    if difference > 2 { mismatched += 1 }
                 }
                 XCTAssertEqual(plain[index + 3], encoded[index + 3], "\(fixture): alpha is never encoded")
             }

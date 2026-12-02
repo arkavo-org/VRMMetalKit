@@ -113,9 +113,9 @@ public struct RendererConfig: Sendable {
     /// render pass handed to the renderer must use it.
     ///
     /// ## Output colour
-    /// The renderer shades in linear light and writes the result as is: it applies
-    /// no transfer function and does not branch on this format. What the attachment
-    /// holds therefore depends only on the format.
+    /// The values the renderer writes do not depend on this format: it shades in
+    /// linear light, applies no transfer function of its own, and never branches on
+    /// the format's colour space. What the attachment holds is decided by the format.
     /// - **`_srgb` formats** (`.bgra8Unorm_srgb`, `.rgba8Unorm_srgb`): Metal encodes
     ///   on write, so the stored bytes are sRGB-encoded. Metal also treats the pass's
     ///   `clearColor` as linear and encodes it; convert an sRGB-specified background
