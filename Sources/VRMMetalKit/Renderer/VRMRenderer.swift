@@ -1959,6 +1959,37 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
         encoderStateCache.setDepthBias(encoder, bias * sign, slopeScale: slopeScale * sign, clamp: clamp * sign)
     }
 
+    /// Resolves the standard-Z depth bias triple `(bias, slopeScale, clamp)` used
+    /// by the color pass for `item`.
+    ///
+    /// Shared across the opaque depth prepass, main color pass, merged outline
+    /// hull, and dedicated MToon outline pass so:
+    /// - prepass depth matches the opaque main pass (`.lessEqual` does not reject
+    ///   sloped opaque fragments), and
+    /// - an outline pass (`cullMode = .front`) cannot jump in front of its own
+    ///   slope-biased color pass at grazing angles (e.g. thin double-walled cloth
+    ///   with an inward-wound lining a few millimetres behind the outer shell).
+    private func depthBiasParameters(for item: RenderItem) -> (bias: Float, slopeScale: Float, clamp: Float) {
+        if let faceCategory = item.faceCategory {
+            switch faceCategory {
+            case "body":
+                return (-0.1, 4.0, 1.0)
+            case "clothing", "faceOverlay", "eyebrow", "eyeline", "eye", "highlight", "transparentZWrite":
+                let bias = depthBiasCalculator.depthBias(for: item.materialName, isOverlay: true)
+                return (bias, depthBiasCalculator.slopeScale, depthBiasCalculator.clamp)
+            case "skin":
+                let isOverlay = item.materialNameLower.contains("mouth") || item.materialNameLower.contains("eyebrow")
+                let bias = depthBiasCalculator.depthBias(for: item.materialName, isOverlay: isOverlay)
+                return (bias, depthBiasCalculator.slopeScale, depthBiasCalculator.clamp)
+            default:
+                return (0.0, 0.0, 0.0)
+            }
+        } else {
+            let baseBias = depthBiasCalculator.depthBias(for: item.materialName, isOverlay: false)
+            return (baseBias, depthBiasCalculator.slopeScale, depthBiasCalculator.clamp)
+        }
+    }
+
     private enum DrawExecutionMode {
         case full(MTLRenderPassDescriptor)
         case computeOnly(UnsafeMutablePointer<MTLComputeCommandEncoder?>)
@@ -3824,6 +3855,7 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
             }
 
             let selectedCullMode = item.selectedCullMode
+            let colorDepthBias = depthBiasParameters(for: item)
 
             if let faceCategory = item.faceCategory {
                 switch faceCategory {
@@ -3831,14 +3863,13 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
                     encoderStateCache.setDepthStencilState(encoder, faceDepthState ?? opaqueDepthState)
                     encoderStateCache.setCullMode(encoder, selectedCullMode)
                     encoderStateCache.setFrontFacing(encoder, .counterClockwise)
-                    applyDepthBias(encoder, -0.1, slopeScale: 4.0, clamp: 1.0)
+                    applyDepthBias(encoder, colorDepthBias.bias, slopeScale: colorDepthBias.slopeScale, clamp: colorDepthBias.clamp)
 
                 case "clothing":
                     encoderStateCache.setDepthStencilState(encoder, faceDepthState ?? opaqueDepthState)
                     encoderStateCache.setCullMode(encoder, selectedCullMode)
                     encoderStateCache.setFrontFacing(encoder, .counterClockwise)
-                    let bias = depthBiasCalculator.depthBias(for: item.materialName, isOverlay: true)
-                    applyDepthBias(encoder, bias, slopeScale: depthBiasCalculator.slopeScale, clamp: depthBiasCalculator.clamp)
+                    applyDepthBias(encoder, colorDepthBias.bias, slopeScale: colorDepthBias.slopeScale, clamp: colorDepthBias.clamp)
 
                 case "skin":
                     let isOverlay = item.materialNameLower.contains("mouth") || item.materialNameLower.contains("eyebrow")
@@ -3849,22 +3880,19 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
                     }
                     encoderStateCache.setCullMode(encoder, selectedCullMode)
                     encoderStateCache.setFrontFacing(encoder, .counterClockwise)
-                    let bias = depthBiasCalculator.depthBias(for: item.materialName, isOverlay: isOverlay)
-                    applyDepthBias(encoder, bias, slopeScale: depthBiasCalculator.slopeScale, clamp: depthBiasCalculator.clamp)
+                    applyDepthBias(encoder, colorDepthBias.bias, slopeScale: colorDepthBias.slopeScale, clamp: colorDepthBias.clamp)
 
                 case "faceOverlay", "eyebrow", "eyeline", "eye":
                     encoderStateCache.setDepthStencilState(encoder, faceDepthState ?? opaqueDepthState)
                     encoderStateCache.setCullMode(encoder, selectedCullMode)
                     encoderStateCache.setFrontFacing(encoder, .counterClockwise)
-                    let bias = depthBiasCalculator.depthBias(for: item.materialName, isOverlay: true)
-                    applyDepthBias(encoder, bias, slopeScale: depthBiasCalculator.slopeScale, clamp: depthBiasCalculator.clamp)
+                    applyDepthBias(encoder, colorDepthBias.bias, slopeScale: colorDepthBias.slopeScale, clamp: colorDepthBias.clamp)
 
                 case "highlight":
                     encoderStateCache.setDepthStencilState(encoder, blendDepthState ?? opaqueDepthState)
                     encoderStateCache.setCullMode(encoder, selectedCullMode)
                     encoderStateCache.setFrontFacing(encoder, .counterClockwise)
-                    let bias = depthBiasCalculator.depthBias(for: item.materialName, isOverlay: true)
-                    applyDepthBias(encoder, bias, slopeScale: depthBiasCalculator.slopeScale, clamp: depthBiasCalculator.clamp)
+                    applyDepthBias(encoder, colorDepthBias.bias, slopeScale: colorDepthBias.slopeScale, clamp: colorDepthBias.clamp)
 
                 case "transparentZWrite":
                     let state: MTLDepthStencilState?
@@ -3877,37 +3905,35 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
                     encoderStateCache.setDepthStencilState(encoder, state ?? opaqueDepthState)
                     encoderStateCache.setCullMode(encoder, selectedCullMode)
                     encoderStateCache.setFrontFacing(encoder, .counterClockwise)
-                    let bias = depthBiasCalculator.depthBias(for: item.materialName, isOverlay: true)
-                    applyDepthBias(encoder, bias, slopeScale: depthBiasCalculator.slopeScale, clamp: depthBiasCalculator.clamp)
+                    applyDepthBias(encoder, colorDepthBias.bias, slopeScale: colorDepthBias.slopeScale, clamp: colorDepthBias.clamp)
 
                 default:
                     encoderStateCache.setDepthStencilState(encoder, opaqueDepthState)
                     encoderStateCache.setCullMode(encoder, selectedCullMode)
                     encoderStateCache.setFrontFacing(encoder, .counterClockwise)
+                    applyDepthBias(encoder, colorDepthBias.bias, slopeScale: colorDepthBias.slopeScale, clamp: colorDepthBias.clamp)
                 }
             } else {
-                let baseBias = depthBiasCalculator.depthBias(for: item.materialName, isOverlay: false)
-
                 switch materialAlphaMode {
                 case .opaque:
                     let opaqueState = (depthPrepassRan ? opaqueEqualDepthState : nil) ?? opaqueDepthState
                     encoderStateCache.setDepthStencilState(encoder, opaqueState)
                     encoderStateCache.setCullMode(encoder, selectedCullMode)
                     encoderStateCache.setFrontFacing(encoder, .counterClockwise)
-                    applyDepthBias(encoder, baseBias, slopeScale: depthBiasCalculator.slopeScale, clamp: depthBiasCalculator.clamp)
+                    applyDepthBias(encoder, colorDepthBias.bias, slopeScale: colorDepthBias.slopeScale, clamp: colorDepthBias.clamp)
 
                 case .mask:
                     encoderStateCache.setDepthStencilState(encoder, opaqueDepthState)
                     encoderStateCache.setCullMode(encoder, selectedCullMode)
                     encoderStateCache.setFrontFacing(encoder, .counterClockwise)
-                    applyDepthBias(encoder, baseBias, slopeScale: depthBiasCalculator.slopeScale, clamp: depthBiasCalculator.clamp)
+                    applyDepthBias(encoder, colorDepthBias.bias, slopeScale: colorDepthBias.slopeScale, clamp: colorDepthBias.clamp)
 
                 case .blend:
                     let writesDepth = drawMaterial?.isTransparentWithZWrite ?? false
                     let resolvedBlendState = (writesDepth ? blendZWriteDepthState : blendDepthState) ?? opaqueDepthState
                     encoderStateCache.setDepthStencilState(encoder, resolvedBlendState)
                     encoderStateCache.setCullMode(encoder, selectedCullMode)
-                    applyDepthBias(encoder, baseBias, slopeScale: depthBiasCalculator.slopeScale, clamp: depthBiasCalculator.clamp)
+                    applyDepthBias(encoder, colorDepthBias.bias, slopeScale: colorDepthBias.slopeScale, clamp: colorDepthBias.clamp)
                 }
             }
 
@@ -4316,6 +4342,7 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
                         indexBuffer: indexBuffer,
                         materialIndex: item.attachment == nil ? primitive.materialIndex : nil,
                         baseUniforms: mtoonUniforms,
+                        depthBias: colorDepthBias,
                         reusedOffset: resolveFreshMaterial ? -1 : item.frameHullMatOffset)
                     performanceTracker?.recordDrawCall(triangles: primitive.indexCount / 3, vertices: primitive.vertexCount)
                 }
@@ -4802,6 +4829,9 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
                 }
             }
 
+            let prepassBias = depthBiasParameters(for: item)
+            applyDepthBias(encoder, prepassBias.bias, slopeScale: prepassBias.slopeScale, clamp: prepassBias.clamp)
+
             encoder.drawIndexedPrimitives(
                 type: primitive.primitiveType,
                 indexCount: primitive.indexCount,
@@ -4854,9 +4884,10 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
     }
 
     /// Issues the inverted hull for a material whose outline is merged into its
-    /// color draw. The hull reuses the color draw's pipeline and every binding
-    /// it just made; only the material uniforms, the depth-stencil state, the
-    /// cull mode and the depth bias differ.
+    /// color draw. The hull reuses the color draw's pipeline, depth bias, and
+    /// bindings; only the material uniforms, depth-stencil state, and cull mode
+    /// differ. Keeping the color draw's depth bias prevents the hull from jumping
+    /// ahead of its own slope-biased surface at grazing angles.
     ///
     /// It is a separate draw rather than a second instance because Metal binds
     /// one depth-stencil state per draw: the hull must test `.lessEqual` and
@@ -4872,13 +4903,14 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
         indexBuffer: MTLBuffer,
         materialIndex: Int?,
         baseUniforms: MToonMaterialUniforms,
+        depthBias: (bias: Float, slopeScale: Float, clamp: Float),
         reusedOffset: Int = -1
     ) -> Int {
         guard let hullDepthState = blendDepthState ?? depthStencilStates[MToonOutlineDraw.hullDepthStateKey] else { return -1 }
 
         encoderStateCache.setDepthStencilState(encoder, hullDepthState)
         encoderStateCache.setCullMode(encoder, .front)
-        applyDepthBias(encoder, 0.0, slopeScale: 0.0, clamp: 0.0)
+        applyDepthBias(encoder, depthBias.bias, slopeScale: depthBias.slopeScale, clamp: depthBias.clamp)
 
         var hullUniforms = baseUniforms
         if reusedOffset < 0 {
@@ -4993,7 +5025,6 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
             encoderStateCache.setDepthStencilState(encoder, outlineDepthState)
         }
 
-        applyDepthBias(encoder, 0.0, slopeScale: 0.0, clamp: 0.0)
         var lastOutlineMorphFlag: UInt32? = nil
 
         for i in 0..<renderItems.count {
@@ -5174,6 +5205,9 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
                     encoderStateCache.setVertexBuffer(encoder, fpBuffer, offset: 0, index: ResourceIndices.firstPersonHiddenFlagsBuffer)
                 }
             }
+
+            let outlineBias = depthBiasParameters(for: item)
+            applyDepthBias(encoder, outlineBias.bias, slopeScale: outlineBias.slopeScale, clamp: outlineBias.clamp)
 
             encoder.drawIndexedPrimitives(
                 type: primitive.primitiveType,

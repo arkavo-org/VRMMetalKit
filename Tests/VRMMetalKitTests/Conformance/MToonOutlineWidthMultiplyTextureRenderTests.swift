@@ -171,7 +171,9 @@ final class MToonOutlineWidthMultiplyTextureRenderTests: XCTestCase {
         rpd.colorAttachments[0].texture = colorTexture
         rpd.colorAttachments[0].loadAction = .clear
         rpd.colorAttachments[0].storeAction = .store
-        rpd.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
+        // Non-black backdrop so the black ([0, 0, 0]) silhouette outline ring
+        // extruded outside the cube is actually observable in the readback.
+        rpd.colorAttachments[0].clearColor = MTLClearColor(red: 0.25, green: 0.25, blue: 0.30, alpha: 1)
         rpd.depthAttachment.texture = depthTexture
         rpd.depthAttachment.loadAction = .clear
         rpd.depthAttachment.storeAction = .dontCare

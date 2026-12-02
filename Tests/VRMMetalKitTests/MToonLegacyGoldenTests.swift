@@ -19,6 +19,9 @@ import simd
 /// - #465: the indirect term is `ambient * baseColor`.
 /// - #467: outline widths are metres (world mode) or a ratio to the screen
 ///   height (screen mode), with no camera-distance term.
+/// - Outline depth-bias parity: outline draws match the material's color-pass
+///   depth bias and slope scale so grazing back faces cannot punch through the
+///   shaded surface.
 ///
 /// Regenerate only on a checkout of the baseline commit with those changes,
 /// this file and the TestData/MToon fixtures applied, never from the current
