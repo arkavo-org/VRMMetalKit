@@ -88,6 +88,9 @@ Most projects hit only these:
 - **`MToonMaterialUniforms` is 592 bytes** (`MetalSizeConstants.mtoonMaterialSize`). Shaders that mirror the struct must be updated.
 - **The renderer's MSAA color texture is memoryless on Apple GPUs** (it falls back to private storage on Intel Macs and simulators). A pass built from `getMultisampleRenderPassDescriptor()` must keep its `.multisampleResolve` store action; a separate resolve pass cannot read the samples.
 - **Opt-in compute pre-skinning:** `RendererConfig(enableComputePreSkinning: true)` skins each vertex once per frame in a compute pass, and the depth prepass, color pass, outlines and stereo views read the result instead of skinning in their vertex stages. It is off by default because on an A18 Pro it made a 4-avatar frame about 1.6 ms slower on the GPU (vertex-stage skinning overlaps pixel work on tile-based GPUs; a compute pass that must finish first does not). It can also move a few silhouette pixels. Measure it on your target before enabling it.
+- **New: `VRMRenderer.createAsync(device:config:)` and `VRMRenderer.warmUpPipelines(device:config:)`** compile Metal render and compute pipelines asynchronously off `@MainActor` (`@concurrent`) using Metal's async pipeline APIs, avoiding main-thread launch hangs on iOS (`HangTracer`). Optional pipelines disabled in `RendererConfig` (wireframe, depth prepass, MASK alpha-to-coverage without MSAA, contact-shadow sprites) are no longer compiled eagerly at init.
+- **New: `VRMRenderer.advanceSimulation(commandBuffer:)`** runs the simulation phase of a frame (transforms, expressions, SpringBone, look-at, morphs, skinning, `uvAnimationTime`) without encoding a render pass, so offline hosts can step between captured frames without a throwaway render target.
+- **Documented output colour contract:** shaders always emit linear-light values regardless of `RendererConfig.colorPixelFormat`; an `_srgb` colour attachment stores the hardware sRGB encoding of the same linear values written to a non-sRGB attachment.
 - **New: `VRMRenderer.drawComposite(renderers:to:depth:commandBuffer:renderPassDescriptor:)`** draws several avatars in one compute pass plus one render pass. Like `drawOffscreen`, it takes attachments and load/store actions from your descriptor unchanged.
 - **`CrowdFrameStepper.drawComposite`** now renders every avatar in that single pass (1.x used one pass per avatar with `.load`/`.store` between them). It still clears, resolves color into the descriptor's resolve texture when one is set, and discards depth. Avatars are drawn far to near.
 
@@ -206,12 +209,13 @@ Everything below landed after the `2.0.0-beta.4` tag. Details are in the section
 - `VRMNode.localRotation` removed; `localMatrix`/`worldMatrix` read-only; `VRMPrimitive` GPU buffers read-only; AoS morph buffers removed; CPU morph deltas released after upload.
 - `GLTFDocument` memberwise initializers and direct `GLTFDocumentBuilder`; `VRMTextureLayerStack.encodeApply`/`applyAsync`/`makeTexture(rgba8Data:)`.
 
-**Performance release:**
-- `VRMAttributeVertex` layout changed (64 bytes).
-- `morphPositionsSoA` is block-sparse; `morphNormalsSoA` and `baseNormalsBuffer` are removed; `basePositionsBuffer` aliases `vertexBuffer`; the dense `applyMorphsCompute` overloads are internal; `getOrCreateMorphedPositionBuffer(for:vertexCount:)` gained `frameSlot:`.
-- New: `VRMAsset`, `VRMInstance`, `VRMRenderEngine`, `VRMRenderer.drawComposite`, `ARKitBlendShape`, `VRMVisemeWeights`, `TextureLoader.deduplicationKey`, `BufferLoader.clearAccessorCaches()`, `VRMHumanoidBone.ordinal`.
-- New opt-in: `RendererConfig.enableComputePreSkinning`.
-- Behaviour: ARKit rotation smoothing, `disableSkinning`/`disableMorphs`, single-pass crowd compositing, parallel mesh loading by default, texture dedupe, memoryless MSAA (items 2–8 in [Default behaviour changes](#default-behaviour-changes)).
+- **Performance release (#505, #507, #508, #509, #512, #513):**
+  - `VRMAttributeVertex` layout changed (64 bytes).
+  - `morphPositionsSoA` is block-sparse; `morphNormalsSoA` and `baseNormalsBuffer` are removed; `basePositionsBuffer` aliases `vertexBuffer`; the dense `applyMorphsCompute` overloads are internal; `getOrCreateMorphedPositionBuffer(for:vertexCount:)` gained `frameSlot:`.
+  - New: `VRMAsset`, `VRMInstance`, `VRMRenderEngine`, `VRMCrowdRenderer` (quality scheduler + offscreen culling), `VRMRenderer.drawComposite`, `VRMRenderer.advanceSimulation(commandBuffer:)`, `VRMRenderer.createAsync(device:config:)`, `VRMRenderer.warmUpPipelines(device:config:)`, `ARKitBlendShape`, `VRMVisemeWeights`, `TextureLoader.deduplicationKey`, `BufferLoader.clearAccessorCaches()`, `VRMHumanoidBone.ordinal`.
+  - New opt-in: `RendererConfig.enableComputePreSkinning`.
+  - Fixes & platform parity: 256-byte aligned per-skin joint-palette offsets and depth-prepass color format parity under Metal API Validation (#508); color-pass depth bias matched across MToon outlines and depth prepass (#509); GPU-queued SpringBone resets and single-lock composite (#507); documented linear-light `colorPixelFormat` output contract (#513); lazy optional pipeline compilation (#512); multi-platform iOS/visionOS shader slices for `GLTFMetalKit`.
+  - Behaviour: ARKit rotation smoothing, `disableSkinning`/`disableMorphs`, single-pass crowd compositing, parallel mesh loading by default, texture dedupe, memoryless MSAA (items 2–8 in [Default behaviour changes](#default-behaviour-changes)).
 
 ## Performance
 

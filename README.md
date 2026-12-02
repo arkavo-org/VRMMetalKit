@@ -1,11 +1,12 @@
 # VRMMetalKit
 
-A high-performance Swift Package for loading and rendering 3D assets on Apple's Metal framework. Ships **two** library products built on a shared `GLTFCore`:
+A high-performance Swift Package for loading and rendering 3D assets on Apple's Metal framework. Ships **three** library products (`VRMMetalKit` and `GLTFMetalKit` share `GLTFCore`) plus the `VRMAProcess` CLI:
 
-- **VRMMetalKit** — VRM 1.0 avatars with humanoid bones, MToon shading, spring physics, expressions, ARKit drivers.
-- **GLTFMetalKit** — glTF 2.0 PBR renderer for static / skinned / morphed / animated assets. Targets the inanimate-objects half of the ecosystem (props, scenery, items) and clears the Khronos Sample Assets credibility bar (PBR + IBL + skinning + morph + animation + KHR_lights_punctual + KHR_materials_unlit).
+- **VRMMetalKit** — VRM 1.0 avatars with humanoid bones, MToon shading, spring physics, expressions, runtime cosmetics, multi-avatar instancing, live authoring, and ARKit drivers.
+- **GLTFMetalKit** — glTF 2.0 PBR renderer for static / skinned / morphed / animated assets across macOS, iOS, and visionOS (PBR + IBL + skinning + morph + animation + `KHR_lights_punctual` + `KHR_materials_unlit`).
+- **VRMAProcessKit** — standalone VRMA animation hygiene, rest-pose normalization, loop trimming, and stride measurement (also exposed as the `VRMAProcess` executable).
 
-[![Swift](https://img.shields.io/badge/Swift-6.2-orange.svg)](https://swift.org)
+[![Swift](https://img.shields.io/badge/Swift-6.3-orange.svg)](https://swift.org)
 [![Platforms](https://img.shields.io/badge/Platforms-macOS%2026%2B%20%7C%20iOS%2026%2B%20%7C%20visionOS%2026%2B-blue.svg)](https://developer.apple.com)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 [![Models License](https://img.shields.io/badge/Models-VPL%201.0-green.svg)](LICENSE-MODELS.md)
@@ -16,12 +17,14 @@ A high-performance Swift Package for loading and rendering 3D assets on Apple's 
 - **VRM 1.0 Specification Support** — full VRMC_vrm with VRM 0.0 fallback, MToon shader, 55 humanoid bones, 18 facial expressions, and complete metadata.
 - **Animation System** — VRMA loader with rest-pose retargeting, humanoid bone mapping, non-humanoid node animation, and an AnimationPlayer with looping and speed control.
 - **GPU-Accelerated Physics** — SpringBone XPBD simulation in Metal compute shaders at fixed 120Hz substeps, with sphere/capsule colliders.
-- **Advanced Rendering** — MToon NPR with matcap, rim, and outline passes; GPU morph targets; skinning up to 1024 joints; triple-buffered uniforms.
+- **Advanced Rendering** — MToon NPR with matcap, rim, and outline passes; block-sparse GPU morph targets; skinning up to 1024 joints; triple-buffered uniforms; async pipeline warm-up (`VRMRenderer.createAsync`, `warmUpPipelines`); step-only `advanceSimulation(commandBuffer:)`.
+- **Multi-Avatar Instancing & Crowds** — `VRMAsset` / `VRMInstance` shared-asset instancing, single-pass `VRMRenderEngine` / `VRMRenderer.drawComposite`, and `VRMCrowdRenderer` with offscreen culling and full-quality budgets.
+- **Runtime Cosmetics & Live Authoring** — layered GPU makeup (`VRMTextureLayerStack`), face UV landmarks (`ARKAVO_vrm_cosmetics`), rigid and skinned attachments (`VRMCosmeticAsset`, 2-bit body masks, single-solver cosmetic SpringBones), and direct construction/editing (`VRMModel.make`, `VRMModelEditor`).
 - **Device-Driven Input** — `ArmIKLayer` hand targets with finger curl, `AudioVisemeDriver` microphone lip-sync, and `VMCDriver`/`VMCReceiver` for VMC Protocol.
-- **Performance & Debugging** — built-in metrics, three-level StrictMode validation, and zero-cost conditional debug logging.
+- **Performance & Debugging** — built-in metrics, three-level StrictMode validation, enforced `VRMLoaderLimits` quotas, `@concurrent` off-main-thread loads, and zero-cost conditional debug logging.
 
-### GLTFMetalKit *(new)*
-- **glTF 2.0 PBR** — Lambert + GGX/Trowbridge-Reitz with Schlick Fresnel, Khronos PBR Neutral tonemap, spec-correct sRGB/linear texture pipeline.
+### GLTFMetalKit
+- **glTF 2.0 PBR** — Lambert + GGX/Trowbridge-Reitz with Schlick Fresnel, Khronos PBR Neutral tonemap, spec-correct sRGB/linear texture pipeline, and precompiled Metal shader slices for macOS, iOS, and visionOS (device and simulator).
 - **Image-Based Lighting** — split-sum approximation with a runtime-generated procedural sky environment (no HDR asset shipping required); BRDF LUT auto-generated at renderer init.
 - **Asset Loading** — full glTF 2.0 scene-graph + materials + textures + skinning (`JOINTS_0`/`WEIGHTS_0` + IBM joint palettes) + morph targets + animation playback (`LINEAR`/`STEP`/`CUBICSPLINE` samplers, TRS + weights channels).
 - **Extensions** — `KHR_materials_unlit`, `KHR_lights_punctual` (directional/point/spot, max 8).
@@ -54,9 +57,11 @@ Add VRMMetalKit to your `Package.swift`:
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/arkavo-org/VRMMetalKit", from: "1.2.0")
+    .package(url: "https://github.com/arkavo-org/VRMMetalKit", from: "2.0.0")
 ]
 ```
+
+Upgrading from 1.x? Read the [2.0 Migration Guide](docs/MIGRATING_TO_2_0.md).
 
 Or in Xcode: **File → Add Package Dependencies** and enter the repository URL.
 
@@ -135,6 +140,7 @@ Full API reference, integration guides, and migration notes:
 - **Device-Driven Avatars** — arm IK for keyboard/mouse hands, microphone lip-sync, VMC Protocol
 - **SpringBone Physics** — hair and cloth simulation
 - **Strict Mode** — runtime validation
+- **[Migrating to 2.0](docs/MIGRATING_TO_2_0.md)** — API changes, behaviour deltas, and performance benchmarks
 - **Migrating from VRM 0.x** — automatic 0.x compatibility notes
 - **[visionOS](#visionos)** — CompositorServices host path, mixed-immersion sample
 
@@ -243,13 +249,38 @@ See [NOTICE](NOTICE) for complete attribution information.
 
 See [GitHub Releases](https://github.com/arkavo-org/VRMMetalKit/releases) for detailed version history.
 
-### 1.2.0 (Current)
+### 2.0.0 (Current)
+
+Runtime cosmetics (layered GPU makeup, face landmarks, rigid and skinned
+attachments, body masking, single-solver cosmetic SpringBones), shared-asset
+multi-avatar instancing and crowd scheduling (`VRMAsset`, `VRMInstance`,
+`VRMRenderEngine`, `VRMCrowdRenderer`), direct authoring and live editing
+(`VRMModel.make`, `VRMModelEditor`), major memory and CPU reductions
+(block-sparse morphs, 64-byte attributes, mesh-stream and texture dedupe,
+memoryless MSAA), `@concurrent` off-main-thread loading and async pipeline
+warm-up (`VRMRenderer.createAsync`, `warmUpPipelines`), spec-driven rendering by
+default, and multi-platform shader slices for `GLTFMetalKit`. See
+[the 2.0.0 release note](docs/releases/2.0.0.md) and the
+[2.0 Migration Guide](docs/MIGRATING_TO_2_0.md).
+
+### 1.4.0
+
+Exports `VRMAProcessKit` and the `VRMAProcess` CLI for VRMA locomotion hygiene,
+rest-pose normalization, and empty-animation diagnostics.
+
+### 1.3.x
+
+Mesh-fitted hand paddles, skirt ring chord collision, MToon fixes, and stricter
+loader bounds validation.
+
+### 1.2.x
 
 Opt-in presentation features: a stylized glTF metallic/roughness finish, an
 explicit `outlineScale` plus an outline minimum width, a hair highlight, a
 contact shadow, and crease AO, all default off. `transparentWithZWrite`
 materials now write depth (behaviour change). See
-[the 1.2.0 release note](docs/releases/1.2.0.md).
+[the 1.2.0 release note](docs/releases/1.2.0.md) and
+[the 1.2.1 release note](docs/releases/1.2.1.md).
 
 ### 1.1.0
 

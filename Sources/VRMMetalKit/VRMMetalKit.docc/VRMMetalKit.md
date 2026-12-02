@@ -28,6 +28,7 @@ Use VRMMetalKit when you need a self-contained, Metal-native avatar runtime on m
 
 - ``VRMLoadingOptions``
 - ``VRMLoadingOptimization``
+- ``VRMLoaderLimits``
 - ``VRMLoadingProgress``
 - ``VRMLoadingPhase``
 - ``GLTFParser``
@@ -76,6 +77,9 @@ Use VRMMetalKit when you need a self-contained, Metal-native avatar runtime on m
 ### Rendering
 
 - ``VRMRenderer``
+- ``VRMRenderer/createAsync(device:config:)``
+- ``VRMRenderer/warmUpPipelines(device:config:)``
+- ``VRMRenderer/advanceSimulation(commandBuffer:)``
 - ``VRMRenderer/VRMCameraMode``
 - ``VRMRenderer/LightNormalizationMode``
 - ``VRMRenderer/DetailLevel``
@@ -100,6 +104,7 @@ Use VRMMetalKit when you need a self-contained, Metal-native avatar runtime on m
 ### Materials
 
 - ``VRMMaterial``
+- ``VRMAlphaMode``
 - ``VRMMaterial/PipelineCategory``
 - ``VRMMToonMaterial``
 - ``VRMOutlineWidthMode``
@@ -118,6 +123,40 @@ Use VRMMetalKit when you need a self-contained, Metal-native avatar runtime on m
 - ``SpriteInstanceCPU``
 - ``SpriteUniformsCPU``
 - ``SpriteQuadMesh``
+
+### Multi-Avatar Instancing and Crowds
+
+- ``VRMAsset``
+- ``VRMInstance``
+- ``VRMRenderEngine``
+- ``VRMCrowdRenderer``
+- ``CrowdFrameStepper``
+- ``CrowdMotionDriver``
+- ``CrowdPlacement``
+- ``CrowdContactClamp``
+
+### Cosmetics and Live Authoring
+
+- ``VRMModelEditor``
+- ``VRMCosmeticAsset``
+- ``VRMCosmeticMToonFallback``
+- ``VRMAttachmentHandle``
+- ``VRMAttachmentInstance``
+- ``VRMAttachmentOptions``
+- ``VRMAttachmentTransform``
+- ``VRMProportionFitMode``
+- ``VRMColliderRegion``
+- ``VRMCosmeticColliderBinding``
+- ``VRMSkeletonRemapper``
+- ``VRMTextureLayerStack``
+- ``VRMTextureLayer``
+- ``VRMTextureSlot``
+- ``VRMTextureBlendMode``
+- ``VRMFinishOverride``
+- ``VRMFaceLandmarks``
+- ``VRMFaceLandmarkRegion``
+- ``VRMUVRect``
+- ``VRMCosmeticError``
 
 ### Animation
 
@@ -231,6 +270,7 @@ Use VRMMetalKit when you need a self-contained, Metal-native avatar runtime on m
 - ``ARFaceSource``
 - ``ARBodySource``
 - ``ARCombinedSource``
+- ``ARKitBlendShape``
 - ``ARKitFaceBlendShapes``
 - ``ARKitJoint``
 - ``ARKitBodySkeleton``

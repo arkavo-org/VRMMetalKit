@@ -93,7 +93,7 @@ public struct VMCFrame: Sendable, Equatable {
 ///
 /// ## Discussion
 /// Feed decoded ``OSCPacket``s from ``VMCReceiver`` (or any transport) into
-/// ``receive(_:)``. Bone transforms take effect immediately; blend-shape
+/// ``receive(_:)-(OSCPacket)``. Bone transforms take effect immediately; blend-shape
 /// values accumulate until `/VMC/Ext/Blend/Apply`, as the protocol requires.
 /// Call ``apply(to:controller:)`` once per rendered frame from the
 /// animation thread.

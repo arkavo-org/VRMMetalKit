@@ -33,7 +33,7 @@ public enum VRMLookAtTarget {
     /// This matches the coordinate space defined by the
     /// [VRMC_vrm_animation-1.0 spec](https://github.com/vrm-c/vrm-specification/blob/master/specification/VRMC_vrm_animation-1.0/README.md)
     /// for `lookAt` tracks. The controller resolves it through the head bone's
-    /// world transform at each ``update(deltaTime:)`` call, so callers do not
+    /// world transform at each ``VRMLookAtController/update(deltaTime:)`` call, so callers do not
     /// need to recompose the value when the head moves.
     case headLocalPoint(SIMD3<Float>)
     /// Look straight ahead along the rest pose forward direction (no gaze deviation).

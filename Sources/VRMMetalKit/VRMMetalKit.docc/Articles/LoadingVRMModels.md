@@ -16,7 +16,7 @@ Use the facade for the happy path:
 let model = try await VRMMetalKit.loadModel(from: url, device: device)
 ```
 
-Use ``VRMModel/load(from:device:options:)`` directly whenever you need to pass a ``VRMLoadingOptions`` value. The facade does not forward options — it is the *only* reason to choose one entry point over the other. Note that the `Data` overload (``VRMModel/load(from:filePath:device:)``) does not take options today; load from a `URL` if you need progress or cancellation.
+Use ``VRMModel/load(from:device:options:)`` or ``VRMModel/load(from:filePath:device:options:)`` directly whenever you need to pass a ``VRMLoadingOptions`` value (for progress, cancellation, ``VRMLoaderLimits``, or preloaded textures). Both overloads are marked `@concurrent` so `@MainActor` callers run parsing and texture decoding off the main thread. The facade does not forward options — it is the *only* reason to choose one entry point over the other.
 
 ## Loading with progress and cancellation
 

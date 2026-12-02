@@ -104,7 +104,7 @@ public final class VRMMesh: @unchecked Sendable {
     /// Per-primitive draw calls owned by this mesh (one draw call per primitive).
     public var primitives: [VRMPrimitive] = []
 
-    /// Creates an empty mesh with the given name. Primitives are appended by ``load(from:document:device:bufferLoader:)``.
+    /// Creates an empty mesh with the given name. Primitives are appended by ``load(from:document:device:bufferLoader:concurrencyLimiter:retainCPUMorphDeltas:)``.
     public init(name: String? = nil) {
         self.name = name
     }
@@ -119,6 +119,8 @@ public final class VRMMesh: @unchecked Sendable {
     ///   - document: Parent glTF document used to resolve accessor indices.
     ///   - device: `MTLDevice` for GPU buffer allocation; `nil` is permitted for tests that only need CPU data.
     ///   - bufferLoader: Buffer/accessor loader for the source document.
+    ///   - concurrencyLimiter: Optional limiter capping concurrent primitive decode tasks.
+    ///   - retainCPUMorphDeltas: When `true`, retains CPU-side morph delta arrays after GPU upload.
     /// - Returns: A populated ``VRMMesh``.
     /// - Throws: Any ``VRMError`` raised by primitive loading (missing
     ///   attributes, malformed accessors, allocation failure).
@@ -234,7 +236,7 @@ public final class VRMMesh: @unchecked Sendable {
 /// Booleans so the renderer can route to the correct pipeline (skinned vs
 /// non-skinned, with/without UVs).
 ///
-/// Primitives are loaded from glTF by ``load(from:document:device:bufferLoader:)``.
+/// Primitives are loaded from glTF by ``load(from:document:device:bufferLoader:retainCPUMorphDeltas:)``.
 /// During load, joint indices are sanitised to remove sentinel values
 /// (see ``sanitizeJoints(maxJointIndex:)``), and the local-space AABB is
 /// captured into ``localMin``/``localMax`` for frustum culling.
@@ -355,7 +357,7 @@ public final class VRMPrimitive: @unchecked Sendable {
     var jointsAccessorIndex: Int?
     var weightsAccessorIndex: Int?
 
-    /// Creates an empty primitive. Use ``load(from:document:device:bufferLoader:)`` to populate from glTF.
+    /// Creates an empty primitive. Use ``load(from:document:device:bufferLoader:retainCPUMorphDeltas:)`` to populate from glTF.
     public init() {}
 
     /// Uploads a CPU ``VRMVertex`` array as the split GPU streams.
@@ -442,6 +444,7 @@ public final class VRMPrimitive: @unchecked Sendable {
     ///   - document: Parent glTF document used to resolve accessor indices.
     ///   - device: `MTLDevice` for GPU buffer allocation; `nil` skips GPU upload (useful for unit tests).
     ///   - bufferLoader: Buffer/accessor loader bound to the source document.
+    ///   - retainCPUMorphDeltas: When `true`, retains CPU-side morph delta arrays after GPU upload.
     /// - Returns: A populated ``VRMPrimitive`` with buffers ready for rendering.
     /// - Throws: ``VRMError`` if required attributes (e.g. `POSITION`) are
     ///   missing or accessor data is malformed.

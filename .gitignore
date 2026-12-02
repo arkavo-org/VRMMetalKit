@@ -37,6 +37,10 @@ tmp/
 !Sources/VRMMetalKit/Resources/VRMMetalKitShaders_visionOS.metallib
 !Sources/VRMMetalKit/Resources/VRMMetalKitShaders_visionOSSimulator.metallib
 !Sources/GLTFMetalKit/Resources/GLTFMetalKitShaders.metallib
+!Sources/GLTFMetalKit/Resources/GLTFMetalKitShaders_iOS.metallib
+!Sources/GLTFMetalKit/Resources/GLTFMetalKitShaders_iOSSimulator.metallib
+!Sources/GLTFMetalKit/Resources/GLTFMetalKitShaders_visionOS.metallib
+!Sources/GLTFMetalKit/Resources/GLTFMetalKitShaders_visionOSSimulator.metallib
 !Tests/GLTFMetalKitTests/TestData/Box.glb
 !Tests/GLTFMetalKitTests/TestData/BoxTextured.glb
 !Tests/GLTFMetalKitTests/TestData/RiggedSimple.glb

@@ -35,12 +35,23 @@ extension VRMRenderer {
     /// vrm-conformance #213 (linear bytes where sRGB-encoded bytes were
     /// expected, because the cache returned a `.bgra8Unorm` pipeline for a
     /// `.rgba8Unorm_srgb` render target).
-    func pipelineKey(_ name: String) -> String {
+    static func pipelineKey(_ name: String, config: RendererConfig) -> String {
         // enableMaterialization and the surface extensions change the
         // compiled fragment (function constants 14 and 15) — without them in
         // the key, a flag-on pipeline compiled by one renderer would be served
         // from the shared cache to a flag-off renderer and vice versa.
         return "\(name)|fmt=\(config.colorPixelFormat.rawValue)|samples=\(config.sampleCount)|mat=\(config.enableMaterialization ? 1 : 0)|ext=\(config.surfaceExtensionsEnabled ? 1 : 0)"
+    }
+
+    func pipelineKey(_ name: String) -> String {
+        Self.pipelineKey(name, config: config)
+    }
+
+    static func fallbackConstantKey(for config: RendererConfig) -> MToonFunctionConstantKey {
+        var key = MToonFunctionConstantKey.fallback
+        key.enableMaterialization = config.enableMaterialization
+        key.enableSurfaceExtensions = config.surfaceExtensionsEnabled
+        return key
     }
 
     /// Enables the process-wide pipeline binary archive when
@@ -115,10 +126,339 @@ extension VRMRenderer {
     /// options (materialization, surface extensions) folded in so fallback pipelines
     /// specialize consistently with the per-material path.
     func fallbackConstantKey() -> MToonFunctionConstantKey {
-        var key = MToonFunctionConstantKey.fallback
-        key.enableMaterialization = config.enableMaterialization
-        key.enableSurfaceExtensions = config.surfaceExtensionsEnabled
-        return key
+        Self.fallbackConstantKey(for: config)
+    }
+
+    // MARK: - Asynchronous Pipeline Warm-Up & Construction (#512)
+
+    /// Creates a ``VRMRenderer`` asynchronously off the caller's actor so
+    /// Metal shader library loading and pipeline compilation never block
+    /// `@MainActor` during app launch.
+    ///
+    /// Pre-compiles the pipelines required by `config` concurrently into
+    /// ``VRMPipelineCache/shared`` using Metal's async pipeline-state APIs
+    /// (and honors ``RendererConfig/enablePipelineArchive``), then constructs
+    /// the renderer with instant cache hits.
+    ///
+    /// - Parameters:
+    ///   - device: The `MTLDevice` to render on.
+    ///   - config: Immutable renderer configuration.
+    /// - Returns: A fully initialized ``VRMRenderer`` ready to load and draw a model.
+    @concurrent
+    public static func createAsync(
+        device: MTLDevice,
+        config: RendererConfig = RendererConfig(strict: .off)
+    ) async -> VRMRenderer {
+        await warmUpPipelines(device: device, config: config)
+        return VRMRenderer(device: device, config: config, managePipelineArchive: false)
+    }
+
+    /// Pre-compiles the Metal render and compute pipelines required for
+    /// `config` asynchronously into ``VRMPipelineCache/shared`` off the
+    /// caller's actor.
+    ///
+    /// Call during startup (for example from a SwiftUI `.task`) so a later
+    /// synchronous ``init(device:config:)`` hits the warm cache without
+    /// triggering main-thread launch hangs. Optional pipelines disabled in
+    /// `config` (depth prepass, alpha-to-coverage without MSAA, wireframe,
+    /// contact-shadow sprites, compute pre-skinning) are skipped.
+    ///
+    /// - Parameters:
+    ///   - device: The `MTLDevice` to compile pipelines against.
+    ///   - config: Renderer configuration whose required pipelines should be warmed.
+    @concurrent
+    public static func warmUpPipelines(
+        device: MTLDevice,
+        config: RendererConfig = RendererConfig(strict: .off)
+    ) async {
+        let pipelineArchiveEnabled = enablePipelineArchiveIfRequested(device: device, config: config)
+        defer {
+            if pipelineArchiveEnabled {
+                _ = try? VRMPipelineCache.shared.flushPersistentArchive()
+                VRMPipelineCache.shared.disablePersistentArchive()
+            }
+        }
+
+        guard let library = try? VRMPipelineCache.shared.getLibrary(device: device) else {
+            return
+        }
+
+        let renderSpecs = makeWarmupRenderSpecs(library: library, config: config)
+        let computeFunctions = makeWarmupComputeFunctionNames(config: config)
+
+        await withTaskGroup(of: Void.self) { group in
+            for spec in renderSpecs {
+                group.addTask {
+                    _ = try? await VRMPipelineCache.shared.getPipelineStateAsync(
+                        device: device,
+                        descriptor: spec.descriptor,
+                        key: spec.key
+                    )
+                }
+            }
+            for fnName in computeFunctions {
+                group.addTask {
+                    _ = try? await VRMPipelineCache.shared.getComputePipelineStateAsync(
+                        device: device,
+                        functionName: fnName
+                    )
+                }
+            }
+        }
+    }
+
+    private struct WarmupRenderSpec: @unchecked Sendable {
+        let key: String
+        let descriptor: MTLRenderPipelineDescriptor
+    }
+
+    private static func makeWarmupComputeFunctionNames(config: RendererConfig) -> [String] {
+        var names = [
+            "morph_accumulate_positions",
+            "morph_accumulate_positions_block_sparse",
+            "springBoneKinematic",
+            "springBoneCopyParentPositions",
+            "springBonePredict",
+            "springBoneDistance",
+            "springBoneCollideSpheres",
+            "springBoneCollideCapsules",
+            "springBoneCollidePlanes",
+            "springBoneApplyCenterDelta",
+        ]
+        if config.enableComputePreSkinning {
+            names.append("skinned_deform_stream")
+        }
+        return names
+    }
+
+    private static func makeWarmupRenderSpecs(
+        library: MTLLibrary,
+        config: RendererConfig
+    ) -> [WarmupRenderSpec] {
+        var specs: [WarmupRenderSpec] = []
+        let constants = fallbackConstantKey(for: config).makeFunctionConstantValues()
+
+        if let fragmentFunc = try? library.makeFunction(name: "mtoon_fragment_v2", constantValues: constants) {
+            for isSkinned in [false, true] {
+                let vertexName = isSkinned ? "skinned_mtoon_vertex" : "mtoon_vertex"
+                guard let vertexFunc = library.makeFunction(name: vertexName) else { continue }
+                let vd = MTLVertexDescriptor()
+                VRMVertexStreams.applyMainPass(to: vd, skinned: isSkinned)
+
+                let base = MTLRenderPipelineDescriptor()
+                base.vertexFunction = vertexFunc
+                base.fragmentFunction = fragmentFunc
+                base.vertexDescriptor = vd
+                base.depthAttachmentPixelFormat = .depth32Float
+                base.rasterSampleCount = config.sampleCount
+
+                let prefix = isSkinned ? "mtoon_skinned" : "mtoon"
+
+                let opaque = base.copy() as! MTLRenderPipelineDescriptor
+                opaque.label = "\(prefix)_opaque"
+                opaque.colorAttachments[0].pixelFormat = config.colorPixelFormat
+                opaque.colorAttachments[0].isBlendingEnabled = false
+                specs.append(WarmupRenderSpec(key: pipelineKey("\(prefix)_opaque", config: config), descriptor: opaque))
+
+                let blend = base.copy() as! MTLRenderPipelineDescriptor
+                blend.label = "\(prefix)_blend"
+                blend.colorAttachments[0].pixelFormat = config.colorPixelFormat
+                blend.colorAttachments[0].isBlendingEnabled = true
+                blend.colorAttachments[0].sourceRGBBlendFactor = .sourceAlpha
+                blend.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
+                blend.colorAttachments[0].rgbBlendOperation = .add
+                blend.colorAttachments[0].sourceAlphaBlendFactor = .one
+                blend.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
+                blend.colorAttachments[0].alphaBlendOperation = .add
+                specs.append(WarmupRenderSpec(key: pipelineKey("\(prefix)_blend", config: config), descriptor: blend))
+
+                if config.sampleCount > 1 && config.alphaToCoverageForMASK {
+                    let a2c = base.copy() as! MTLRenderPipelineDescriptor
+                    a2c.label = "\(prefix)_mask_a2c"
+                    a2c.isAlphaToCoverageEnabled = true
+                    a2c.colorAttachments[0].pixelFormat = config.colorPixelFormat
+                    a2c.colorAttachments[0].isBlendingEnabled = false
+                    specs.append(WarmupRenderSpec(key: pipelineKey("\(prefix)_mask_a2c", config: config), descriptor: a2c))
+                }
+            }
+        }
+
+        if let outlineFragmentFunc = try? library.makeFunction(name: "mtoon_outline_fragment", constantValues: constants) {
+            for isSkinned in [false, true] {
+                let vertexName = isSkinned ? "skinned_mtoon_outline_vertex" : "mtoon_outline_vertex"
+                guard let vertexFunc = try? library.makeFunction(name: vertexName, constantValues: constants) else { continue }
+                let vd = MTLVertexDescriptor()
+                VRMVertexStreams.applyMainPass(to: vd, skinned: isSkinned)
+
+                let name = isSkinned ? "mtoon_skinned_outline" : "mtoon_outline"
+                let desc = MTLRenderPipelineDescriptor()
+                desc.label = name
+                desc.vertexFunction = vertexFunc
+                desc.fragmentFunction = outlineFragmentFunc
+                desc.vertexDescriptor = vd
+                desc.depthAttachmentPixelFormat = .depth32Float
+                desc.rasterSampleCount = config.sampleCount
+                desc.colorAttachments[0].pixelFormat = config.colorPixelFormat
+                desc.colorAttachments[0].isBlendingEnabled = false
+                specs.append(WarmupRenderSpec(key: pipelineKey(name, config: config), descriptor: desc))
+            }
+        }
+
+        if config.enableDepthPrepass {
+            for isSkinned in [false, true] {
+                let vertexName = isSkinned ? "skinned_mtoon_depth_vertex" : "mtoon_depth_vertex"
+                guard let vertexFunc = library.makeFunction(name: vertexName) else { continue }
+                let vd = MTLVertexDescriptor()
+                VRMVertexStreams.applyDepth(to: vd, skinned: isSkinned)
+
+                let name = isSkinned ? "mtoon_skinned_depth_prepass" : "mtoon_depth_prepass"
+                let desc = MTLRenderPipelineDescriptor()
+                desc.label = name
+                desc.vertexFunction = vertexFunc
+                desc.fragmentFunction = nil
+                desc.vertexDescriptor = vd
+                desc.colorAttachments[0].pixelFormat = config.colorPixelFormat
+                desc.colorAttachments[0].writeMask = []
+                desc.depthAttachmentPixelFormat = .depth32Float
+                desc.rasterSampleCount = config.sampleCount
+                specs.append(WarmupRenderSpec(key: pipelineKey(name, config: config), descriptor: desc))
+            }
+        }
+
+        if config.enableContactShadows,
+           let spriteVertex = library.makeFunction(name: "sprite_vertex"),
+           let spriteFragment = library.makeFunction(name: "sprite_fragment") {
+            let desc = makeSpritePipelineDescriptor(
+                vertexFunction: spriteVertex,
+                fragmentFunction: spriteFragment,
+                config: config
+            )
+            specs.append(WarmupRenderSpec(key: pipelineKey("sprite", config: config), descriptor: desc))
+        }
+
+        return specs
+    }
+
+    private static func makeSpritePipelineDescriptor(
+        vertexFunction: MTLFunction,
+        fragmentFunction: MTLFunction,
+        config: RendererConfig
+    ) -> MTLRenderPipelineDescriptor {
+        let vertexDescriptor = MTLVertexDescriptor()
+        vertexDescriptor.attributes[0].format = .float2
+        vertexDescriptor.attributes[0].offset = 0
+        vertexDescriptor.attributes[0].bufferIndex = 0
+        vertexDescriptor.attributes[1].format = .float2
+        vertexDescriptor.attributes[1].offset = MemoryLayout<Float>.stride * 2
+        vertexDescriptor.attributes[1].bufferIndex = 0
+        vertexDescriptor.layouts[0].stride = MemoryLayout<Float>.stride * 4
+        vertexDescriptor.layouts[0].stepRate = 1
+        vertexDescriptor.layouts[0].stepFunction = .perVertex
+
+        let pipelineDescriptor = MTLRenderPipelineDescriptor()
+        pipelineDescriptor.label = "Sprite Pipeline"
+        pipelineDescriptor.vertexFunction = vertexFunction
+        pipelineDescriptor.fragmentFunction = fragmentFunction
+        pipelineDescriptor.vertexDescriptor = vertexDescriptor
+        pipelineDescriptor.rasterSampleCount = config.sampleCount
+        pipelineDescriptor.colorAttachments[0].pixelFormat = config.colorPixelFormat
+        pipelineDescriptor.colorAttachments[0].isBlendingEnabled = true
+        pipelineDescriptor.colorAttachments[0].sourceRGBBlendFactor = .sourceAlpha
+        pipelineDescriptor.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
+        pipelineDescriptor.colorAttachments[0].rgbBlendOperation = .add
+        pipelineDescriptor.colorAttachments[0].sourceAlphaBlendFactor = .one
+        pipelineDescriptor.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
+        pipelineDescriptor.colorAttachments[0].alphaBlendOperation = .add
+        pipelineDescriptor.depthAttachmentPixelFormat = .depth32Float
+        return pipelineDescriptor
+    }
+
+    // MARK: - Lazy Optional Pipeline Builders
+
+    func ensureWireframePipelineState() -> MTLRenderPipelineState? {
+        if let cached = cachedWireframePipelineState {
+            return cached
+        }
+        do {
+            let library = try VRMPipelineCache.shared.getLibrary(device: device)
+            guard let vertexFunc = library.makeFunction(name: "mtoon_vertex"),
+                  let fragmentFunc = try? library.makeFunction(
+                      name: "mtoon_fragment_v2",
+                      constantValues: fallbackConstantKey().makeFunctionConstantValues()
+                  ) else {
+                return nil
+            }
+            let vertexDescriptor = MTLVertexDescriptor()
+            VRMVertexStreams.applyMainPass(to: vertexDescriptor, skinned: false)
+            let descriptor = MTLRenderPipelineDescriptor()
+            descriptor.label = "mtoon_wireframe"
+            descriptor.vertexFunction = vertexFunc
+            descriptor.fragmentFunction = fragmentFunc
+            descriptor.vertexDescriptor = vertexDescriptor
+            descriptor.depthAttachmentPixelFormat = .depth32Float
+            descriptor.rasterSampleCount = config.sampleCount
+            descriptor.colorAttachments[0].pixelFormat = config.colorPixelFormat
+            descriptor.colorAttachments[0].isBlendingEnabled = false
+
+            let state = try VRMPipelineCache.shared.getPipelineState(
+                device: device,
+                descriptor: descriptor,
+                key: pipelineKey("mtoon_wireframe")
+            )
+            cachedWireframePipelineState = state
+            return state
+        } catch {
+            vrmLog("[VRMRenderer] Lazy wireframe pipeline setup failed: \(error.localizedDescription)")
+            return nil
+        }
+    }
+
+    func ensureMaskAlphaToCoveragePipelineState(skinned: Bool) -> MTLRenderPipelineState? {
+        if skinned, let cached = cachedSkinnedMaskAlphaToCoveragePipelineState {
+            return cached
+        }
+        if !skinned, let cached = cachedMaskAlphaToCoveragePipelineState {
+            return cached
+        }
+        do {
+            let library = try VRMPipelineCache.shared.getLibrary(device: device)
+            let vertexName = skinned ? "skinned_mtoon_vertex" : "mtoon_vertex"
+            guard let vertexFunc = library.makeFunction(name: vertexName),
+                  let fragmentFunc = try? library.makeFunction(
+                      name: "mtoon_fragment_v2",
+                      constantValues: fallbackConstantKey().makeFunctionConstantValues()
+                  ) else {
+                return nil
+            }
+            let vertexDescriptor = MTLVertexDescriptor()
+            VRMVertexStreams.applyMainPass(to: vertexDescriptor, skinned: skinned)
+            let name = skinned ? "mtoon_skinned_mask_a2c" : "mtoon_mask_a2c"
+            let descriptor = MTLRenderPipelineDescriptor()
+            descriptor.label = name
+            descriptor.vertexFunction = vertexFunc
+            descriptor.fragmentFunction = fragmentFunc
+            descriptor.vertexDescriptor = vertexDescriptor
+            descriptor.depthAttachmentPixelFormat = .depth32Float
+            descriptor.rasterSampleCount = config.sampleCount
+            descriptor.isAlphaToCoverageEnabled = true
+            descriptor.colorAttachments[0].pixelFormat = config.colorPixelFormat
+            descriptor.colorAttachments[0].isBlendingEnabled = false
+
+            let state = try VRMPipelineCache.shared.getPipelineState(
+                device: device,
+                descriptor: descriptor,
+                key: pipelineKey(name)
+            )
+            if skinned {
+                cachedSkinnedMaskAlphaToCoveragePipelineState = state
+            } else {
+                cachedMaskAlphaToCoveragePipelineState = state
+            }
+            return state
+        } catch {
+            vrmLog("[VRMRenderer] Lazy MASK A2C pipeline setup failed: \(error.localizedDescription)")
+            return nil
+        }
     }
 
     func setupTripleBuffering() {
@@ -361,39 +701,27 @@ extension VRMRenderer {
             try strictValidator?.validatePipelineState(blendState, name: "mtoon_blend_pipeline")
             blendPipelineState = blendState
 
-            // Create WIREFRAME pipeline (for debugging)
-            let wireframeDescriptor = basePipelineDescriptor.copy() as! MTLRenderPipelineDescriptor
-            wireframeDescriptor.label = "mtoon_wireframe"  // Add label for debugging
-            let wireframeColorAttachment = wireframeDescriptor.colorAttachments[0]
-            wireframeColorAttachment?.pixelFormat = config.colorPixelFormat
-            wireframeColorAttachment?.isBlendingEnabled = false
+            // Wireframe is debug-only and built lazily in ensureWireframePipelineState().
 
-            // Use cached pipeline state for better performance
-            let wireframeState = try VRMPipelineCache.shared.getPipelineState(
-                device: device,
-                descriptor: wireframeDescriptor,
-                key: pipelineKey("mtoon_wireframe")
-            )
-            try strictValidator?.validatePipelineState(wireframeState, name: "mtoon_wireframe_pipeline")
-            wireframePipelineState = wireframeState
-            
-            // Create MASK with Alpha-to-Coverage pipeline (reduces edge aliasing)
-            // This requires MSAA render target (sampleCount > 1)
-            let maskA2CDescriptor = basePipelineDescriptor.copy() as! MTLRenderPipelineDescriptor
-            maskA2CDescriptor.label = "mtoon_mask_a2c"
-            maskA2CDescriptor.isAlphaToCoverageEnabled = true
-            let maskA2CColorAttachment = maskA2CDescriptor.colorAttachments[0]
-            maskA2CColorAttachment?.pixelFormat = config.colorPixelFormat
-            maskA2CColorAttachment?.isBlendingEnabled = false
-            
-            let maskA2CState = try VRMPipelineCache.shared.getPipelineState(
-                device: device,
-                descriptor: maskA2CDescriptor,
-                key: pipelineKey("mtoon_mask_a2c")
-            )
-            try strictValidator?.validatePipelineState(maskA2CState, name: "mtoon_mask_a2c_pipeline")
-            maskAlphaToCoveragePipelineState = maskA2CState
-            vrmLog("[VRMRenderer] Created MASK alpha-to-coverage pipeline")
+            // Build MASK alpha-to-coverage eagerly only when MSAA + A2C are active;
+            // otherwise it builds lazily on first demand.
+            if config.sampleCount > 1 && config.alphaToCoverageForMASK {
+                let maskA2CDescriptor = basePipelineDescriptor.copy() as! MTLRenderPipelineDescriptor
+                maskA2CDescriptor.label = "mtoon_mask_a2c"
+                maskA2CDescriptor.isAlphaToCoverageEnabled = true
+                let maskA2CColorAttachment = maskA2CDescriptor.colorAttachments[0]
+                maskA2CColorAttachment?.pixelFormat = config.colorPixelFormat
+                maskA2CColorAttachment?.isBlendingEnabled = false
+
+                let maskA2CState = try VRMPipelineCache.shared.getPipelineState(
+                    device: device,
+                    descriptor: maskA2CDescriptor,
+                    key: pipelineKey("mtoon_mask_a2c")
+                )
+                try strictValidator?.validatePipelineState(maskA2CState, name: "mtoon_mask_a2c_pipeline")
+                cachedMaskAlphaToCoveragePipelineState = maskA2CState
+                vrmLog("[VRMRenderer] Created MASK alpha-to-coverage pipeline")
+            }
 
             // Create MToon OUTLINE pipeline (inverted hull technique).
             // The outline vertex shader also references function constants, so
@@ -433,8 +761,9 @@ extension VRMRenderer {
                 vrmLog("[VRMRenderer] MToon outline shaders not found - outlines will be disabled")
             }
 
-            // Non-skinned depth-prepass pipeline: position-only, no fragment.
-            if let depthVertexFunc = library.makeFunction(name: "mtoon_depth_vertex") {
+            // Non-skinned depth-prepass pipeline: only compiled when depth prepass is enabled.
+            if config.enableDepthPrepass,
+               let depthVertexFunc = library.makeFunction(name: "mtoon_depth_vertex") {
                 let depthVD = MTLVertexDescriptor()
                 VRMVertexStreams.applyDepth(to: depthVD, skinned: false)
 
@@ -578,22 +907,24 @@ extension VRMRenderer {
             skinnedBlendPipelineState = skinnedBlendState
             vrmLog("[SKINNED PSO] Created skinned blend pipeline successfully")
             
-            // Create SKINNED MASK with Alpha-to-Coverage pipeline
-            let skinnedMaskA2CDescriptor = basePipelineDescriptor.copy() as! MTLRenderPipelineDescriptor
-            skinnedMaskA2CDescriptor.label = "mtoon_skinned_mask_a2c"
-            skinnedMaskA2CDescriptor.isAlphaToCoverageEnabled = true
-            let skinnedMaskA2CColorAttachment = skinnedMaskA2CDescriptor.colorAttachments[0]
-            skinnedMaskA2CColorAttachment?.pixelFormat = config.colorPixelFormat
-            skinnedMaskA2CColorAttachment?.isBlendingEnabled = false
-            
-            let skinnedMaskA2CState = try VRMPipelineCache.shared.getPipelineState(
-                device: device,
-                descriptor: skinnedMaskA2CDescriptor,
-                key: pipelineKey("mtoon_skinned_mask_a2c")
-            )
-            try strictValidator?.validatePipelineState(skinnedMaskA2CState, name: "skinned_mask_a2c_pipeline")
-            skinnedMaskAlphaToCoveragePipelineState = skinnedMaskA2CState
-            vrmLog("[SKINNED PSO] Created skinned MASK alpha-to-coverage pipeline")
+            // Build skinned MASK alpha-to-coverage eagerly only when MSAA + A2C are active.
+            if config.sampleCount > 1 && config.alphaToCoverageForMASK {
+                let skinnedMaskA2CDescriptor = basePipelineDescriptor.copy() as! MTLRenderPipelineDescriptor
+                skinnedMaskA2CDescriptor.label = "mtoon_skinned_mask_a2c"
+                skinnedMaskA2CDescriptor.isAlphaToCoverageEnabled = true
+                let skinnedMaskA2CColorAttachment = skinnedMaskA2CDescriptor.colorAttachments[0]
+                skinnedMaskA2CColorAttachment?.pixelFormat = config.colorPixelFormat
+                skinnedMaskA2CColorAttachment?.isBlendingEnabled = false
+
+                let skinnedMaskA2CState = try VRMPipelineCache.shared.getPipelineState(
+                    device: device,
+                    descriptor: skinnedMaskA2CDescriptor,
+                    key: pipelineKey("mtoon_skinned_mask_a2c")
+                )
+                try strictValidator?.validatePipelineState(skinnedMaskA2CState, name: "skinned_mask_a2c_pipeline")
+                cachedSkinnedMaskAlphaToCoveragePipelineState = skinnedMaskA2CState
+                vrmLog("[SKINNED PSO] Created skinned MASK alpha-to-coverage pipeline")
+            }
 
             // Create SKINNED MToon OUTLINE pipeline (inverted hull technique).
             // Use function-constant fallback so the outline vertex shader keeps
@@ -631,9 +962,9 @@ extension VRMRenderer {
                 vrmLog("[SKINNED PSO] Skinned MToon outline shaders not found - outlines will be disabled for skinned meshes")
             }
 
-            // Skinned depth-prepass pipeline: position + joints + weights only
-            // (drops normal/uv/color), no fragment, depth attachment only.
-            if let depthVertexFunc = library.makeFunction(name: "skinned_mtoon_depth_vertex") {
+            // Skinned depth-prepass pipeline: only compiled when depth prepass is enabled.
+            if config.enableDepthPrepass,
+               let depthVertexFunc = library.makeFunction(name: "skinned_mtoon_depth_vertex") {
                 let depthVD = MTLVertexDescriptor()
                 VRMVertexStreams.applyDepth(to: depthVD, skinned: true)
 
@@ -841,46 +1172,11 @@ extension VRMRenderer {
                 return
             }
 
-            // Create vertex descriptor
-            let vertexDescriptor = MTLVertexDescriptor()
-
-            // Position (attribute 0)
-            vertexDescriptor.attributes[0].format = .float2
-            vertexDescriptor.attributes[0].offset = 0
-            vertexDescriptor.attributes[0].bufferIndex = 0
-
-            // TexCoord (attribute 1)
-            vertexDescriptor.attributes[1].format = .float2
-            vertexDescriptor.attributes[1].offset = MemoryLayout<Float>.stride * 2
-            vertexDescriptor.attributes[1].bufferIndex = 0
-
-            // Layout
-            vertexDescriptor.layouts[0].stride = MemoryLayout<Float>.stride * 4  // 2 floats position + 2 floats texCoord
-            vertexDescriptor.layouts[0].stepRate = 1
-            vertexDescriptor.layouts[0].stepFunction = .perVertex
-
-            // Create pipeline descriptor
-            let pipelineDescriptor = MTLRenderPipelineDescriptor()
-            pipelineDescriptor.label = "Sprite Pipeline"
-            pipelineDescriptor.vertexFunction = vertexFunction
-            pipelineDescriptor.fragmentFunction = fragmentFunction
-            pipelineDescriptor.vertexDescriptor = vertexDescriptor
-            pipelineDescriptor.rasterSampleCount = config.sampleCount
-
-            // Match the renderer's configured color format; defaults to BGRA8
-            // for CAMetalLayer compatibility. Tests and offline renderers that
-            // target RGBA8 must get a matching sprite/contact-shadow pipeline.
-            pipelineDescriptor.colorAttachments[0].pixelFormat = config.colorPixelFormat
-            pipelineDescriptor.colorAttachments[0].isBlendingEnabled = true
-            pipelineDescriptor.colorAttachments[0].sourceRGBBlendFactor = .sourceAlpha
-            pipelineDescriptor.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
-            pipelineDescriptor.colorAttachments[0].rgbBlendOperation = .add
-            pipelineDescriptor.colorAttachments[0].sourceAlphaBlendFactor = .one
-            pipelineDescriptor.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
-            pipelineDescriptor.colorAttachments[0].alphaBlendOperation = .add
-
-            // Depth attachment
-            pipelineDescriptor.depthAttachmentPixelFormat = .depth32Float
+            let pipelineDescriptor = Self.makeSpritePipelineDescriptor(
+                vertexFunction: vertexFunction,
+                fragmentFunction: fragmentFunction,
+                config: config
+            )
 
             // Create pipeline state
             spritePipelineState = try VRMPipelineCache.shared.getPipelineState(

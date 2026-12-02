@@ -20,7 +20,7 @@
 /// Decodes ``VRMMesh`` values for many glTF meshes concurrently.
 ///
 /// Thin VRM-flavored convenience around ``GLTFParallelMeshLoader``: supplies
-/// the per-mesh ``VRMMesh/load(from:document:device:bufferLoader:)`` decode
+/// the per-mesh ``VRMMesh/load(from:document:device:bufferLoader:concurrencyLimiter:retainCPUMorphDeltas:)`` decode
 /// closure so the parallel orchestration lives in GLTFCore but the result
 /// type stays VRM-aware. Future kits (e.g. a GLTFMetalKit PBR renderer) can
 /// instantiate `GLTFParallelMeshLoader` directly with their own decoder.
@@ -33,6 +33,8 @@ public final class ParallelMeshLoader: @unchecked Sendable {
     ///   - device: Metal device for `MTLBuffer` allocation, or `nil` to skip GPU upload.
     ///   - document: The decoded ``GLTFDocument``.
     ///   - bufferLoader: ``BufferLoader`` used to resolve vertex and index accessors.
+    ///   - concurrencyLimiter: Optional limiter capping concurrent primitive decode tasks.
+    ///   - retainCPUMorphDeltas: When `true`, retains CPU-side morph delta arrays after GPU upload.
     public init(
         device: MTLDevice?,
         document: GLTFDocument,

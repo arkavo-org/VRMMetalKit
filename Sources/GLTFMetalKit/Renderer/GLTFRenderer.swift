@@ -65,14 +65,7 @@ public final class GLTFRenderer: @unchecked Sendable {
     public init(device: MTLDevice) throws {
         self.device = device
 
-        guard let metallibURL = GLTFMetalKit.bundle.url(
-            forResource: "GLTFMetalKitShaders",
-            withExtension: "metallib"
-        ) else {
-            throw GLTFRendererError.missingShaderLibrary
-        }
-
-        self.library = try device.makeLibrary(URL: metallibURL)
+        self.library = try GLTFShaderLibraryLoader.loadBundledLibrary(device: device)
         self.brdfLUT = try GLTFBRDFLUT.generate(device: device, library: library)
 
         guard let fallback = GLTFEnvironment.makeFallback(device: device) else {

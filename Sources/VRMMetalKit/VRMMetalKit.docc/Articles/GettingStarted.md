@@ -6,7 +6,7 @@ Set up a Metal-backed VRM renderer in under twenty lines of Swift.
 
 This article walks through the minimum integration: adding the package, loading a VRM 1.0 avatar from disk, and drawing it into an `MTKView`. It's aimed at developers who already have a Metal-based app and want to drop in a VRM runtime without reaching for a higher-level engine.
 
-VRMMetalKit targets **macOS 26+**, **iOS 26+**, and **visionOS 26+**, and is written in **Swift 6.2** with strict concurrency. The public surface is `Sendable`-aware. The `MTKView` entry point ``VRMRenderer/draw(in:commandBuffer:renderPassDescriptor:)`` is main-actor-bound (use ``VRMRenderer/drawOffscreen(to:depth:commandBuffer:renderPassDescriptor:)`` for offscreen or off-thread rendering), so keep that in mind when wiring the renderer into your view hierarchy. Once you have a basic frame on screen, see the sister articles linked at the bottom for animation, ARKit driving, physics, and validation.
+VRMMetalKit targets **macOS 26+**, **iOS 26+**, and **visionOS 26+**, and is written in **Swift 6.3** with strict concurrency. The public surface is `Sendable`-aware. The `MTKView` entry point ``VRMRenderer/draw(in:commandBuffer:renderPassDescriptor:)`` is main-actor-bound (use ``VRMRenderer/drawOffscreen(to:depth:commandBuffer:renderPassDescriptor:)`` for offscreen or off-thread rendering, and ``VRMRenderer/createAsync(device:config:)`` to compile Metal pipelines off `@MainActor` during app launch). Once you have a basic frame on screen, see the sister articles linked at the bottom for animation, ARKit driving, physics, and validation.
 
 ### On visionOS
 
@@ -27,7 +27,7 @@ Dedicated `xros` and `xrsimulator` shader slices ship in the package. The in-rep
 
 ## Add the package
 
-In Xcode, choose **File ▸ Add Package Dependencies…** and enter `https://github.com/arkavo-org/VRMMetalKit`. Pin to version **1.2.0** or later for the material-finish and presentation features; **1.1.0** remains the visionOS floor and **1.0.0** the macOS/iOS floor.
+In Xcode, choose **File ▸ Add Package Dependencies…** and enter `https://github.com/arkavo-org/VRMMetalKit`. Pin to version **2.0.0** or later for the 2.0 runtime (cosmetics, shared-asset instancing, crowd rendering, live editing, and async pipeline warm-up).
 
 For a `Package.swift`-based project, add the dependency directly:
 

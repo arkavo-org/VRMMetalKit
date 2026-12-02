@@ -144,7 +144,7 @@ public struct VRMTextureLayer: Identifiable, @unchecked Sendable {
     }
 }
 
-/// Material texture slot targeted by ``VRMTextureLayerStack/apply(to:slot:in:commandQueue:)``.
+/// Material texture slot targeted by ``VRMTextureLayerStack/apply(to:slot:in:width:height:preserveAuthoredFinish:commandQueue:)``.
 public enum VRMTextureSlot: Hashable, Sendable {
     case baseColor
     case emissive

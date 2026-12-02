@@ -16,7 +16,7 @@
 
 
 import Foundation
-import Metal
+@preconcurrency import Metal
 import QuartzCore
 import Synchronization
 
@@ -200,29 +200,111 @@ public final class VRMPipelineCache: Sendable {
             // only marked here and the heal happens in
             // `flushPersistentArchive()` via rebuild. A record failure must
             // never break rendering — degrade silently.
-            if let archive = state.archive, !state.archivedKeys.contains(key) {
-                state.archivedKeys.insert(key)
-                archive.prepare(descriptor)
-                let cleanCopy = descriptor.copy() as! MTLRenderPipelineDescriptor
-                cleanCopy.binaryArchives = nil
-                state.sessionDescriptors[key] = SessionDescriptor(value: cleanCopy)
-                let alreadyArchived = (try? device.makeRenderPipelineState(
-                    descriptor: descriptor, options: [.failOnBinaryArchiveMiss], reflection: nil)) != nil
-                if !alreadyArchived {
-                    if archive.wasPreloaded {
+            Self.harvestIntoArchiveIfNeeded(
+                state: &state,
+                device: device,
+                descriptor: descriptor,
+                key: key
+            )
+
+            return pipelineState
+        }
+    }
+
+    /// Asynchronously returns a cached `MTLRenderPipelineState` matching `key`,
+    /// compiling it via Metal's async pipeline-state API outside the cache lock
+    /// on a miss.
+    ///
+    /// Safe to invoke concurrently across a `TaskGroup` so multiple render
+    /// pipelines compile in parallel off the main thread without blocking UI
+    /// startup.
+    ///
+    /// - Parameters:
+    ///   - device: The `MTLDevice` used when the pipeline must be built.
+    ///   - descriptor: Pipeline configuration used on first request for `key`.
+    ///   - key: Stable identifier discriminating this pipeline variant from others.
+    /// - Returns: The cached or freshly created pipeline state.
+    /// - Throws: The underlying `MTLDevice.makeRenderPipelineState` error if
+    ///   pipeline compilation fails.
+    public func getPipelineStateAsync(
+        device: MTLDevice,
+        descriptor: MTLRenderPipelineDescriptor,
+        key: String
+    ) async throws -> MTLRenderPipelineState {
+        let prepared: (cached: MTLRenderPipelineState?, buildDescriptor: SessionDescriptor?) = _state.withLock { state in
+            if let cached = state.pipelineStates[key] {
+                vrmLog("[VRMPipelineCache] ✅ Using cached pipeline state (async): \(key)")
+                Self.harvestIntoArchiveIfNeeded(
+                    state: &state,
+                    device: device,
+                    descriptor: descriptor,
+                    key: key
+                )
+                return (cached, nil)
+            }
+            let copy = descriptor.copy() as! MTLRenderPipelineDescriptor
+            #if DEBUG
+            copy.shaderValidation = .enabled
+            #endif
+            state.archive?.prepare(copy)
+            return (nil, SessionDescriptor(value: copy))
+        }
+
+        if let cached = prepared.cached {
+            return cached
+        }
+
+        let buildDescriptor = prepared.buildDescriptor!.value
+        vrmLog("[VRMPipelineCache] 🔨 Creating new pipeline state (async): \(key)")
+        let startTime = CACurrentMediaTime()
+        let compiled = try await device.makeRenderPipelineState(descriptor: buildDescriptor)
+        let elapsed = (CACurrentMediaTime() - startTime) * 1000
+        vrmLog("[VRMPipelineCache] ✅ Pipeline state created (async) in \(String(format: "%.2f", elapsed))ms")
+
+        return _state.withLock { state in
+            let winner: MTLRenderPipelineState
+            if let existing = state.pipelineStates[key] {
+                winner = existing
+            } else {
+                state.pipelineStates[key] = compiled
+                winner = compiled
+            }
+            Self.harvestIntoArchiveIfNeeded(
+                state: &state,
+                device: device,
+                descriptor: buildDescriptor,
+                key: key
+            )
+            return winner
+        }
+    }
+
+    private static func harvestIntoArchiveIfNeeded(
+        state: inout State,
+        device: MTLDevice,
+        descriptor: MTLRenderPipelineDescriptor,
+        key: String
+    ) {
+        if let archive = state.archive, !state.archivedKeys.contains(key) {
+            state.archivedKeys.insert(key)
+            archive.prepare(descriptor)
+            let cleanCopy = descriptor.copy() as! MTLRenderPipelineDescriptor
+            cleanCopy.binaryArchives = nil
+            state.sessionDescriptors[key] = SessionDescriptor(value: cleanCopy)
+            let alreadyArchived = (try? device.makeRenderPipelineState(
+                descriptor: descriptor, options: [.failOnBinaryArchiveMiss], reflection: nil)) != nil
+            if !alreadyArchived {
+                if archive.wasPreloaded {
+                    state.archiveDirty = true
+                } else {
+                    do {
+                        try archive.record(descriptor)
                         state.archiveDirty = true
-                    } else {
-                        do {
-                            try archive.record(descriptor)
-                            state.archiveDirty = true
-                        } catch {
-                            vrmLog("[VRMPipelineCache] ⚠️ Archive record failed for \(key): \(error)")
-                        }
+                    } catch {
+                        vrmLog("[VRMPipelineCache] ⚠️ Archive record failed for \(key): \(error)")
                     }
                 }
             }
-
-            return pipelineState
         }
     }
 
@@ -243,6 +325,30 @@ public final class VRMPipelineCache: Sendable {
             let pipeline = try device.makeComputePipelineState(function: function)
             state.computePipelineStates[cacheKey] = pipeline
             return pipeline
+        }
+    }
+
+    /// Asynchronously returns a cached or freshly compiled `MTLComputePipelineState`
+    /// for `functionName` in the bundled shader library, compiling outside the cache lock.
+    public func getComputePipelineStateAsync(
+        device: MTLDevice,
+        functionName: String
+    ) async throws -> MTLComputePipelineState {
+        let library = try getLibrary(device: device)
+        let cacheKey = "\(device.registryID):\(functionName)"
+        if let cached = _state.withLock({ $0.computePipelineStates[cacheKey] }) {
+            return cached
+        }
+        guard let function = library.makeFunction(name: functionName) else {
+            throw StrictModeError.missingComputeFunction(name: functionName)
+        }
+        let compiled = try await device.makeComputePipelineState(function: function)
+        return _state.withLock { state in
+            if let existing = state.computePipelineStates[cacheKey] {
+                return existing
+            }
+            state.computePipelineStates[cacheKey] = compiled
+            return compiled
         }
     }
 

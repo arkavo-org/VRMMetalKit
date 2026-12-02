@@ -17,7 +17,7 @@ two independent rest poses at load time — see <doc:AnimationAndRetargeting#Ret
 
 ## Loading a clip
 
-Use ``VRMAnimationLoader/loadVRMA(from:model:)`` to parse a `.vrma` file.
+Use ``VRMAnimationLoader/loadVRMA(from:model:limits:stripRuntimeOwnedTracks:rejectEmptyAnimation:)`` to parse a `.vrma` file.
 ``VRMAnimationLoader`` is an enum-namespace (no instance), exposing a single
 static entry point. Passing the target ``VRMModel`` lets the loader bake
 rest-pose retargeting and VRM 0.x coordinate conversion into the resulting

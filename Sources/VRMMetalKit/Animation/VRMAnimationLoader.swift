@@ -120,8 +120,14 @@ public enum VRMAnimationLoader {
     ///   - url: Local file URL to the `.vrma` GLB.
     ///   - model: Optional target ``VRMModel`` whose rest pose drives
     ///     retargeting. VRM 0.0 → 1.0 coordinate conversion is applied at
-    ///     model load time (see ``VRMModel/buildNodeHierarchy()``), so VRMA
+    ///     model load time (`VRMModel.buildNodeHierarchy()`), so VRMA
     ///     samplers can apply directly without per-format conversion.
+    ///   - limits: Resource quotas enforced while parsing the VRMA archive.
+    ///   - stripRuntimeOwnedTracks: When `true`, drops non-humanoid / eye tracks
+    ///     that runtime drivers own (such as gaze or SpringBone chains).
+    ///   - rejectEmptyAnimation: When `true`, throws
+    ///     ``VRMError/emptyAnimation(filePath:channelCount:samplerCount:duration:)``
+    ///     if the animation contains no usable tracks.
     /// - Returns: An ``AnimationClip`` with retargeted samplers populated.
     /// - Throws: An `NSError` (domain `"VRMAnimationLoader"`) when the file
     ///   contains no animations, or any error thrown by ``GLTFParser`` /

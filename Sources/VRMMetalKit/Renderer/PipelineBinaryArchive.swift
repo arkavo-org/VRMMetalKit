@@ -35,7 +35,7 @@ public final class PipelineBinaryArchive: @unchecked Sendable {
     /// archive ("expecting 'fragment' stage in pipeline no. N") whenever the
     /// loaded entries were recorded in a process that also built them, which
     /// is every archive this cache writes. Callers heal a partial preloaded
-    /// archive via ``rebuildAndSerialize(descriptors:)`` instead.
+    /// archive via `rebuildAndSerialize(descriptors:)` instead.
     public let wasPreloaded: Bool
     private let device: MTLDevice
     private let archive: any MTLBinaryArchive
