@@ -108,6 +108,24 @@ public struct RendererConfig: Sendable {
     public var strict: StrictLevel = .off
 
     /// Color-attachment pixel format. Defaults to `MTKView`'s standard `.bgra8Unorm`.
+    ///
+    /// Pipelines are compiled for this format, so the colour attachment of every
+    /// render pass handed to the renderer must use it.
+    ///
+    /// ## Output colour
+    /// The renderer shades in linear light and writes the result as is: it applies
+    /// no transfer function and does not branch on this format. What the attachment
+    /// holds therefore depends only on the format.
+    /// - **`_srgb` formats** (`.bgra8Unorm_srgb`, `.rgba8Unorm_srgb`): Metal encodes
+    ///   on write, so the stored bytes are sRGB-encoded. Metal also treats the pass's
+    ///   `clearColor` as linear and encodes it; convert an sRGB-specified background
+    ///   to linear before passing it.
+    /// - **Non-sRGB formats** (the default `.bgra8Unorm`, `.rgba8Unorm`, float
+    ///   formats): the linear values are stored unencoded, and `clearColor` is stored
+    ///   as given. The bytes of an 8-bit `_srgb` attachment are the sRGB encoding of
+    ///   the bytes this produces.
+    ///
+    /// Alpha is never encoded.
     public var colorPixelFormat: MTLPixelFormat = .bgra8Unorm
 
     /// Enables Metal API validation in debug builds.

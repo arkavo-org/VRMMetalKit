@@ -41,9 +41,14 @@ enum SwatchScene {
         return try await VRMModel.load(from: url, device: device)
     }
 
-    static func makeRenderer(model: VRMModel, device: MTLDevice, setup: Setup) -> VRMRenderer {
+    static func makeRenderer(
+        model: VRMModel,
+        device: MTLDevice,
+        setup: Setup,
+        pixelFormat: MTLPixelFormat = .rgba8Unorm
+    ) -> VRMRenderer {
         var config = setup.config
-        config.colorPixelFormat = .rgba8Unorm
+        config.colorPixelFormat = pixelFormat
         config.sampleCount = 1
         let renderer = VRMRenderer(device: device, config: config)
         renderer.loadModel(model)
