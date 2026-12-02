@@ -600,7 +600,7 @@ public final class StrictValidator {
     /// Active validation level (seeded from ``RendererConfig/strict`` and updatable at runtime).
     public var strict: StrictLevel
     private var drawCallCount = 0
-    private var frameErrors: [StrictModeError] = []
+    private(set) var frameErrors: [StrictModeError] = []
 
     /// Creates a validator bound to the supplied renderer configuration.
     public init(config: RendererConfig) {
@@ -633,9 +633,11 @@ public final class StrictValidator {
     }
 
     /// Performs end-of-frame validation (minimum draw-call count, summary logging in `.warn` mode).
-    public func endFrame() throws {
-        // Check minimum draw calls
-        if config.minDrawCallsPerFrame > 0 && drawCallCount < config.minDrawCallsPerFrame {
+    ///
+    /// - Parameter requireDrawCalls: Pass `false` for a frame that encodes no render
+    ///   pass by design, which skips the ``RendererConfig/minDrawCallsPerFrame`` check.
+    public func endFrame(requireDrawCalls: Bool = true) throws {
+        if requireDrawCalls && config.minDrawCallsPerFrame > 0 && drawCallCount < config.minDrawCallsPerFrame {
             try handle(.noDrawCalls(expected: config.minDrawCallsPerFrame))
         }
 

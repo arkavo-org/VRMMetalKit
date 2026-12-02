@@ -2233,6 +2233,40 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
         finishDeferredCompositorFrame(commandBuffer: commandBuffer)
     }
 
+    /// Advances one frame of simulation without encoding a render pass.
+    ///
+    /// Runs everything a draw does before it renders: node transforms, expression
+    /// weights, spring bones, look-at, morph and skinning compute, and the
+    /// ``uvAnimationTime`` advance, using the same timestep rule (``simulationDeltaTime``
+    /// when set). A sequence of these calls followed by a draw therefore renders the
+    /// same frame as the same number of draws. Use it to step an offline simulation
+    /// between the frames you capture.
+    ///
+    /// - Parameter commandBuffer: Receives the frame's compute work. Commit it: the
+    ///   frame holds one of the renderer's in-flight slots until the buffer completes,
+    ///   so a fourth call with three uncommitted buffers outstanding blocks.
+    ///
+    /// - Important: One frame producer per renderer, same as
+    ///   ``drawOffscreen(to:depth:commandBuffer:renderPassDescriptor:)``. Unless
+    ///   ``RendererConfig/synchronousSpringBone`` is set, spring-bone results reach
+    ///   the model's nodes one frame later, as they do when drawing.
+    public func advanceSimulation(commandBuffer: MTLCommandBuffer) {
+        compositorDeferCompletion = true
+        compositorHeldSlot = false
+        defer { compositorDeferCompletion = false }
+
+        var computeEncoder: MTLComputeCommandEncoder?
+        withUnsafeMutablePointer(to: &computeEncoder) { encoderPointer in
+            drawCore(
+                viewport: .explicit(CGSize(width: 1, height: 1)),
+                commandBuffer: commandBuffer,
+                mode: .computeOnly(encoderPointer)
+            )
+        }
+        computeEncoder?.endEncoding()
+        finishDeferredCompositorFrame(commandBuffer: commandBuffer, encodedRenderPass: false)
+    }
+
     /// Renders the VRM model to the view.
     ///
     /// Call this method once per frame from your `MTKViewDelegate.draw(in:)` implementation.
@@ -4423,10 +4457,10 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
         finishOffscreenFrame(commandBuffer: commandBuffer)
     }
 
-    private func finishDeferredCompositorFrame(commandBuffer: MTLCommandBuffer) {
+    private func finishDeferredCompositorFrame(commandBuffer: MTLCommandBuffer, encodedRenderPass: Bool = true) {
         frameCounter += 1
         if compositorHeldSlot {
-            finishOffscreenFrame(commandBuffer: commandBuffer)
+            finishOffscreenFrame(commandBuffer: commandBuffer, encodedRenderPass: encodedRenderPass)
         }
         compositorMorphedBuffers = [:]
         compositorPreSkinnedBuffers = [:]
@@ -4434,14 +4468,14 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
     }
 
     /// Ends frame bookkeeping and attaches the inflight-slot completion handler.
-    private func finishOffscreenFrame(commandBuffer: MTLCommandBuffer) {
+    private func finishOffscreenFrame(commandBuffer: MTLCommandBuffer, encodedRenderPass: Bool = true) {
         // End performance tracking
         performanceTracker?.endFrame()
 
         // End frame validation
         if strict != .off {
             do {
-                try strictValidator?.endFrame()
+                try strictValidator?.endFrame(requireDrawCalls: encodedRenderPass)
             } catch {
                 if strict == .fail {
                     vrmLog("❌ [VRMRenderer] Frame validation failed: \(error)")
