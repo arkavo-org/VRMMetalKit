@@ -108,6 +108,24 @@ public struct RendererConfig: Sendable {
     public var strict: StrictLevel = .off
 
     /// Color-attachment pixel format. Defaults to `MTKView`'s standard `.bgra8Unorm`.
+    ///
+    /// Pipelines are compiled for this format, so the colour attachment of every
+    /// render pass handed to the renderer must use it.
+    ///
+    /// ## Output colour
+    /// The values the renderer writes do not depend on this format: it shades in
+    /// linear light, applies no transfer function of its own, and never branches on
+    /// the format's colour space. What the attachment holds is decided by the format.
+    /// - **`_srgb` formats** (`.bgra8Unorm_srgb`, `.rgba8Unorm_srgb`): Metal encodes
+    ///   on write, so the stored bytes are sRGB-encoded. Metal also treats the pass's
+    ///   `clearColor` as linear and encodes it; convert an sRGB-specified background
+    ///   to linear before passing it.
+    /// - **Non-sRGB formats** (the default `.bgra8Unorm`, `.rgba8Unorm`, float
+    ///   formats): the linear values are stored unencoded, and `clearColor` is stored
+    ///   as given. The bytes of an 8-bit `_srgb` attachment are the sRGB encoding of
+    ///   the bytes this produces.
+    ///
+    /// Alpha is never encoded.
     public var colorPixelFormat: MTLPixelFormat = .bgra8Unorm
 
     /// Enables Metal API validation in debug builds.
@@ -600,7 +618,7 @@ public final class StrictValidator {
     /// Active validation level (seeded from ``RendererConfig/strict`` and updatable at runtime).
     public var strict: StrictLevel
     private var drawCallCount = 0
-    private var frameErrors: [StrictModeError] = []
+    private(set) var frameErrors: [StrictModeError] = []
 
     /// Creates a validator bound to the supplied renderer configuration.
     public init(config: RendererConfig) {
@@ -633,9 +651,11 @@ public final class StrictValidator {
     }
 
     /// Performs end-of-frame validation (minimum draw-call count, summary logging in `.warn` mode).
-    public func endFrame() throws {
-        // Check minimum draw calls
-        if config.minDrawCallsPerFrame > 0 && drawCallCount < config.minDrawCallsPerFrame {
+    ///
+    /// - Parameter requireDrawCalls: Pass `false` for a frame that encodes no render
+    ///   pass by design, which skips the ``RendererConfig/minDrawCallsPerFrame`` check.
+    public func endFrame(requireDrawCalls: Bool = true) throws {
+        if requireDrawCalls && config.minDrawCallsPerFrame > 0 && drawCallCount < config.minDrawCallsPerFrame {
             try handle(.noDrawCalls(expected: config.minDrawCallsPerFrame))
         }
 
