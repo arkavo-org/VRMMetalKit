@@ -155,4 +155,38 @@ final class AsyncPipelineWarmupTests: XCTestCase {
             XCTAssertTrue(pso === results[0], "Concurrent async requests should resolve to one cached PSO instance")
         }
     }
+
+    @MainActor
+    func testAsyncWarmUpWithPersistentArchiveRoundTripsCleanly() async throws {
+        try skipOnBetaMetalDriverAborts()
+        guard let device else { throw XCTSkip("Metal device unavailable") }
+        guard VRMPipelineCache.isPersistentArchiveSupported else {
+            throw XCTSkip("Persistent binary archive unavailable on simulator")
+        }
+
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vrm-async-archive-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let config = RendererConfig(
+            strict: .off,
+            enablePipelineArchive: true,
+            pipelineArchiveDirectory: dir
+        )
+
+        // Cold async warm-up writes the archive off the cache lookup lock.
+        VRMPipelineCache.shared.clearCache()
+        let coldRenderer = await VRMRenderer.createAsync(device: device, config: config)
+        XCTAssertNotNil(coldRenderer.opaquePipelineState)
+        XCTAssertNotNil(coldRenderer.skinnedOpaquePipelineState)
+
+        let files = try FileManager.default.contentsOfDirectory(atPath: dir.path)
+        XCTAssertFalse(files.isEmpty, "Cold async warm-up should serialize the persistent binary archive")
+
+        // Warm async warm-up reloads from the preloaded archive cleanly.
+        VRMPipelineCache.shared.clearCache()
+        let warmRenderer = await VRMRenderer.createAsync(device: device, config: config)
+        XCTAssertNotNil(warmRenderer.opaquePipelineState)
+        XCTAssertNotNil(warmRenderer.skinnedOpaquePipelineState)
+    }
 }

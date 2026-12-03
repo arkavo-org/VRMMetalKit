@@ -53,17 +53,24 @@ public final class VRMPipelineCache: Sendable {
     /// Process-wide shared instance. ``VRMRenderer`` routes all pipeline lookups through this singleton.
     public static let shared = VRMPipelineCache()
 
-    private struct State {
+    private struct CacheState {
         var libraries: [String: MTLLibrary] = [:]
         var pipelineStates: [String: MTLRenderPipelineState] = [:]
         var computePipelineStates: [String: MTLComputePipelineState] = [:]
+    }
+
+    private struct ArchiveState {
         /// Optional on-disk archive; when present, pipeline builds are served
         /// from / recorded into it so compiled states survive process restarts.
         var archive: PipelineBinaryArchive?
         /// Set when a new pipeline is recorded into `archive`, so
         /// ``flushPersistentArchive()`` only writes when there is new content.
         var archiveDirty: Bool = false
-        /// Pipeline keys whose archive membership has been settled this
+        /// Incremented whenever `archiveDirty` transitions or a new miss is
+        /// recorded so `flushPersistentArchive()` only clears `archiveDirty`
+        /// if no newer miss landed while serialization was running outside the lock.
+        var dirtyGeneration: UInt64 = 0
+        /// Pipeline keys whose archive membership has been claimed this
         /// session (either probed as already present, or freshly recorded),
         /// so each key is probed/recorded at most once per archive session.
         var archivedKeys: Set<String> = []
@@ -76,21 +83,28 @@ public final class VRMPipelineCache: Sendable {
     }
 
     /// `MTLRenderPipelineDescriptor` is not `Sendable`; these are private
-    /// copies created and consumed exclusively inside the `_state` Mutex
-    /// critical sections (stored in `getPipelineState`, read in
-    /// `flushPersistentArchive`), so the Mutex itself provides the
-    /// serialization the compiler cannot see.
+    /// copies owned exclusively by `_archiveState` or passed across a single
+    /// pipeline build, so the Mutex provides the serialization the compiler
+    /// cannot see.
     private struct SessionDescriptor: @unchecked Sendable {
         let value: MTLRenderPipelineDescriptor
     }
 
-    private let _state: Mutex<State>
+    /// Fast lock protecting only in-memory cache maps (`libraries`, `pipelineStates`,
+    /// `computePipelineStates`). Never held across Metal compilation or archive I/O.
+    private let _state: Mutex<CacheState>
+    /// Separate lock protecting archive session metadata (`archive`, `archivedKeys`,
+    /// `sessionDescriptors`, `archiveDirty`). Never nested with `_state` or `_archiveIOLock`.
+    private let _archiveState: Mutex<ArchiveState>
+    /// Serializes mutating `MTLBinaryArchive` operations (`record`, `serialize`,
+    /// `rebuildAndSerialize`) without blocking cache lookups on `_state`.
+    private let _archiveIOLock: Mutex<Void>
 
     /// Bumped by ``clearCache()``. Callers that memoize pipeline states outside
     /// this cache compare it against the value their memo was populated at and
     /// drop the memo when it moves, so ``clearCache()`` reclaims their retained
     /// states and a reloaded shader library is picked up. Held in an atomic
-    /// rather than `State` so a memo can check it per draw without taking the
+    /// rather than `CacheState` so a memo can check it per draw without taking the
     /// `Mutex` — the lock avoidance is the whole point of memoizing.
     private let _generation = Atomic<UInt64>(0)
 
@@ -103,7 +117,9 @@ public final class VRMPipelineCache: Sendable {
     /// this initialiser exists so tests (and hosts wanting a private cache) can
     /// own cache state without polluting the process-wide instance.
     init() {
-        self._state = Mutex(State())
+        self._state = Mutex(CacheState())
+        self._archiveState = Mutex(ArchiveState())
+        self._archiveIOLock = Mutex(())
     }
 
     /// Returns the bundled MToon/SpringBone `MTLLibrary`, loading it from the package resources on first call.
@@ -162,53 +178,50 @@ public final class VRMPipelineCache: Sendable {
         descriptor: MTLRenderPipelineDescriptor,
         key: String
     ) throws -> MTLRenderPipelineState {
-        return try _state.withLock { state in
-            let pipelineState: MTLRenderPipelineState
-            if let cached = state.pipelineStates[key] {
-                vrmLog("[VRMPipelineCache] ✅ Using cached pipeline state: \(key)")
-                pipelineState = cached
-            } else {
-                vrmLog("[VRMPipelineCache] 🔨 Creating new pipeline state: \(key)")
-                let startTime = CACurrentMediaTime()
+        let pipelineState: MTLRenderPipelineState
+        let harvestDescriptor: MTLRenderPipelineDescriptor
 
-                #if DEBUG
-                descriptor.shaderValidation = .enabled
-                #endif
-                // When a persistent archive is active, point the descriptor at it
-                // so the build is a lookup if the function set is already harvested.
-                state.archive?.prepare(descriptor)
-                pipelineState = try device.makeRenderPipelineState(descriptor: descriptor)
+        if let cached = _state.withLock({ $0.pipelineStates[key] }) {
+            vrmLog("[VRMPipelineCache] ✅ Using cached pipeline state: \(key)")
+            pipelineState = cached
+            harvestDescriptor = descriptor
+        } else {
+            vrmLog("[VRMPipelineCache] 🔨 Creating new pipeline state: \(key)")
+            let startTime = CACurrentMediaTime()
 
-                let elapsed = (CACurrentMediaTime() - startTime) * 1000
-                vrmLog("[VRMPipelineCache] ✅ Pipeline state created in \(String(format: "%.2f", elapsed))ms")
-                state.pipelineStates[key] = pipelineState
+            let buildDescriptor = descriptor.copy() as! MTLRenderPipelineDescriptor
+            #if DEBUG
+            buildDescriptor.shaderValidation = .enabled
+            #endif
+            // When a persistent archive is active, point the descriptor at it
+            // so the build is a lookup if the function set is already harvested.
+            if let archive = _archiveState.withLock({ $0.archive }) {
+                archive.prepare(buildDescriptor)
             }
+            let compiled = try device.makeRenderPipelineState(descriptor: buildDescriptor)
 
-            // Harvest into the archive once per key — even on an in-memory cache
-            // hit. Without this, a pipeline already compiled before the archive
-            // was enabled (e.g. a non-first renderer) would never reach disk.
-            //
-            // A probe build with `.failOnBinaryArchiveMiss` distinguishes the
-            // two cases that previously fought each other: an archive hit
-            // records nothing and stays clean (a complete preloaded archive is
-            // never redundantly re-serialized on warm relaunch), while a miss
-            // dirties the archive — so a *partial* preloaded archive (a failed
-            // record, or an interrupted cold run) self-heals at flush instead
-            // of recompiling its missing variants cold on every launch.
-            // Preloaded archives cannot be appended to in place (see
-            // `PipelineBinaryArchive.wasPreloaded`), so for them the miss is
-            // only marked here and the heal happens in
-            // `flushPersistentArchive()` via rebuild. A record failure must
-            // never break rendering — degrade silently.
-            Self.harvestIntoArchiveIfNeeded(
-                state: &state,
-                device: device,
-                descriptor: descriptor,
-                key: key
-            )
+            let elapsed = (CACurrentMediaTime() - startTime) * 1000
+            vrmLog("[VRMPipelineCache] ✅ Pipeline state created in \(String(format: "%.2f", elapsed))ms")
 
-            return pipelineState
+            pipelineState = _state.withLock { state in
+                if let existing = state.pipelineStates[key] {
+                    return existing
+                }
+                state.pipelineStates[key] = compiled
+                return compiled
+            }
+            harvestDescriptor = buildDescriptor
         }
+
+        // Harvest into the archive outside `_state` so archive probing/recording
+        // never blocks concurrent cache lookups or library access.
+        harvestIntoArchiveIfNeeded(
+            device: device,
+            descriptor: harvestDescriptor,
+            key: key
+        )
+
+        return pipelineState
     }
 
     /// Asynchronously returns a cached `MTLRenderPipelineState` matching `key`,
@@ -217,7 +230,8 @@ public final class VRMPipelineCache: Sendable {
     ///
     /// Safe to invoke concurrently across a `TaskGroup` so multiple render
     /// pipelines compile in parallel off the main thread without blocking UI
-    /// startup.
+    /// startup. Archive probing and recording also run outside the cache lookup
+    /// lock so concurrent `getLibrary` / `getPipelineState` calls never stall.
     ///
     /// - Parameters:
     ///   - device: The `MTLDevice` used when the pipeline must be built.
@@ -231,78 +245,110 @@ public final class VRMPipelineCache: Sendable {
         descriptor: MTLRenderPipelineDescriptor,
         key: String
     ) async throws -> MTLRenderPipelineState {
-        let prepared: (cached: MTLRenderPipelineState?, buildDescriptor: SessionDescriptor?) = _state.withLock { state in
-            if let cached = state.pipelineStates[key] {
-                vrmLog("[VRMPipelineCache] ✅ Using cached pipeline state (async): \(key)")
-                Self.harvestIntoArchiveIfNeeded(
-                    state: &state,
-                    device: device,
-                    descriptor: descriptor,
-                    key: key
-                )
-                return (cached, nil)
-            }
-            let copy = descriptor.copy() as! MTLRenderPipelineDescriptor
-            #if DEBUG
-            copy.shaderValidation = .enabled
-            #endif
-            state.archive?.prepare(copy)
-            return (nil, SessionDescriptor(value: copy))
-        }
-
-        if let cached = prepared.cached {
+        if let cached = _state.withLock({ $0.pipelineStates[key] }) {
+            vrmLog("[VRMPipelineCache] ✅ Using cached pipeline state (async): \(key)")
+            harvestIntoArchiveIfNeeded(
+                device: device,
+                descriptor: descriptor,
+                key: key
+            )
             return cached
         }
 
-        let buildDescriptor = prepared.buildDescriptor!.value
+        let buildDescriptor = descriptor.copy() as! MTLRenderPipelineDescriptor
+        #if DEBUG
+        buildDescriptor.shaderValidation = .enabled
+        #endif
+        if let archive = _archiveState.withLock({ $0.archive }) {
+            archive.prepare(buildDescriptor)
+        }
+
         vrmLog("[VRMPipelineCache] 🔨 Creating new pipeline state (async): \(key)")
         let startTime = CACurrentMediaTime()
         let compiled = try await device.makeRenderPipelineState(descriptor: buildDescriptor)
         let elapsed = (CACurrentMediaTime() - startTime) * 1000
         vrmLog("[VRMPipelineCache] ✅ Pipeline state created (async) in \(String(format: "%.2f", elapsed))ms")
 
-        return _state.withLock { state in
-            let winner: MTLRenderPipelineState
+        let winner = _state.withLock { state -> MTLRenderPipelineState in
             if let existing = state.pipelineStates[key] {
-                winner = existing
-            } else {
-                state.pipelineStates[key] = compiled
-                winner = compiled
+                return existing
             }
-            Self.harvestIntoArchiveIfNeeded(
-                state: &state,
-                device: device,
-                descriptor: buildDescriptor,
-                key: key
-            )
-            return winner
+            state.pipelineStates[key] = compiled
+            return compiled
         }
+
+        harvestIntoArchiveIfNeeded(
+            device: device,
+            descriptor: buildDescriptor,
+            key: key
+        )
+        return winner
     }
 
-    private static func harvestIntoArchiveIfNeeded(
-        state: inout State,
+    /// Harvests `key` into the active persistent binary archive at most once per
+    /// archive session, without holding `_state` (the fast cache lookup lock).
+    ///
+    /// Claiming the key happens under `_archiveState`; probing with
+    /// `.failOnBinaryArchiveMiss` (preloaded archives only) runs lock-free;
+    /// mutating `archive.record(_:)` runs under `_archiveIOLock` so Metal's
+    /// archive mutation remains serialized against `flushPersistentArchive()`
+    /// while cache reads stay non-blocking.
+    private func harvestIntoArchiveIfNeeded(
         device: MTLDevice,
         descriptor: MTLRenderPipelineDescriptor,
         key: String
     ) {
-        if let archive = state.archive, !state.archivedKeys.contains(key) {
-            state.archivedKeys.insert(key)
-            archive.prepare(descriptor)
+        let claimed: (archive: PipelineBinaryArchive, probeDescriptor: SessionDescriptor)? = _archiveState.withLock { aState in
+            guard let archive = aState.archive, !aState.archivedKeys.contains(key) else {
+                return nil
+            }
+            aState.archivedKeys.insert(key)
             let cleanCopy = descriptor.copy() as! MTLRenderPipelineDescriptor
             cleanCopy.binaryArchives = nil
-            state.sessionDescriptors[key] = SessionDescriptor(value: cleanCopy)
+            aState.sessionDescriptors[key] = SessionDescriptor(value: cleanCopy)
+            let probeCopy = descriptor.copy() as! MTLRenderPipelineDescriptor
+            archive.prepare(probeCopy)
+            return (archive, SessionDescriptor(value: probeCopy))
+        }
+        guard let claimed else { return }
+
+        let archive = claimed.archive
+        let probeDescriptor = claimed.probeDescriptor.value
+
+        // A preloaded archive may already hold this variant; probe lock-free to
+        // avoid dirtying a complete archive on warm relaunch. A freshly created
+        // archive (`!wasPreloaded`) is guaranteed empty, so skip the probe.
+        if archive.wasPreloaded {
             let alreadyArchived = (try? device.makeRenderPipelineState(
-                descriptor: descriptor, options: [.failOnBinaryArchiveMiss], reflection: nil)) != nil
+                descriptor: probeDescriptor,
+                options: [.failOnBinaryArchiveMiss],
+                reflection: nil
+            )) != nil
             if !alreadyArchived {
-                if archive.wasPreloaded {
-                    state.archiveDirty = true
-                } else {
-                    do {
-                        try archive.record(descriptor)
-                        state.archiveDirty = true
-                    } catch {
-                        vrmLog("[VRMPipelineCache] ⚠️ Archive record failed for \(key): \(error)")
+                _archiveState.withLock { aState in
+                    if aState.archive === archive {
+                        aState.archiveDirty = true
+                        aState.dirtyGeneration &+= 1
                     }
+                }
+            }
+            return
+        }
+
+        var recorded = false
+        _archiveIOLock.withLock { _ in
+            do {
+                try archive.record(probeDescriptor)
+                recorded = true
+            } catch {
+                vrmLog("[VRMPipelineCache] ⚠️ Archive record failed for \(key): \(error)")
+            }
+        }
+        if recorded {
+            _archiveState.withLock { aState in
+                if aState.archive === archive {
+                    aState.archiveDirty = true
+                    aState.dirtyGeneration &+= 1
                 }
             }
         }
@@ -403,11 +449,12 @@ public final class VRMPipelineCache: Sendable {
         let url = PipelineBinaryArchive.cacheURL(
             in: directory, deviceName: device.name, shaderHash: shaderHash)
         let archive = try PipelineBinaryArchive(device: device, url: url)
-        _state.withLock { state in
-            state.archive = archive
-            state.archiveDirty = false
-            state.archivedKeys.removeAll(keepingCapacity: true)
-            state.sessionDescriptors.removeAll(keepingCapacity: true)
+        _archiveState.withLock { aState in
+            aState.archive = archive
+            aState.archiveDirty = false
+            aState.dirtyGeneration &+= 1
+            aState.archivedKeys.removeAll(keepingCapacity: true)
+            aState.sessionDescriptors.removeAll(keepingCapacity: true)
         }
     }
 
@@ -425,21 +472,32 @@ public final class VRMPipelineCache: Sendable {
     /// - Throws: the underlying Metal error if serialisation fails.
     @discardableResult
     public func flushPersistentArchive() throws -> Bool {
-        try _state.withLock { state in
-            guard let archive = state.archive, state.archiveDirty else { return false }
-            if archive.wasPreloaded {
+        let snapshot: (archive: PipelineBinaryArchive, dirtyGeneration: UInt64, descriptors: [SessionDescriptor])? = _archiveState.withLock { aState in
+            guard let archive = aState.archive, aState.archiveDirty else { return nil }
+            let descriptors = archive.wasPreloaded ? Array(aState.sessionDescriptors.values) : []
+            return (archive, aState.dirtyGeneration, descriptors)
+        }
+        guard let snapshot else { return false }
+
+        try _archiveIOLock.withLock { _ in
+            if snapshot.archive.wasPreloaded {
                 // Heal path: a preloaded archive with missing variants cannot
                 // be appended + re-serialized in place, so rewrite it from the
                 // session's descriptors (hits and misses alike — already-built
                 // pipelines record from the Metal compiler cache).
-                try archive.rebuildAndSerialize(
-                    descriptors: state.sessionDescriptors.values.map(\.value))
+                try snapshot.archive.rebuildAndSerialize(
+                    descriptors: snapshot.descriptors.map(\.value))
             } else {
-                try archive.serialize()
+                try snapshot.archive.serialize()
             }
-            state.archiveDirty = false
-            return true
         }
+
+        _archiveState.withLock { aState in
+            if aState.archive === snapshot.archive && aState.dirtyGeneration == snapshot.dirtyGeneration {
+                aState.archiveDirty = false
+            }
+        }
+        return true
     }
 
     /// Turns off on-disk pipeline persistence, dropping the in-memory archive
@@ -447,11 +505,12 @@ public final class VRMPipelineCache: Sendable {
     /// until ``enablePersistentArchive(device:directory:shaderHash:)`` is called
     /// again. The on-disk file is left intact.
     public func disablePersistentArchive() {
-        _state.withLock { state in
-            state.archive = nil
-            state.archiveDirty = false
-            state.archivedKeys.removeAll(keepingCapacity: true)
-            state.sessionDescriptors.removeAll(keepingCapacity: true)
+        _archiveState.withLock { aState in
+            aState.archive = nil
+            aState.archiveDirty = false
+            aState.dirtyGeneration &+= 1
+            aState.archivedKeys.removeAll(keepingCapacity: true)
+            aState.sessionDescriptors.removeAll(keepingCapacity: true)
         }
     }
 
@@ -488,13 +547,15 @@ public final class VRMPipelineCache: Sendable {
 
     /// Returns a snapshot of current cache occupancy. Useful for diagnostics dashboards.
     public func getStatistics() -> CacheStatistics {
-        return _state.withLock { state in
-            CacheStatistics(
-                libraryCount: state.libraries.count,
-                pipelineStateCount: state.pipelineStates.count,
-                persistentArchiveEnabled: state.archive != nil
-            )
+        let (libraryCount, pipelineStateCount) = _state.withLock { state in
+            (state.libraries.count, state.pipelineStates.count)
         }
+        let persistentArchiveEnabled = _archiveState.withLock { $0.archive != nil }
+        return CacheStatistics(
+            libraryCount: libraryCount,
+            pipelineStateCount: pipelineStateCount,
+            persistentArchiveEnabled: persistentArchiveEnabled
+        )
     }
 
     /// Snapshot of cache occupancy returned by ``getStatistics()``.
