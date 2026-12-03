@@ -98,7 +98,7 @@ public struct ARKitFaceBlendShapes: Sendable, Codable {
     /// Dictionary of blend shape names to weights (0-1)
     public let shapes: [String: Float]
 
-    /// Contiguous 52-float table indexed by ``ARKitBlendShape/rawValue`` for O(1) lookup.
+    /// Contiguous 52-float table indexed by ``ARKitBlendShape`` raw value for O(1) lookup.
     public let flatWeights: ContiguousArray<Float>
 
     /// Head transform matrix (4x4, column-major) representing head position and rotation
@@ -118,7 +118,7 @@ public struct ARKitFaceBlendShapes: Sendable, Codable {
         self.flatWeights = table
     }
 
-    /// Creates a blend shape snapshot directly from a 52-element weight buffer indexed by ``ARKitBlendShape/rawValue``.
+    /// Creates a blend shape snapshot directly from a 52-element weight buffer indexed by ``ARKitBlendShape`` raw value.
     public init(timestamp: TimeInterval, flatWeights: ContiguousArray<Float>, headTransform: simd_float4x4? = nil) {
         self.timestamp = timestamp
         self.headTransform = headTransform

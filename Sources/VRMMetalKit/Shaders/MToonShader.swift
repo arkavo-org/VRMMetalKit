@@ -577,14 +577,6 @@ public enum MToonOutlineWidthMode: String {
 
 // MARK: - Function Constant Specialization
 
-/// Feature flags used to specialize the MToon fragment shader at pipeline
-/// creation time via Metal function constants.
-///
-/// Each unique combination produces a distinct compiled pipeline where unused
-/// texture samples and alpha-mode branches are dead-stripped. The
-/// ``useMaterialFlags`` sentinel selects the dynamic fallback path that reads
-/// feature flags from the uniform buffer at runtime, matching the historical
-/// behavior.
 /// How many of the 3-point lights the specialized MToon fragment compiles.
 public enum MToonLightSpecialization: Sendable {
     public static let maxLights: UInt8 = 3
@@ -597,6 +589,14 @@ public enum MToonLightSpecialization: Sendable {
     }
 }
 
+/// Feature flags used to specialize the MToon fragment shader at pipeline
+/// creation time via Metal function constants.
+///
+/// Each unique combination produces a distinct compiled pipeline where unused
+/// texture samples and alpha-mode branches are dead-stripped. The
+/// ``useMaterialFlags`` sentinel selects the dynamic fallback path that reads
+/// feature flags from the uniform buffer at runtime, matching the historical
+/// behavior.
 public struct MToonFunctionConstantKey: Hashable, Sendable {
     /// When `true`, the shader reads feature flags from the uniform buffer
     /// instead of the function constants. This is the dynamic fallback path.

@@ -591,7 +591,7 @@ public enum VRMModifyPermission: String, Sendable {
 ///
 /// VRM 0.x stores MToon parameters in a document-level `materialProperties`
 /// array keyed by Unity property names (`_MainTex`, `_ShadeColor`, …). Use
-/// ``toMToonMaterial()`` to convert to the VRM 1.0 ``VRMMToonMaterial``
+/// ``toMToonMaterial(textures:)`` to convert to the VRM 1.0 ``VRMMToonMaterial``
 /// structure that the renderer consumes.
 public struct VRM0MaterialProperty: Sendable {
     /// Material display name.

@@ -177,7 +177,7 @@ public enum SpringBoneColliderAugmentor {
     /// Augmentation is skipped (returns `[]`) when the model has no humanoid or
     /// when it declares 32 or more authored collider groups (the 32-bit
     /// collider-group mask then has no free bit for the synthetic group; up to
-    /// 31 authored groups are supported — see ``colliderGroupBitCount``).
+    /// 31 authored groups are supported — see `colliderGroupBitCount`).
     ///
     /// - Parameters:
     ///   - model: The model whose humanoid skeleton drives generation.

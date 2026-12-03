@@ -3,7 +3,9 @@ name: Docs
 on:
   push:
     tags:
+      - '[0-9]*.[0-9]*.[0-9]*'
       - 'v*'
+      - '!*-*'
   workflow_dispatch:
 
 permissions:
@@ -25,11 +27,11 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Select Xcode with Swift 6.2
+      - name: Select Xcode with Swift 6.3
         run: |
-          XCODE=$(ls -d /Applications/Xcode_26* /Applications/Xcode_27* 2>/dev/null | sort -V | tail -1)
+          XCODE=$(ls -d /Applications/Xcode_27* /Applications/Xcode_28* 2>/dev/null | sort -V | tail -1)
           if [ -z "$XCODE" ]; then
-            echo "::error::No Xcode 26 (or newer) found"
+            echo "::error::No Xcode 27 (Swift 6.3+) found"
             ls /Applications | grep -i Xcode || true
             exit 1
           fi

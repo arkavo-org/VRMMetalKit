@@ -75,9 +75,8 @@ public struct ActiveMorph {
 ///    rebuilt each frame by ``buildActiveSet(weights:)``: weights with
 ///    absolute value above ``morphEpsilon`` are sorted by `|weight|`
 ///    descending and the top entries kept.
-/// 3. Per-primitive private-storage output buffers, allocated lazily by
-///    ``getOrCreateMorphedPositionBuffer(primitiveID:vertexCount:)`` and
-///    ``getOrCreateMorphedNormalBuffer(primitiveID:vertexCount:)``.
+/// 3. Per-primitive private-storage output buffers, allocated lazily per frame slot by
+///    ``getOrCreateMorphedPositionBuffer(for:vertexCount:frameSlot:)``.
 ///
 /// ### Active set and dispatch policy
 /// Every dispatch reads the active set: when the set is empty,
@@ -147,9 +146,11 @@ public final class VRMMorphTargetSystem {
         // loader, then fall back to the device's default library.
         var library: MTLLibrary?
 
+        var usedBundledLibrary = false
         do {
-            library = try VRMShaderLibraryLoader.loadBundledLibrary(device: device)
-            vrmLog("[VRMMorphTargetSystem] Using package Metal library (\(VRMShaderLibraryLoader.bundledLibraryName))")
+            library = try VRMPipelineCache.shared.getLibrary(device: device)
+            usedBundledLibrary = true
+            vrmLog("[VRMMorphTargetSystem] Using cached package Metal library (\(VRMShaderLibraryLoader.bundledLibraryName))")
         } catch {
             // Log the loader's actionable message before falling back, so the
             // slice-name + `make shaders` hint isn't lost when the default
@@ -175,26 +176,37 @@ public final class VRMMorphTargetSystem {
                 "Ensure shaders are compiled and bundled correctly."
             )
         }
-        
-        // Create pipeline from precompiled library (single code path, no JIT fallback)
+
+        // Create pipeline from precompiled library (cached across renderers when bundled)
         do {
-            #if DEBUG
-            let pipelineDesc = MTLComputePipelineDescriptor()
-            pipelineDesc.computeFunction = function
-            pipelineDesc.shaderValidation = .enabled
-            morphAccumulatePipelineState = try device.makeComputePipelineState(descriptor: pipelineDesc, options: [], reflection: nil)
-            if let sparseFunction = validLibrary.makeFunction(name: "morph_accumulate_positions_block_sparse") {
-                let sparseDesc = MTLComputePipelineDescriptor()
-                sparseDesc.computeFunction = sparseFunction
-                sparseDesc.shaderValidation = .enabled
-                morphAccumulateBlockSparsePipelineState = try device.makeComputePipelineState(descriptor: sparseDesc, options: [], reflection: nil)
+            if usedBundledLibrary {
+                morphAccumulatePipelineState = try VRMPipelineCache.shared.getComputePipelineState(
+                    device: device,
+                    functionName: "morph_accumulate_positions"
+                )
+                morphAccumulateBlockSparsePipelineState = try? VRMPipelineCache.shared.getComputePipelineState(
+                    device: device,
+                    functionName: "morph_accumulate_positions_block_sparse"
+                )
+            } else {
+                #if DEBUG
+                let pipelineDesc = MTLComputePipelineDescriptor()
+                pipelineDesc.computeFunction = function
+                pipelineDesc.shaderValidation = .enabled
+                morphAccumulatePipelineState = try device.makeComputePipelineState(descriptor: pipelineDesc, options: [], reflection: nil)
+                if let sparseFunction = validLibrary.makeFunction(name: "morph_accumulate_positions_block_sparse") {
+                    let sparseDesc = MTLComputePipelineDescriptor()
+                    sparseDesc.computeFunction = sparseFunction
+                    sparseDesc.shaderValidation = .enabled
+                    morphAccumulateBlockSparsePipelineState = try device.makeComputePipelineState(descriptor: sparseDesc, options: [], reflection: nil)
+                }
+                #else
+                morphAccumulatePipelineState = try device.makeComputePipelineState(function: function)
+                if let sparseFunction = validLibrary.makeFunction(name: "morph_accumulate_positions_block_sparse") {
+                    morphAccumulateBlockSparsePipelineState = try device.makeComputePipelineState(function: sparseFunction)
+                }
+                #endif
             }
-            #else
-            morphAccumulatePipelineState = try device.makeComputePipelineState(function: function)
-            if let sparseFunction = validLibrary.makeFunction(name: "morph_accumulate_positions_block_sparse") {
-                morphAccumulateBlockSparsePipelineState = try device.makeComputePipelineState(function: sparseFunction)
-            }
-            #endif
             vrmLog("[VRMMorphTargetSystem] Morph accumulate compute pipeline created from precompiled library")
         } catch {
             throw VRMMorphTargetError.failedToCreateComputePipeline(error.localizedDescription)

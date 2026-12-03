@@ -42,11 +42,11 @@ import Metal
 /// - ``AnimationPlayer`` — plays loaded animation clips against a model.
 public struct VRMMetalKit {
     /// Package version string (semver).
-    public static let version = "1.2.1"
+    public static let version = "2.0.0"
     /// Build date stamp for the bundled shader library and runtime.
-    public static let buildDate = "2026-10-18"
+    public static let buildDate = "2026-12-02"
     /// Pre-compiled shader library version tag, baked into the `.metallib` resource.
-    public static let shaderVersion = "v22-finish-outline-hair-shadow"
+    public static let shaderVersion = "v25-2.0-cosmetics-blocksparse"
 
     /// Initializes VRMMetalKit with a Metal device.
     ///
@@ -75,7 +75,7 @@ public struct VRMMetalKit {
 
     /// Loads a VRM model from in-memory data.
     ///
-    /// Convenience wrapper around ``VRMModel/load(from:filePath:device:)`` for raw `.vrm` bytes.
+    /// Convenience wrapper around ``VRMModel/load(from:filePath:device:options:)`` for raw `.vrm` bytes.
     public static func loadModel(from data: Data, device: MTLDevice? = nil) async throws -> VRMModel {
         return try await VRMModel.load(from: data, device: device)
     }

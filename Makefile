@@ -1,7 +1,7 @@
 # Makefile for VRMMetalKit shader compilation
 # Copyright 2025 Arkavo
 
-.PHONY: help style-lint cosmetics-qa shaders shaders-macos shaders-ios shaders-iossim shaders-visionos shaders-visionossim gltf-shaders clean test docs docs-static gputrace gputrace-baseline bench-baseline bench-gate bench-hotspots bench-visionos bench-visionos-sim
+.PHONY: help style-lint cosmetics-qa shaders shaders-macos shaders-ios shaders-iossim shaders-visionos shaders-visionossim gltf-shaders gltf-shaders-macos gltf-shaders-ios gltf-shaders-iossim gltf-shaders-visionos gltf-shaders-visionossim clean test docs docs-static gputrace gputrace-baseline bench-baseline bench-gate bench-hotspots bench-visionos bench-visionos-sim
 
 help:
 	@echo "VRMMetalKit Build Targets:"
@@ -11,7 +11,7 @@ help:
 	@echo "  make shaders-iossim- Compile only the iOS Simulator slice (FP16)"
 	@echo "  make shaders-visionos    - Compile only the visionOS device slice (FP16)"
 	@echo "  make shaders-visionossim - Compile only the visionOS Simulator slice (FP16)"
-	@echo "  make gltf-shaders  - Compile GLTFMetalKit (PBR) shaders into metallib"
+	@echo "  make gltf-shaders  - Compile all five GLTFMetalKit PBR metallib slices (macOS / iOS / iOS Sim / visionOS / visionOS Sim)"
 	@echo "  make clean         - Remove temporary build files"
 	@echo "  make test          - Run Swift tests"
 	@echo "  make style-lint    - Lint the repo-root VRM fixtures against the VRoid-lineage anime style profile"
@@ -124,23 +124,82 @@ shaders-visionossim:
 	@echo "📦 Output: Sources/VRMMetalKit/Resources/VRMMetalKitShaders_visionOSSimulator.metallib"
 	@ls -lh Sources/VRMMetalKit/Resources/VRMMetalKitShaders_visionOSSimulator.metallib
 
-# Compile GLTFMetalKit PBR shaders into a separate metallib so the
-# inanimate-object renderer can load them without dragging the MToon /
-# spring-bone kernels along. Same -Wall -Wextra -Werror policy as the
-# VRM shader build above.
-gltf-shaders:
-	@echo "🔨 Compiling GLTFMetalKit shaders..."
-	@mkdir -p /tmp/gltf-shaders
+# Compile GLTFMetalKit PBR shaders into five SDK-specific metallib slices so
+# the inanimate-object renderer works across macOS, iOS, and visionOS (device
+# and simulator) without dragging the MToon / spring-bone kernels along.
+# Same -Wall -Wextra -Werror and -std=metal4.0 policy as the VRM shader build.
+gltf-shaders: gltf-shaders-macos gltf-shaders-ios gltf-shaders-iossim gltf-shaders-visionos gltf-shaders-visionossim
+	@echo "✅ All GLTFMetalKit shader slices built"
+
+gltf-shaders-macos:
+	@echo "🔨 Compiling GLTFMetalKit macOS shaders..."
+	@mkdir -p /tmp/gltf-shaders-macos
 	@for file in Sources/GLTFMetalKit/Shaders/*.metal; do \
 		echo "  Compiling $$file..."; \
-		xcrun -sdk macosx metal -Wall -Wextra -Werror $(MSL_STD) \
+		$(XCRUN_METAL) -sdk macosx metal -Wall -Wextra -Werror $(MSL_STD) \
 			-mmacos-version-min=26.0 \
-			-c $$file -o /tmp/gltf-shaders/$$(basename $$file .metal).air; \
+			-c $$file -o /tmp/gltf-shaders-macos/$$(basename $$file .metal).air || exit 1; \
 	done
-	@xcrun metallib /tmp/gltf-shaders/*.air -o Sources/GLTFMetalKit/Resources/GLTFMetalKitShaders.metallib
-	@echo "✅ GLTFMetalKit shaders compiled"
+	@$(XCRUN_METAL) -sdk macosx metallib /tmp/gltf-shaders-macos/*.air \
+		-o Sources/GLTFMetalKit/Resources/GLTFMetalKitShaders.metallib
 	@echo "📦 Output: Sources/GLTFMetalKit/Resources/GLTFMetalKitShaders.metallib"
 	@ls -lh Sources/GLTFMetalKit/Resources/GLTFMetalKitShaders.metallib
+
+gltf-shaders-ios:
+	@echo "🔨 Compiling GLTFMetalKit iOS device shaders..."
+	@mkdir -p /tmp/gltf-shaders-ios
+	@for file in Sources/GLTFMetalKit/Shaders/*.metal; do \
+		echo "  Compiling $$file..."; \
+		$(XCRUN_METAL) -sdk iphoneos metal -Wall -Wextra -Werror $(MSL_STD) \
+			-mios-version-min=26.0 \
+			-c $$file -o /tmp/gltf-shaders-ios/$$(basename $$file .metal).air || exit 1; \
+	done
+	@$(XCRUN_METAL) -sdk iphoneos metallib /tmp/gltf-shaders-ios/*.air \
+		-o Sources/GLTFMetalKit/Resources/GLTFMetalKitShaders_iOS.metallib
+	@echo "📦 Output: Sources/GLTFMetalKit/Resources/GLTFMetalKitShaders_iOS.metallib"
+	@ls -lh Sources/GLTFMetalKit/Resources/GLTFMetalKitShaders_iOS.metallib
+
+gltf-shaders-iossim:
+	@echo "🔨 Compiling GLTFMetalKit iOS Simulator shaders..."
+	@mkdir -p /tmp/gltf-shaders-iossim
+	@for file in Sources/GLTFMetalKit/Shaders/*.metal; do \
+		echo "  Compiling $$file..."; \
+		$(XCRUN_METAL) -sdk iphonesimulator metal -Wall -Wextra -Werror $(MSL_STD) \
+			-mios-simulator-version-min=26.0 \
+			-c $$file -o /tmp/gltf-shaders-iossim/$$(basename $$file .metal).air || exit 1; \
+	done
+	@$(XCRUN_METAL) -sdk iphonesimulator metallib /tmp/gltf-shaders-iossim/*.air \
+		-o Sources/GLTFMetalKit/Resources/GLTFMetalKitShaders_iOSSimulator.metallib
+	@echo "📦 Output: Sources/GLTFMetalKit/Resources/GLTFMetalKitShaders_iOSSimulator.metallib"
+	@ls -lh Sources/GLTFMetalKit/Resources/GLTFMetalKitShaders_iOSSimulator.metallib
+
+gltf-shaders-visionos:
+	@echo "🔨 Compiling GLTFMetalKit visionOS device shaders..."
+	@mkdir -p /tmp/gltf-shaders-visionos
+	@for file in Sources/GLTFMetalKit/Shaders/*.metal; do \
+		echo "  Compiling $$file..."; \
+		$(XCRUN_METAL) -sdk xros metal -Wall -Wextra -Werror $(MSL_STD) \
+			-mtargetos=xros26.0 \
+			-c $$file -o /tmp/gltf-shaders-visionos/$$(basename $$file .metal).air || exit 1; \
+	done
+	@$(XCRUN_METAL) -sdk xros metallib /tmp/gltf-shaders-visionos/*.air \
+		-o Sources/GLTFMetalKit/Resources/GLTFMetalKitShaders_visionOS.metallib
+	@echo "📦 Output: Sources/GLTFMetalKit/Resources/GLTFMetalKitShaders_visionOS.metallib"
+	@ls -lh Sources/GLTFMetalKit/Resources/GLTFMetalKitShaders_visionOS.metallib
+
+gltf-shaders-visionossim:
+	@echo "🔨 Compiling GLTFMetalKit visionOS Simulator shaders..."
+	@mkdir -p /tmp/gltf-shaders-visionossim
+	@for file in Sources/GLTFMetalKit/Shaders/*.metal; do \
+		echo "  Compiling $$file..."; \
+		$(XCRUN_METAL) -sdk xrsimulator metal -Wall -Wextra -Werror $(MSL_STD) \
+			-mtargetos=xros26.0-simulator \
+			-c $$file -o /tmp/gltf-shaders-visionossim/$$(basename $$file .metal).air || exit 1; \
+	done
+	@$(XCRUN_METAL) -sdk xrsimulator metallib /tmp/gltf-shaders-visionossim/*.air \
+		-o Sources/GLTFMetalKit/Resources/GLTFMetalKitShaders_visionOSSimulator.metallib
+	@echo "📦 Output: Sources/GLTFMetalKit/Resources/GLTFMetalKitShaders_visionOSSimulator.metallib"
+	@ls -lh Sources/GLTFMetalKit/Resources/GLTFMetalKitShaders_visionOSSimulator.metallib
 
 # List functions in the compiled metallib
 list-functions:
@@ -150,7 +209,7 @@ list-functions:
 # Clean temporary files
 clean:
 	@echo "🗑️  Cleaning temporary files..."
-	@rm -rf /tmp/vrm-shaders /tmp/vrm-shaders-macos /tmp/vrm-shaders-ios /tmp/vrm-shaders-iossim /tmp/vrm-shaders-visionos /tmp/vrm-shaders-visionossim /tmp/gltf-shaders
+	@rm -rf /tmp/vrm-shaders /tmp/vrm-shaders-macos /tmp/vrm-shaders-ios /tmp/vrm-shaders-iossim /tmp/vrm-shaders-visionos /tmp/vrm-shaders-visionossim /tmp/gltf-shaders /tmp/gltf-shaders-macos /tmp/gltf-shaders-ios /tmp/gltf-shaders-iossim /tmp/gltf-shaders-visionos /tmp/gltf-shaders-visionossim
 	@echo "✅ Clean complete"
 
 # Run tests

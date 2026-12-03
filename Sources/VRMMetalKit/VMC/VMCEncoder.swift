@@ -22,7 +22,7 @@ import simd
 /// Rotations are read relative to each bone's rest pose and expressed as
 /// world-aligned deltas in Unity coordinates, which is what a normalized
 /// Unity rig would report as its local rotation. Feeding the output of
-/// ``frame(for:controller:convention:)`` back into a ``VMCDriver`` on the
+/// ``frame(for:controller:convention:time:)`` back into a ``VMCDriver`` on the
 /// same model reproduces the pose.
 public enum VMCEncoder {
 

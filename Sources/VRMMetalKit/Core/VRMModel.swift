@@ -30,7 +30,7 @@ import Synchronization
 ///
 /// ## Lifecycle
 /// 1. **Load** with ``VRMModel/load(from:device:options:)`` or
-///    ``VRMModel/load(from:filePath:device:)``. Pass a Metal device to make
+///    ``VRMModel/load(from:filePath:device:options:)``. Pass a Metal device to make
 ///    the model immediately ready for rendering; omit it to keep the model
 ///    CPU-only (for headless inspection or offline transforms).
 /// 2. **Use** the model with ``VRMRenderer`` and the animation/expression
@@ -1181,6 +1181,7 @@ public final class VRMModel: VRMSceneContent, @unchecked Sendable {
     ///   - augmentColliders: When true, synthesizes additive bone-derived
     ///     colliders (issue #309) and persists them on `springBone.syntheticColliders`
     ///     before sizing GPU buffers. Authored colliders are never mutated.
+    ///   - limits: Resource quotas enforced on spring-bone counts during initialization.
     /// - Throws: An error if buffer allocation fails.
     public func initializeSpringBoneGPUSystem(
         device: MTLDevice,

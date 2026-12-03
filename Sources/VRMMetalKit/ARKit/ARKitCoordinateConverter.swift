@@ -363,7 +363,7 @@ public struct ARKitCoordinateConverter {
 
     /// Convert hips translation from ARKit to glTF coordinate system
     ///
-    /// Applies the same 180° turn about Y as ``convertRootRotation``, so the
+    /// Applies the same 180° turn about Y as ``convertRootRotation(_:)``, so the
     /// translation stays consistent with the corrected root rotation:
     /// (x, y, z) → (-x, y, -z).
     public static func convertHipsTranslation(from transform: simd_float4x4) -> simd_float3 {

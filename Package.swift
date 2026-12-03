@@ -57,7 +57,11 @@ let package = Package(
                 "Shaders/IBLPrefilter.metal"
             ],
             resources: [
-                .copy("Resources/GLTFMetalKitShaders.metallib")
+                .copy("Resources/GLTFMetalKitShaders.metallib"),
+                .copy("Resources/GLTFMetalKitShaders_iOS.metallib"),
+                .copy("Resources/GLTFMetalKitShaders_iOSSimulator.metallib"),
+                .copy("Resources/GLTFMetalKitShaders_visionOS.metallib"),
+                .copy("Resources/GLTFMetalKitShaders_visionOSSimulator.metallib")
             ]
         ),
         .target(

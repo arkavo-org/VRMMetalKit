@@ -98,6 +98,10 @@ public final class CrowdFrameStepper {
     }
 
     /// - Parameters:
+    ///   - avatars: Crowd avatars managed and stepped together.
+    ///   - driver: Motion driver advancing root transforms and animation clips.
+    ///   - group: Optional cross-avatar SpringBone contact group.
+    ///   - fps: Fixed simulation frame rate used to derive the per-frame timestep.
     ///   - bodyContactMargin: enables Component A (contact-aware clamp) — the max
     ///     torso overlap allowed. `nil` leaves the driver's separation untouched.
     ///   - postural: enables Component B (postural yield) with these params; a

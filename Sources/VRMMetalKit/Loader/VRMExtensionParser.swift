@@ -98,6 +98,7 @@ public final class VRMExtensionParser {
     ///     Must decode to a `[String: Any]` dictionary.
     ///   - document: The parsed ``GLTFDocument``, used to resolve node and mesh references.
     ///   - filePath: Optional source path used to enrich error messages.
+    ///   - limits: Resource quotas enforced while parsing VRM extensions.
     /// - Returns: A ``VRMModel`` with spec version, meta, humanoid, and all parseable VRM subsystems populated.
     /// - Throws:
     ///   - ``VRMError/missingVRMExtension(filePath:suggestion:)`` if the extension is not a dictionary.

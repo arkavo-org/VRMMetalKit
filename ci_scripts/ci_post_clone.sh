@@ -7,3 +7,4 @@ set -euo pipefail
 
 cd "$CI_PRIMARY_REPOSITORY_PATH"
 make shaders
+make gltf-shaders

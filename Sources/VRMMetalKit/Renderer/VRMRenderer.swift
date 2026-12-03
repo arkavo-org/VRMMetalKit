@@ -128,15 +128,42 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
     // Pipeline states for different alpha modes (non-skinned)
     var opaquePipelineState: MTLRenderPipelineState?     // OPAQUE/MASK (no blending)
     var blendPipelineState: MTLRenderPipelineState?      // BLEND (blending enabled)
-    var wireframePipelineState: MTLRenderPipelineState?  // WIREFRAME (debug mode)
+    private var _wireframePipelineState: MTLRenderPipelineState?  // WIREFRAME (debug mode, lazy)
+    var wireframePipelineState: MTLRenderPipelineState? {
+        get { ensureWireframePipelineState() }
+        set { _wireframePipelineState = newValue }
+    }
 
     // Pipeline states for different alpha modes (skinned)
     var skinnedOpaquePipelineState: MTLRenderPipelineState?  // OPAQUE/MASK (no blending)
     var skinnedBlendPipelineState: MTLRenderPipelineState?   // BLEND (blending enabled)
-    
-    // Pipeline states for alpha-to-coverage (MASK materials with MSAA)
-    var maskAlphaToCoveragePipelineState: MTLRenderPipelineState?      // Non-skinned
-    var skinnedMaskAlphaToCoveragePipelineState: MTLRenderPipelineState? // Skinned
+
+    // Pipeline states for alpha-to-coverage (MASK materials with MSAA; built lazily unless MSAA+A2C is configured)
+    private var _maskAlphaToCoveragePipelineState: MTLRenderPipelineState?      // Non-skinned
+    private var _skinnedMaskAlphaToCoveragePipelineState: MTLRenderPipelineState? // Skinned
+    var maskAlphaToCoveragePipelineState: MTLRenderPipelineState? {
+        get { ensureMaskAlphaToCoveragePipelineState(skinned: false) }
+        set { _maskAlphaToCoveragePipelineState = newValue }
+    }
+    var skinnedMaskAlphaToCoveragePipelineState: MTLRenderPipelineState? {
+        get { ensureMaskAlphaToCoveragePipelineState(skinned: true) }
+        set { _skinnedMaskAlphaToCoveragePipelineState = newValue }
+    }
+    var hasCompiledMaskA2CPipeline: Bool { _maskAlphaToCoveragePipelineState != nil }
+    var hasCompiledSkinnedMaskA2CPipeline: Bool { _skinnedMaskAlphaToCoveragePipelineState != nil }
+    var hasCompiledWireframePipeline: Bool { _wireframePipelineState != nil }
+    var cachedWireframePipelineState: MTLRenderPipelineState? {
+        get { _wireframePipelineState }
+        set { _wireframePipelineState = newValue }
+    }
+    var cachedMaskAlphaToCoveragePipelineState: MTLRenderPipelineState? {
+        get { _maskAlphaToCoveragePipelineState }
+        set { _maskAlphaToCoveragePipelineState = newValue }
+    }
+    var cachedSkinnedMaskAlphaToCoveragePipelineState: MTLRenderPipelineState? {
+        get { _skinnedMaskAlphaToCoveragePipelineState }
+        set { _skinnedMaskAlphaToCoveragePipelineState = newValue }
+    }
     
     // Multisample texture for MSAA render targets
     var multisampleTexture: MTLTexture?
@@ -750,7 +777,7 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
     /// chain that rested against a collider can otherwise stay frozen if
     /// the collider later moves under the threshold (#423).
     ///
-    /// Write this from the same thread that drives ``encodeCompositorViews`` /
+    /// Write this from the same thread that drives ``encodeCompositorViews(commandBuffer:views:)`` /
     /// ``drawOffscreen(to:depth:commandBuffer:renderPassDescriptor:)`` (or
     /// before that thread starts). The value is a plain `Float` forwarded into
     /// `SpringBoneComputeSystem` with no lock; a concurrent setter racing
@@ -1381,7 +1408,16 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
     /// get a usable image immediately. Apps that want different lighting can
     /// call `setLight(_:direction:color:intensity:)` or `setup3PointLighting()`
     /// after init to override the defaults.
-    public init(device: MTLDevice, config: RendererConfig = RendererConfig(strict: .off)) {
+    ///
+    /// To avoid blocking `@MainActor` during app launch (for example on iOS
+    /// where synchronous Metal PSO compilation can trigger `HangTracer`),
+    /// prefer ``createAsync(device:config:)`` or pre-warm with
+    /// ``warmUpPipelines(device:config:)``.
+    public convenience init(device: MTLDevice, config: RendererConfig = RendererConfig(strict: .off)) {
+        self.init(device: device, config: config, managePipelineArchive: true)
+    }
+
+    init(device: MTLDevice, config: RendererConfig, managePipelineArchive: Bool) {
         self.device = device
         self.commandQueue = MetalQueueFactory.makeCommandQueue(device: device)!
         self.config = config
@@ -1445,15 +1481,19 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
         // an on-disk MTLBinaryArchive so the next launch reloads them instead
         // of recompiling (large win on mobile GPUs). Enabled before the builds,
         // flushed after. Failures degrade silently to plain in-memory caching.
-        let pipelineArchiveEnabled = Self.enablePipelineArchiveIfRequested(device: device, config: config)
+        let pipelineArchiveEnabled = managePipelineArchive
+            ? Self.enablePipelineArchiveIfRequested(device: device, config: config)
+            : false
 
         setupPipeline()
         vrmLog("[VRMRenderer] About to setup skinned pipeline...")
         setupSkinnedPipeline()
         vrmLog("[VRMRenderer] Finished setup skinned pipeline")
-        vrmLog("[VRMRenderer] About to setup sprite pipeline...")
-        setupSpritePipeline()
-        vrmLog("[VRMRenderer] Finished setup sprite pipeline")
+        if config.enableContactShadows {
+            vrmLog("[VRMRenderer] About to setup sprite pipeline...")
+            setupSpritePipeline()
+            vrmLog("[VRMRenderer] Finished setup sprite pipeline")
+        }
 
         if pipelineArchiveEnabled {
             _ = try? VRMPipelineCache.shared.flushPersistentArchive()
@@ -4534,8 +4574,11 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
         viewportSize: SIMD2<Float>
     ) {
         let opacity = contactShadowOpacity.isFinite ? max(0, min(contactShadowOpacity, 1)) : 0
-        guard opacity > 0,
-              let pipeline = spritePipelineState,
+        guard opacity > 0 else { return }
+        if spritePipelineState == nil {
+            setupSpritePipeline()
+        }
+        guard let pipeline = spritePipelineState,
               let vertexBuffer = spriteVertexBuffer,
               let indexBuffer = spriteIndexBuffer,
               let shadowTexture = contactShadowTexture ?? makeContactShadowTexture(),

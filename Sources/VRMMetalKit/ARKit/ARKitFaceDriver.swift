@@ -69,7 +69,7 @@ public enum SourcePriorityStrategy: Sendable {
 /// context — typically the main thread or the ARKit delegate's serial queue. The `@unchecked Sendable`
 /// conformance exists *only* so the driver can be stored inside `@MainActor`/actor-isolated types; it is
 /// **not** a claim of concurrent-call safety. This matches the documented single-writer contract of
-/// `VRMExpressionController` (see ``ConcurrencyStressTests`` — both are deliberately excluded from the
+/// `VRMExpressionController` (see `ConcurrencyStressTests` — both are deliberately excluded from the
 /// full-thread-safety stress suite). Racing `update(...)` from two threads is undefined behaviour; add an
 /// external lock if you must drive it from multiple queues.
 ///

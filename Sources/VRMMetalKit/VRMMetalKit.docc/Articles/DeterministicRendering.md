@@ -64,7 +64,7 @@ Two test files in this repository gate the contract and serve as the canonical e
 - `SpringBoneRendererDeterminismTests.testSynchronousSpringBoneIsDeterministicAcrossRendererRuns` — drives 15 swing frames through the renderer 12 times with `synchronousSpringBone = true` and no explicit `simulationDeltaTime`, asserts byte-identical `bonePosCurr` across every run. This is the bit-determinism gate for the renderer path; if it fails, the contract above is broken.
 - `MToonShadingBoundaryRenderTests` — renders three MToon material-boundary sweeps (`shadingShift`, `shadingToony`, `rimLightingMix`) and asserts each sweep produces distinct SHA256 hashes. This is the spec-equivalence gate; the determinism contract is what lets it use raw pixel hashes instead of SSIM thresholds.
 
-`SpringBoneAnimatedDeterminismTests` covers the sim-level (``SpringBoneComputeSystem``) path with an explicit `deltaTime`; pair it with the renderer-level test above for end-to-end coverage.
+`SpringBoneAnimatedDeterminismTests` covers the sim-level (`SpringBoneComputeSystem`) path with an explicit `deltaTime`; pair it with the renderer-level test above for end-to-end coverage.
 
 ## When to leave the flag off
 

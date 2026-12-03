@@ -50,8 +50,8 @@ import simd
 /// ### Freshness tracking
 /// To catch stale palettes, the system tracks per-skin update frame
 /// numbers. Callers must call ``beginFrame()`` and then either
-/// ``markAllSkinsUpdated(frameNumber:)`` or per-skin ``markSkinUpdated(skinIndex:)``
-/// each frame; ``verifySkinFreshness(skinIndex:frameNumber:)`` logs a
+/// ``markAllSkinsUpdated(frameNumber:)`` or per-skin ``markSkinUpdated(for:)``
+/// each frame; ``verifySkinFreshness(for:frameNumber:)`` logs a
 /// warning if a draw references a palette that wasn't refreshed for the
 /// current frame.
 public final class VRMSkinningSystem {

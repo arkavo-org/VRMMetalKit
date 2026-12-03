@@ -52,4 +52,6 @@ jobs:
         # for the same sources). Real freshness needs a content-
         # equivalence check via `xcrun metal-objdump` function-list
         # comparison — tracked separately as a #171 follow-up.
-        run: make shaders
+        run: |
+          make shaders
+          make gltf-shaders

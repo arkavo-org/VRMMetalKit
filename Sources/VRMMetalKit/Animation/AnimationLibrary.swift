@@ -24,7 +24,7 @@ public enum AnimationLibrary {
     ///
     /// Intended for visual smoke-tests where small animation deltas would be
     /// missed. The clip is intentionally loud; production avatars should use
-    /// authored VRMA content via ``loadClip(from:model:)`` instead.
+    /// authored VRMA content via ``loadClip(from:model:stripRuntimeOwnedTracks:rejectEmptyAnimation:)`` instead.
     public static func builtinSwayDance() -> AnimationClip {
         var clip = AnimationClip(duration: 2.0)  // Faster cycle for testing
 
@@ -138,12 +138,12 @@ public enum AnimationLibrary {
 
     /// Loads a `.vrma` (VRMC_vrm_animation) file from `url` and retargets it to `model`.
     ///
-    /// Delegates to ``VRMAnimationLoader/loadVRMA(from:model:)``. Pass the
+    /// Delegates to ``VRMAnimationLoader/loadVRMA(from:model:limits:stripRuntimeOwnedTracks:rejectEmptyAnimation:)``. Pass the
     /// target model so rest-pose retargeting can produce closures suited to
     /// its skeleton; passing `nil` falls back to a model-less identity
     /// retarget.
     ///
-    /// - Throws: Errors from ``VRMAnimationLoader/loadVRMA(from:model:)``
+    /// - Throws: Errors from ``VRMAnimationLoader/loadVRMA(from:model:limits:stripRuntimeOwnedTracks:rejectEmptyAnimation:)``
     ///   (file read, glTF parse, missing animation block).
     public static func loadClip(
         from url: URL,

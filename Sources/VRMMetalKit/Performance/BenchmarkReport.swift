@@ -272,7 +272,7 @@ public struct BenchmarkComparison: Equatable, Sendable {
     public var passed: Bool { deltas.allSatisfy(\.passed) }
 
     /// Compares the median and p95 of every phase present in BOTH reports.
-    /// Phases in only one report are skipped (and recorded in ``skippedPhases``).
+    /// Phases present in only one report are skipped.
     public static func compare(
         baseline: BenchmarkReport,
         current: BenchmarkReport,
