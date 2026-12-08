@@ -406,6 +406,48 @@ final class SpringBoneComputeSystemTests: XCTestCase {
                              "Tip joint j1 must deflect in +X under parent joint j0's gravity even when terminal j1 has all-zero parameters")
     }
 
+    /// Name-based `VRMSpringBoneOverride` matches the driving joint `joints[i]`
+    /// whose parameters govern segment `joints[i] → joints[i + 1]` and ignores
+    /// the inert terminal joint `joints[N - 1]`.
+    func testVRM1OverrideNamePredicateMatchesDrivingParentJoint() throws {
+        let system = try SpringBoneComputeSystem(device: device)
+        let model = try createThreeJointNonUniformChainModel()
+
+        // Match only "HairMid" (joints[1]), which drives bone slot 2 (HairMid → HairTip).
+        system.springBoneOverride = VRMSpringBoneOverride(
+            minGravityPower: 0.8,
+            maxStiffness: 0.2,
+            jointNameMatches: { $0 == "HairMid" }
+        )
+        try system.populateSpringBoneData(model: model)
+
+        guard let buffers = model.springBoneBuffers,
+              let boneParamsBuffer = buffers.boneParams else {
+            XCTFail("Spring-bone buffers not populated")
+            return
+        }
+        let ptr = boneParamsBuffer.contents().bindMemory(to: BoneParams.self, capacity: buffers.numBones)
+
+        // Slot 1 is driven by HairRoot (unmatched) -> untouched.
+        XCTAssertEqual(ptr[1].stiffness, 0.9, accuracy: 1e-6)
+        XCTAssertEqual(ptr[1].gravityPower, 0.25, accuracy: 1e-6)
+
+        // Slot 2 is driven by HairMid (matched) -> clamped.
+        XCTAssertEqual(ptr[2].stiffness, 0.2, accuracy: 1e-6)
+        XCTAssertEqual(ptr[2].gravityPower, 0.8, accuracy: 1e-6)
+
+        // Matching only the terminal node "HairTip" must not clamp any segment.
+        system.springBoneOverride = VRMSpringBoneOverride(
+            minGravityPower: 0.9,
+            maxStiffness: 0.1,
+            jointNameMatches: { $0 == "HairTip" }
+        )
+        try system.populateSpringBoneData(model: model)
+        XCTAssertEqual(ptr[1].stiffness, 0.9, accuracy: 1e-6)
+        XCTAssertEqual(ptr[2].stiffness, 0.45, accuracy: 1e-6)
+        XCTAssertEqual(ptr[2].gravityPower, 0.6, accuracy: 1e-6)
+    }
+
     // MARK: - Helper Methods
 
     private func createThreeJointNonUniformChainModel() throws -> VRMModel {
