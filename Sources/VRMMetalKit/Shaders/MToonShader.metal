@@ -1532,12 +1532,20 @@ fragment float4 mtoon_fragment_v2(VertexOut in [[stage_in]],
  }
  litColor += emissive;
 
+ // Rim lighting (MatCap + Parametric Rim) per VRMC_materials_mtoon-1.0 §Rim Lighting:
+ //   rim = (matcapFactor * matcap + parametricRim)
+ //         * rimMultiplyTexture
+ //         * mix(1, lighting, rimLightingMixFactor)
+ // Both MatCap and parametric rim share `rimMultiplyTexture` and `rimLightingMixFactor`,
+ // matching the MToon 1.0 spec, three-vrm (`mtoon.frag`), and UniVRM (`vrmc_materials_mtoon_lighting_mtoon.hlsl`).
+ mtoon_float3 rimColor = mtoon_float3(0.0);
+
  // MatCap (use flipped viewNormal for back faces)
  if (effectiveHasMatcapTexture) {
      mtoon_float2 matcapUV = mtoon_float2(calculateMatCapUV(float3(viewNormal)));
      float2 matcapSampleUV = applyUvRows(float2(matcapUV), material.matcapUvRow0, material.matcapUvRow1);
      mtoon_float3 matcapColor = mtoon_float3(matcapTexture.sample(textureSampler, matcapSampleUV).rgb);
-     litColor += matcapColor * mtoon_float3(material.matcapR, material.matcapG, material.matcapB);
+     rimColor += matcapColor * mtoon_float3(material.matcapR, material.matcapG, material.matcapB);
  }
 
  // Parametric rim lighting — fresnel computed in world space per MToon-1.0
@@ -1555,7 +1563,6 @@ fragment float4 mtoon_fragment_v2(VertexOut in [[stage_in]],
  // from the vertex shader (single matrix multiply with explicit `.xyz`
  // extraction); `viewDirection` is already world-space. This block mirrors
  // the `additiveDirectionalRim` path's coordinate-space handling below.
- mtoon_float3 rimColor = mtoon_float3(0.0);
  if (effectiveHasParametricRim) {
      mtoon_float3 parametricRimColorFactor = mtoon_float3(material.parametricRimColorR, material.parametricRimColorG, material.parametricRimColorB);
      float3 Nrim = normalize(in.worldNormal);
@@ -1567,24 +1574,26 @@ fragment float4 mtoon_fragment_v2(VertexOut in [[stage_in]],
      float rimF = pow(saturate(vf + material.parametricRimLiftFactor),
                       max(material.parametricRimFresnelPowerFactor, 1e-4f));
 
-     rimColor = parametricRimColorFactor * mtoon_float(rimF);
+     rimColor += parametricRimColorFactor * mtoon_float(rimF);
+ }
 
-     // Apply rim multiply texture (RGB color multiplier per VRMC_materials_mtoon-1.0)
+ // Apply shared rim multiply mask and rim lighting mix to the combined
+ // (matcap + parametric rim) term per VRMC_materials_mtoon-1.0 §Rim Lighting:
+ // at `rimLightingMixFactor`=0 rim is unaffected by scene light (unlit), at
+ // 1.0 rim is modulated by direct+indirect radiance (lit) (vrm-conformance #228).
+ if (effectiveHasMatcapTexture || effectiveHasParametricRim) {
      if (effectiveHasRimMultiplyTexture) {
          float2 rimUV = applyUvRows(uv, material.rimMultiplyUvRow0, material.rimMultiplyUvRow1);
          mtoon_float3 rimMask = saturate(mtoon_float3(rimMultiplyTexture.sample(textureSampler, rimUV).rgb));
          rimColor *= rimMask;
      }
- }
 
- // Apply rim lighting per MToon-1.0 spec — matches UniVRM and three-vrm:
- // at `rimLightingMixFactor`=0 rim is unaffected by scene light (unlit), at
- // 1.0 rim is modulated by direct+indirect radiance (lit) (vrm-conformance #228).
- if (any(rimColor > 0.0)) {
-     mtoon_float3 rimLightingFactor = mix(mtoon_float3(1.0),
-                                     directLight + indirectLight,
-                                     saturate(mtoon_float(material.rimLightingMixFactor)));
- litColor += rimColor * rimLightingFactor;
+     if (any(rimColor > 0.0)) {
+         mtoon_float3 rimLightingFactor = mix(mtoon_float3(1.0),
+                                              directLight + indirectLight,
+                                              saturate(mtoon_float(material.rimLightingMixFactor)));
+         litColor += rimColor * rimLightingFactor;
+     }
  }
 
  // Additive directional rim — opt-in via uniforms.additiveDirectionalRimEnabled.
