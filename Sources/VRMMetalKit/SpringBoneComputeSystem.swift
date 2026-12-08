@@ -2242,9 +2242,19 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
             chainColliderMasks.append(chain.colliderGroupMask)
 
             for jointIndexInChain in 0..<chain.jointNodes.count {
-                let currentNode = chain.jointNodes[jointIndexInChain]
-                let joint = chain.jointSettings[jointIndexInChain]
                 let isRootBone = (jointIndexInChain == 0)
+                // Per VRMC_springBone-1.0 §SpringBone Algorithm, joint i drives
+                // the segment from joint i (head) to joint i+1 (tail), and the
+                // terminal joint N-1 supplies only the final tail node transform
+                // (its parameters are ignored). Since the GPU kernels skip root
+                // bones (parentIndex == 0xFFFFFFFF) and simulate each non-root
+                // bone slot `k` as the tail of segment `k-1 → k`, slot `k > 0`
+                // reads settings from `chain.jointSettings[k - 1]`. Slot 0 keeps
+                // `jointSettings[0]` so buffer inspectors still see root metadata.
+                let settingsIndex = isRootBone ? 0 : (jointIndexInChain - 1)
+                let currentNode = chain.jointNodes[jointIndexInChain]
+                let settingsNode = chain.jointNodes[settingsIndex]
+                let joint = chain.jointSettings[settingsIndex]
 
                 if isRootBone {
                     rootBoneIndices.append(UInt32(boneIndex))
@@ -2261,7 +2271,7 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
                     stiffness: joint.stiffness,
                     dragForce: joint.dragForce,
                     gravityPower: joint.gravityPower,
-                    jointName: currentNode?.name
+                    jointName: settingsNode?.name
                 )
 
                 boneParams.append(BoneParams(
