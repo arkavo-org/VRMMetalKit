@@ -377,33 +377,31 @@ final class SpringBoneHandSkirtCollisionTests: XCTestCase {
         XCTAssertEqual(onResult.ringCount, 3,
                        "AvatarSample_U should detect its 3 skinned cloth sheets via mesh topology")
         XCTAssertTrue(onResult.hasRingNeighbors)
-        XCTAssertGreaterThanOrEqual(onResult.inheritedHemRadiusCount, 36,
-                                    "All lower-body terminal hem joints should inherit parent hitRadius")
 
-        // Verify Sleeve, Hair, and Bust chains are NEVER linked into rings, Sleeve hems stay 0,
-        // and no kinematic root joint (j == 0) ever receives a ring neighbor.
+        // Verify Sleeve, Hair, and Bust chains are NEVER linked into rings,
+        // no kinematic root joint (j == 0) ever receives a ring neighbor, and
+        // every non-root slot k carries parent joint (k - 1)'s hitRadius per VRM 1.0.
         var boneIdx = 0
         for spring in sb.springs where !spring.joints.isEmpty {
             let name = (spring.name ?? "").lowercased()
             let isSleeve = name.contains("sleeve")
             let isHairOrBust = name.contains("hair") || name.contains("bust")
-            for (j, joint) in spring.joints.enumerated() {
+            for (j, _) in spring.joints.enumerated() {
                 let aux = onResult.aux[boneIdx]
                 if j == 0 {
                     XCTAssertEqual(aux.ringLeft, SpringBoneSkirtRingDetector.noNeighbor,
                                    "Kinematic root joint must never receive ringLeft")
                     XCTAssertEqual(aux.ringRight, SpringBoneSkirtRingDetector.noNeighbor,
                                    "Kinematic root joint must never receive ringRight")
+                } else {
+                    XCTAssertEqual(aux.syntheticRadius, spring.joints[j - 1].hitRadius, accuracy: 1e-6,
+                                   "Non-root slot \(j) on '\(name)' must carry driving joint \(j - 1)'s hitRadius per VRM 1.0")
                 }
                 if isSleeve || isHairOrBust {
                     XCTAssertEqual(aux.ringLeft, SpringBoneSkirtRingDetector.noNeighbor,
                                    "Non-cloth-sheet chain '\(name)' must never receive ring neighbors")
                     XCTAssertEqual(aux.ringRight, SpringBoneSkirtRingDetector.noNeighbor,
                                    "Non-cloth-sheet chain '\(name)' must never receive ring neighbors")
-                }
-                if isSleeve && j == spring.joints.count - 1 {
-                    XCTAssertEqual(aux.syntheticRadius, joint.hitRadius, accuracy: 1e-6,
-                                   "ADR-007: stiff Sleeve terminal joint must not alter its hitRadius")
                 }
                 boneIdx += 1
             }
@@ -539,7 +537,10 @@ final class SpringBoneHandSkirtCollisionTests: XCTestCase {
 
         let result = SpringBoneSkirtRingDetector.buildCollisionAux(model: model, hasSyntheticColliders: true)
         XCTAssertEqual(result.ringCount, 1, "All 4 stitched cape panels should form 1 connected cloth sheet")
-        XCTAssertEqual(result.inheritedHemRadiusCount, 4, "All 4 cape terminals should inherit parent hitRadius")
+        for terminalBone in [1, 3, 5, 7] {
+            XCTAssertEqual(result.aux[terminalBone].syntheticRadius, 0.018, accuracy: 1e-6,
+                           "Cape terminal slot \(terminalBone) must carry driving parent joint hitRadius")
+        }
         // Chain 1 (bone 3) and chain 2 (bone 5) flank the unstitched 90° front slit:
         // despite being < 110° apart, they MUST NOT bridge because zero triangles connect them.
         XCTAssertNotEqual(result.aux[3].ringLeft, 5, "Unstitched front slit must not bridge (chain 1 -> chain 2)")
@@ -976,7 +977,7 @@ final class SpringBoneHandSkirtCollisionTests: XCTestCase {
         humanoid.humanBones[.upperChest] = VRMHumanoid.VRMHumanBone(node: 3)
 
         var nodes: [VRMNode] = [hips, spine, chest, upperChest]
-        func addTwoJointChain(parent: VRMNode, name: String, rootOffset: SIMD3<Float>, tipOffset: SIMD3<Float>) -> VRMSpring {
+        func addThreeJointZeroPenultimateChain(parent: VRMNode, name: String, rootOffset: SIMD3<Float>, midOffset: SIMD3<Float>, tipOffset: SIMD3<Float>) -> VRMSpring {
             let rIdx = nodes.count
             let rNode = VRMNode(index: rIdx, gltfNode: GLTFNode(name: "\(name)_0"))
             rNode.translation = rootOffset
@@ -985,33 +986,44 @@ final class SpringBoneHandSkirtCollisionTests: XCTestCase {
             parent.children.append(rNode)
             nodes.append(rNode)
 
+            let mIdx = nodes.count
+            let mNode = VRMNode(index: mIdx, gltfNode: GLTFNode(name: "\(name)_1"))
+            mNode.translation = midOffset
+            mNode.parent = rNode
+            mNode.updateLocalMatrix()
+            rNode.children.append(mNode)
+            nodes.append(mNode)
+
             let tIdx = nodes.count
-            let tNode = VRMNode(index: tIdx, gltfNode: GLTFNode(name: "\(name)_1"))
+            let tNode = VRMNode(index: tIdx, gltfNode: GLTFNode(name: "\(name)_2"))
             tNode.translation = tipOffset
-            tNode.parent = rNode
+            tNode.parent = mNode
             tNode.updateLocalMatrix()
-            rNode.children.append(tNode)
+            mNode.children.append(tNode)
             nodes.append(tNode)
 
+            // Penultimate joint has hitRadius == 0 so VRM 1.0 parent indexing gives 0
+            // on the terminal slot; only eligible lower-body downward chains inherit j0's 0.02.
             var j0 = VRMSpringJoint(node: rIdx); j0.hitRadius = 0.02
-            var j1 = VRMSpringJoint(node: tIdx); j1.hitRadius = 0.0
+            var j1 = VRMSpringJoint(node: mIdx); j1.hitRadius = 0.0
+            var j2 = VRMSpringJoint(node: tIdx); j2.hitRadius = 0.0
             var sp = VRMSpring(name: name)
-            sp.joints = [j0, j1]
+            sp.joints = [j0, j1, j2]
             return sp
         }
 
         // 1. Standalone necktie under upperChest (hangs down, NOT part of a cloth sheet) -> must NOT inherit.
-        let necktie = addTwoJointChain(parent: upperChest, name: "Necktie",
-                                       rootOffset: SIMD3(0, 0, 0.08), tipOffset: SIMD3(0, -0.18, 0))
+        let necktie = addThreeJointZeroPenultimateChain(parent: upperChest, name: "Necktie",
+                                                        rootOffset: SIMD3(0, 0, 0.08), midOffset: SIMD3(0, -0.09, 0), tipOffset: SIMD3(0, -0.09, 0))
         // 2. Standalone chest ribbon under chest -> must NOT inherit.
-        let chestRibbon = addTwoJointChain(parent: chest, name: "ChestRibbon",
-                                           rootOffset: SIMD3(0.05, 0, 0.08), tipOffset: SIMD3(0, -0.14, 0))
+        let chestRibbon = addThreeJointZeroPenultimateChain(parent: chest, name: "ChestRibbon",
+                                                            rootOffset: SIMD3(0.05, 0, 0.08), midOffset: SIMD3(0, -0.07, 0), tipOffset: SIMD3(0, -0.07, 0))
         // 3. Upward-pointing waist antenna under hips -> must NOT inherit (does not hang downward).
-        let waistUp = addTwoJointChain(parent: hips, name: "WaistWing",
-                                       rootOffset: SIMD3(0, 0, -0.10), tipOffset: SIMD3(0, 0.16, -0.04))
-        // 4. Downward-hanging waist sash under hips -> MUST inherit parent hitRadius.
-        let waistSash = addTwoJointChain(parent: hips, name: "WaistSash",
-                                         rootOffset: SIMD3(0.12, -0.02, 0.04), tipOffset: SIMD3(0, -0.22, 0))
+        let waistUp = addThreeJointZeroPenultimateChain(parent: hips, name: "WaistWing",
+                                                        rootOffset: SIMD3(0, 0, -0.10), midOffset: SIMD3(0, 0.08, -0.02), tipOffset: SIMD3(0, 0.08, -0.02))
+        // 4. Downward-hanging waist sash under hips -> MUST inherit ancestor hitRadius.
+        let waistSash = addThreeJointZeroPenultimateChain(parent: hips, name: "WaistSash",
+                                                          rootOffset: SIMD3(0.12, -0.02, 0.04), midOffset: SIMD3(0, -0.11, 0), tipOffset: SIMD3(0, -0.11, 0))
 
         model.nodes = nodes
         hips.updateWorldTransform()
@@ -1021,16 +1033,60 @@ final class SpringBoneHandSkirtCollisionTests: XCTestCase {
         model.springBone = sb
 
         let result = SpringBoneSkirtRingDetector.buildCollisionAux(model: model, hasSyntheticColliders: true)
-        XCTAssertEqual(result.aux.count, 8)
-        XCTAssertEqual(result.aux[1].syntheticRadius, 0.0, accuracy: 1e-6,
-                       "Unlinked upperChest necktie must not inherit terminal hitRadius via hips ancestry")
-        XCTAssertEqual(result.aux[3].syntheticRadius, 0.0, accuracy: 1e-6,
-                       "Unlinked chest ribbon must not inherit terminal hitRadius via hips ancestry")
+        XCTAssertEqual(result.aux.count, 12)
+        XCTAssertEqual(result.aux[2].syntheticRadius, 0.0, accuracy: 1e-6,
+                       "Unlinked upperChest necktie must not inherit ancestor hitRadius via hips ancestry")
         XCTAssertEqual(result.aux[5].syntheticRadius, 0.0, accuracy: 1e-6,
-                       "Upward-pointing hips accessory must not inherit terminal hitRadius")
-        XCTAssertEqual(result.aux[7].syntheticRadius, 0.02, accuracy: 1e-6,
-                       "Downward-hanging hips sash must inherit parent hitRadius")
+                       "Unlinked chest ribbon must not inherit ancestor hitRadius via hips ancestry")
+        XCTAssertEqual(result.aux[8].syntheticRadius, 0.0, accuracy: 1e-6,
+                       "Upward-pointing hips accessory must not inherit ancestor hitRadius")
+        XCTAssertEqual(result.aux[11].syntheticRadius, 0.02, accuracy: 1e-6,
+                       "Downward-hanging hips sash must inherit ancestor hitRadius when penultimate hitRadius is 0")
         XCTAssertEqual(result.inheritedHemRadiusCount, 1)
+    }
+
+    /// Regression for non-uniform hitRadius chains (e.g. 0.01 -> 0.06 -> 0.0):
+    /// `aux[k].syntheticRadius` must align with VRM 1.0 parent indexing (`joints[k - 1].hitRadius`)
+    /// so `max(boneParams[k].radius, aux[k].syntheticRadius)` does not inflate slot 1 to 0.06.
+    func testNonUniformHitRadiusChainDoesNotInflateSyntheticRadiusFromChildJoint() throws {
+        let gltfJson = #"{"asset":{"version":"2.0"}}"#
+        let gltf = try JSONDecoder().decode(GLTFDocument.self, from: Data(gltfJson.utf8))
+        let humanoid = VRMHumanoid()
+        let model = VRMModel(specVersion: .v1_0, meta: VRMMeta(licenseUrl: ""), humanoid: humanoid, gltf: gltf)
+
+        let hips = VRMNode(index: 0, gltfNode: GLTFNode(name: "Hips"))
+        hips.translation = SIMD3<Float>(0, 0.9, 0)
+        hips.updateLocalMatrix()
+        humanoid.humanBones[.hips] = VRMHumanoid.VRMHumanBone(node: 0)
+
+        let n0 = VRMNode(index: 1, gltfNode: GLTFNode(name: "Skirt_0"))
+        n0.translation = SIMD3<Float>(0.1, -0.05, 0)
+        n0.parent = hips; hips.children.append(n0); n0.updateLocalMatrix()
+        let n1 = VRMNode(index: 2, gltfNode: GLTFNode(name: "Skirt_1"))
+        n1.translation = SIMD3<Float>(0, -0.1, 0)
+        n1.parent = n0; n0.children.append(n1); n1.updateLocalMatrix()
+        let n2 = VRMNode(index: 3, gltfNode: GLTFNode(name: "Skirt_2"))
+        n2.translation = SIMD3<Float>(0, -0.1, 0)
+        n2.parent = n1; n1.children.append(n2); n2.updateLocalMatrix()
+
+        model.nodes = [hips, n0, n1, n2]
+        hips.updateWorldTransform()
+
+        var j0 = VRMSpringJoint(node: 1); j0.hitRadius = 0.01
+        var j1 = VRMSpringJoint(node: 2); j1.hitRadius = 0.06
+        var j2 = VRMSpringJoint(node: 3); j2.hitRadius = 0.0
+        var sp = VRMSpring(name: "WideningSkirt")
+        sp.joints = [j0, j1, j2]
+        var sb = VRMSpringBone()
+        sb.springs = [sp]
+        model.springBone = sb
+
+        let result = SpringBoneSkirtRingDetector.buildCollisionAux(model: model, hasSyntheticColliders: true)
+        XCTAssertEqual(result.aux.count, 3)
+        XCTAssertEqual(result.aux[1].syntheticRadius, 0.01, accuracy: 1e-6,
+                       "Slot 1 (segment j0 -> j1) must carry j0.hitRadius (0.01), not j1.hitRadius (0.06)")
+        XCTAssertEqual(result.aux[2].syntheticRadius, 0.06, accuracy: 1e-6,
+                       "Slot 2 (segment j1 -> j2) must carry j1.hitRadius (0.06), not terminal j2.hitRadius (0.0)")
     }
 
     // MARK: - 4. GPU Kernel: Chord Collision, Hem Radius Scoping & Determinism
