@@ -377,10 +377,14 @@ final class SpringBoneHandSkirtCollisionTests: XCTestCase {
         XCTAssertEqual(onResult.ringCount, 3,
                        "AvatarSample_U should detect its 3 skinned cloth sheets via mesh topology")
         XCTAssertTrue(onResult.hasRingNeighbors)
+        XCTAssertEqual(onResult.inheritedHemRadiusCount, 0,
+                       "AvatarSample_U authors a non-zero hitRadius on every driving joint, so VRM 1.0 parent indexing leaves nothing for step-3 fallback inheritance")
 
-        // Verify Sleeve, Hair, and Bust chains are NEVER linked into rings,
+        // Confirm Sleeve, Hair, and Bust chains are NEVER linked into rings,
         // no kinematic root joint (j == 0) ever receives a ring neighbor, and
-        // every non-root slot k carries parent joint (k - 1)'s hitRadius per VRM 1.0.
+        // every non-root slot k carries parent joint (k - 1)'s hitRadius per VRM 1.0
+        // (matching BoneParams[k].radius; step-3 fallback does not fire on AvatarSample_U
+        // because all 68 springs author non-zero hitRadius on every driving joint).
         var boneIdx = 0
         for spring in sb.springs where !spring.joints.isEmpty {
             let name = (spring.name ?? "").lowercased()
@@ -394,8 +398,11 @@ final class SpringBoneHandSkirtCollisionTests: XCTestCase {
                     XCTAssertEqual(aux.ringRight, SpringBoneSkirtRingDetector.noNeighbor,
                                    "Kinematic root joint must never receive ringRight")
                 } else {
-                    XCTAssertEqual(aux.syntheticRadius, spring.joints[j - 1].hitRadius, accuracy: 1e-6,
-                                   "Non-root slot \(j) on '\(name)' must carry driving joint \(j - 1)'s hitRadius per VRM 1.0")
+                    let drivingRadius = spring.joints[j - 1].hitRadius
+                    if j < spring.joints.count - 1 || drivingRadius > 0 {
+                        XCTAssertEqual(aux.syntheticRadius, drivingRadius, accuracy: 1e-6,
+                                       "Non-root slot \(j) on '\(name)' must carry driving joint \(j - 1)'s hitRadius per VRM 1.0")
+                    }
                 }
                 if isSleeve || isHairOrBust {
                     XCTAssertEqual(aux.ringLeft, SpringBoneSkirtRingDetector.noNeighbor,
@@ -971,12 +978,26 @@ final class SpringBoneHandSkirtCollisionTests: XCTestCase {
         upperChest.updateLocalMatrix()
         chest.children.append(upperChest)
 
+        let leftUpperArm = VRMNode(index: 4, gltfNode: GLTFNode(name: "LeftUpperArm"))
+        leftUpperArm.translation = SIMD3<Float>(0.15, 0.05, 0)
+        leftUpperArm.parent = upperChest
+        leftUpperArm.updateLocalMatrix()
+        upperChest.children.append(leftUpperArm)
+
+        let leftLowerArm = VRMNode(index: 5, gltfNode: GLTFNode(name: "LeftLowerArm"))
+        leftLowerArm.translation = SIMD3<Float>(0.24, 0, 0)
+        leftLowerArm.parent = leftUpperArm
+        leftLowerArm.updateLocalMatrix()
+        leftUpperArm.children.append(leftLowerArm)
+
         humanoid.humanBones[.hips] = VRMHumanoid.VRMHumanBone(node: 0)
         humanoid.humanBones[.spine] = VRMHumanoid.VRMHumanBone(node: 1)
         humanoid.humanBones[.chest] = VRMHumanoid.VRMHumanBone(node: 2)
         humanoid.humanBones[.upperChest] = VRMHumanoid.VRMHumanBone(node: 3)
+        humanoid.humanBones[.leftUpperArm] = VRMHumanoid.VRMHumanBone(node: 4)
+        humanoid.humanBones[.leftLowerArm] = VRMHumanoid.VRMHumanBone(node: 5)
 
-        var nodes: [VRMNode] = [hips, spine, chest, upperChest]
+        var nodes: [VRMNode] = [hips, spine, chest, upperChest, leftUpperArm, leftLowerArm]
         func addThreeJointZeroPenultimateChain(parent: VRMNode, name: String, rootOffset: SIMD3<Float>, midOffset: SIMD3<Float>, tipOffset: SIMD3<Float>) -> VRMSpring {
             let rIdx = nodes.count
             let rNode = VRMNode(index: rIdx, gltfNode: GLTFNode(name: "\(name)_0"))
@@ -1024,16 +1045,20 @@ final class SpringBoneHandSkirtCollisionTests: XCTestCase {
         // 4. Downward-hanging waist sash under hips -> MUST inherit ancestor hitRadius.
         let waistSash = addThreeJointZeroPenultimateChain(parent: hips, name: "WaistSash",
                                                           rootOffset: SIMD3(0.12, -0.02, 0.04), midOffset: SIMD3(0, -0.11, 0), tipOffset: SIMD3(0, -0.11, 0))
+        // 5. ADR-007: downward-hanging sleeve under leftLowerArm -> MUST be excluded from step-3
+        //    synthetic hem-radius inheritance and ring linking (arm-ancestor exclusion).
+        let armSleeve = addThreeJointZeroPenultimateChain(parent: leftLowerArm, name: "Sleeve",
+                                                          rootOffset: SIMD3(0.04, -0.02, 0), midOffset: SIMD3(0, -0.09, 0), tipOffset: SIMD3(0, -0.09, 0))
 
         model.nodes = nodes
         hips.updateWorldTransform()
 
         var sb = VRMSpringBone()
-        sb.springs = [necktie, chestRibbon, waistUp, waistSash]
+        sb.springs = [necktie, chestRibbon, waistUp, waistSash, armSleeve]
         model.springBone = sb
 
         let result = SpringBoneSkirtRingDetector.buildCollisionAux(model: model, hasSyntheticColliders: true)
-        XCTAssertEqual(result.aux.count, 12)
+        XCTAssertEqual(result.aux.count, 15)
         XCTAssertEqual(result.aux[2].syntheticRadius, 0.0, accuracy: 1e-6,
                        "Unlinked upperChest necktie must not inherit ancestor hitRadius via hips ancestry")
         XCTAssertEqual(result.aux[5].syntheticRadius, 0.0, accuracy: 1e-6,
@@ -1042,6 +1067,12 @@ final class SpringBoneHandSkirtCollisionTests: XCTestCase {
                        "Upward-pointing hips accessory must not inherit ancestor hitRadius")
         XCTAssertEqual(result.aux[11].syntheticRadius, 0.02, accuracy: 1e-6,
                        "Downward-hanging hips sash must inherit ancestor hitRadius when penultimate hitRadius is 0")
+        XCTAssertEqual(result.aux[14].syntheticRadius, 0.0, accuracy: 1e-6,
+                       "ADR-007: arm-descendant Sleeve chain must be excluded from step-3 synthetic hem-radius inheritance")
+        XCTAssertEqual(result.aux[14].ringLeft, SpringBoneSkirtRingDetector.noNeighbor,
+                       "ADR-007: arm-descendant Sleeve chain must never receive ring neighbors")
+        XCTAssertEqual(result.aux[14].ringRight, SpringBoneSkirtRingDetector.noNeighbor,
+                       "ADR-007: arm-descendant Sleeve chain must never receive ring neighbors")
         XCTAssertEqual(result.inheritedHemRadiusCount, 1)
     }
 
