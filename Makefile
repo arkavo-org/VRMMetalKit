@@ -56,7 +56,7 @@ shaders: shaders-macos shaders-ios shaders-iossim shaders-visionos shaders-visio
 
 shaders-macos:
 	@echo "🔨 Compiling macOS shaders (FP16)..."
-	@mkdir -p /tmp/vrm-shaders-macos
+	@rm -rf /tmp/vrm-shaders-macos && mkdir -p /tmp/vrm-shaders-macos
 	@for file in Sources/VRMMetalKit/Shaders/*.metal; do \
 		echo "  Compiling $$file..."; \
 		$(XCRUN_METAL) -sdk macosx metal -Wall -Wextra -Werror $(MSL_STD) \
@@ -70,7 +70,7 @@ shaders-macos:
 
 shaders-ios:
 	@echo "🔨 Compiling iOS device shaders (FP16)..."
-	@mkdir -p /tmp/vrm-shaders-ios
+	@rm -rf /tmp/vrm-shaders-ios && mkdir -p /tmp/vrm-shaders-ios
 	@for file in Sources/VRMMetalKit/Shaders/*.metal; do \
 		echo "  Compiling $$file..."; \
 		$(XCRUN_METAL) -sdk iphoneos metal -Wall -Wextra -Werror $(MSL_STD) \
@@ -84,7 +84,7 @@ shaders-ios:
 
 shaders-iossim:
 	@echo "🔨 Compiling iOS Simulator shaders (FP16)..."
-	@mkdir -p /tmp/vrm-shaders-iossim
+	@rm -rf /tmp/vrm-shaders-iossim && mkdir -p /tmp/vrm-shaders-iossim
 	@for file in Sources/VRMMetalKit/Shaders/*.metal; do \
 		echo "  Compiling $$file..."; \
 		$(XCRUN_METAL) -sdk iphonesimulator metal -Wall -Wextra -Werror $(MSL_STD) \
@@ -98,7 +98,7 @@ shaders-iossim:
 
 shaders-visionos:
 	@echo "🔨 Compiling visionOS device shaders (FP16)..."
-	@mkdir -p /tmp/vrm-shaders-visionos
+	@rm -rf /tmp/vrm-shaders-visionos && mkdir -p /tmp/vrm-shaders-visionos
 	@for file in Sources/VRMMetalKit/Shaders/*.metal; do \
 		echo "  Compiling $$file..."; \
 		$(XCRUN_METAL) -sdk xros metal -Wall -Wextra -Werror $(MSL_STD) \
@@ -112,7 +112,7 @@ shaders-visionos:
 
 shaders-visionossim:
 	@echo "🔨 Compiling visionOS Simulator shaders (FP16)..."
-	@mkdir -p /tmp/vrm-shaders-visionossim
+	@rm -rf /tmp/vrm-shaders-visionossim && mkdir -p /tmp/vrm-shaders-visionossim
 	@for file in Sources/VRMMetalKit/Shaders/*.metal; do \
 		echo "  Compiling $$file..."; \
 		$(XCRUN_METAL) -sdk xrsimulator metal -Wall -Wextra -Werror $(MSL_STD) \
@@ -133,7 +133,7 @@ gltf-shaders: gltf-shaders-macos gltf-shaders-ios gltf-shaders-iossim gltf-shade
 
 gltf-shaders-macos:
 	@echo "🔨 Compiling GLTFMetalKit macOS shaders..."
-	@mkdir -p /tmp/gltf-shaders-macos
+	@rm -rf /tmp/gltf-shaders-macos && mkdir -p /tmp/gltf-shaders-macos
 	@for file in Sources/GLTFMetalKit/Shaders/*.metal; do \
 		echo "  Compiling $$file..."; \
 		$(XCRUN_METAL) -sdk macosx metal -Wall -Wextra -Werror $(MSL_STD) \
@@ -147,7 +147,7 @@ gltf-shaders-macos:
 
 gltf-shaders-ios:
 	@echo "🔨 Compiling GLTFMetalKit iOS device shaders..."
-	@mkdir -p /tmp/gltf-shaders-ios
+	@rm -rf /tmp/gltf-shaders-ios && mkdir -p /tmp/gltf-shaders-ios
 	@for file in Sources/GLTFMetalKit/Shaders/*.metal; do \
 		echo "  Compiling $$file..."; \
 		$(XCRUN_METAL) -sdk iphoneos metal -Wall -Wextra -Werror $(MSL_STD) \
@@ -161,7 +161,7 @@ gltf-shaders-ios:
 
 gltf-shaders-iossim:
 	@echo "🔨 Compiling GLTFMetalKit iOS Simulator shaders..."
-	@mkdir -p /tmp/gltf-shaders-iossim
+	@rm -rf /tmp/gltf-shaders-iossim && mkdir -p /tmp/gltf-shaders-iossim
 	@for file in Sources/GLTFMetalKit/Shaders/*.metal; do \
 		echo "  Compiling $$file..."; \
 		$(XCRUN_METAL) -sdk iphonesimulator metal -Wall -Wextra -Werror $(MSL_STD) \
@@ -175,7 +175,7 @@ gltf-shaders-iossim:
 
 gltf-shaders-visionos:
 	@echo "🔨 Compiling GLTFMetalKit visionOS device shaders..."
-	@mkdir -p /tmp/gltf-shaders-visionos
+	@rm -rf /tmp/gltf-shaders-visionos && mkdir -p /tmp/gltf-shaders-visionos
 	@for file in Sources/GLTFMetalKit/Shaders/*.metal; do \
 		echo "  Compiling $$file..."; \
 		$(XCRUN_METAL) -sdk xros metal -Wall -Wextra -Werror $(MSL_STD) \
@@ -189,7 +189,7 @@ gltf-shaders-visionos:
 
 gltf-shaders-visionossim:
 	@echo "🔨 Compiling GLTFMetalKit visionOS Simulator shaders..."
-	@mkdir -p /tmp/gltf-shaders-visionossim
+	@rm -rf /tmp/gltf-shaders-visionossim && mkdir -p /tmp/gltf-shaders-visionossim
 	@for file in Sources/GLTFMetalKit/Shaders/*.metal; do \
 		echo "  Compiling $$file..."; \
 		$(XCRUN_METAL) -sdk xrsimulator metal -Wall -Wextra -Werror $(MSL_STD) \

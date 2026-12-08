@@ -190,6 +190,89 @@ final class MToonShaderGPUTests: XCTestCase {
         )
     }
 
+    /// Expected exact set of shader functions in the bundled `VRMMetalKitShaders`
+    /// library. Update this list intentionally when adding or removing shader entry
+    /// points; both stale leftover kernels (e.g., from an uncleaned temp dir) and
+    /// accidentally dropped functions must fail CI immediately.
+    static let expectedMetallibFunctionNames: Set<String> = [
+        // CosmeticComposite.metal
+        "cosmetic_composite_finish",
+        "cosmetic_composite_layer",
+        "cosmetic_copy_base",
+        "cosmetic_finalize_output",
+        "cosmetic_fused_color_stack",
+        // DebugShaders.metal
+        "debug_alpha_probe_fragment",
+        "debug_clip_space_fragment",
+        "debug_clip_space_vertex",
+        "debug_depth_fragment",
+        "debug_joints_fragment",
+        "debug_joints_weights_vertex",
+        "debug_skinned_vertex",
+        "debug_texture_fragment",
+        "debug_unlit_fragment",
+        "debug_unlit_vertex",
+        "debug_weights_fragment",
+        // MorphAccumulate.metal
+        "morph_accumulate_combined",
+        "morph_accumulate_normals",
+        "morph_accumulate_positions",
+        "morph_accumulate_positions_block_sparse",
+        // MToonShader.metal
+        "mtoon_debug_matcap_uv",
+        "mtoon_debug_nl",
+        "mtoon_debug_outline_width",
+        "mtoon_debug_ramp",
+        "mtoon_debug_rim",
+        "mtoon_depth_vertex",
+        "mtoon_fragment_debug",
+        "mtoon_fragment_v2",
+        "mtoon_outline_fragment",
+        "mtoon_outline_vertex",
+        "mtoon_vertex",
+        // SkinnedShader.metal
+        "skinned_deform_stream",
+        "skinned_mtoon_depth_vertex",
+        "skinned_mtoon_outline_vertex",
+        "skinned_mtoon_vertex",
+        "skinned_vertex",
+        // SpringBone*.metal
+        "springBoneApplyCenterDelta",
+        "springBoneCollideCapsules",
+        "springBoneCollidePlanes",
+        "springBoneCollideSpheres",
+        "springBoneCopyParentPositions",
+        "springBoneDistance",
+        "springBoneKinematic",
+        "springBonePredict",
+        // SpriteShader.metal
+        "sprite_fragment",
+        "sprite_instanced_vertex",
+        "sprite_premultiplied_fragment",
+        "sprite_vertex",
+    ]
+
+    /// Asserts exact set equality between `MTLLibrary.functionNames` in the
+    /// bundled `VRMMetalKitShaders` library and `expectedMetallibFunctionNames`,
+    /// catching both stale leftover kernels and missing functions.
+    func testMetallibFunctionNamesEqualExpectedList() throws {
+        let library = try VRMPipelineCache.shared.getLibrary(device: device)
+        let actual = Set(library.functionNames)
+        let expected = Self.expectedMetallibFunctionNames
+
+        let missing = expected.subtracting(actual).sorted()
+        let unexpected = actual.subtracting(expected).sorted()
+
+        XCTAssertEqual(
+            actual,
+            expected,
+            "Bundled VRMMetalKitShaders function manifest mismatch. " +
+            "Missing: [\(missing.joined(separator: ", "))]; " +
+            "Unexpected/stale: [\(unexpected.joined(separator: ", "))]. " +
+            "Run 'make shaders' and update expectedMetallibFunctionNames if intentional."
+        )
+    }
+
     /// Test metallib file size as a quick sanity check.
     /// An incomplete metallib (compiling only 1 of 10 files) was 70KB.
     /// A complete metallib should be ~280KB+.
