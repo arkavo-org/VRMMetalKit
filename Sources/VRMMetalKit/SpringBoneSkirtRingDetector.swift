@@ -228,11 +228,17 @@ enum SpringBoneSkirtRingDetector {
                 jointWorldPositions: jointPositions
             ))
 
-            for joint in spring.joints {
+            for jointIdx in spring.joints.indices {
+                // Match VRM 1.0 segment indexing (same as BoneParams.radius):
+                // non-root slot k simulates segment k-1 → k and uses
+                // joints[k-1].hitRadius so `max(boneRadius, aux.syntheticRadius)`
+                // never inflates slot k with child joint k's radius on chains
+                // with non-uniform hitRadius.
+                let settingsIdx = jointIdx == 0 ? 0 : (jointIdx - 1)
                 aux.append(SpringBoneCollisionAux(
                     ringLeft: noNeighbor,
                     ringRight: noNeighbor,
-                    syntheticRadius: joint.hitRadius,
+                    syntheticRadius: spring.joints[settingsIdx].hitRadius,
                     flags: 0
                 ))
                 boneIndex += 1

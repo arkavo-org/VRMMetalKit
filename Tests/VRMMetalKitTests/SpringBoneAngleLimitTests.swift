@@ -138,20 +138,23 @@ final class SpringBoneAngleLimitTests: XCTestCase {
             translations: [SIMD3<Float>(0, 1, 0), SIMD3<Float>(0, -1, 0)]
         )
 
-        // Root anchor (no gravity, no stiffness — driven by animation).
+        // Head of segment 0 → 1: per VRMC_springBone-1.0 §SpringBone Algorithm,
+        // `joints[0]` carries the stiffness, gravity, drag, and angleLimit that
+        // drive the segment to its child `joints[1]`.
         var anchor = SpringBoneTestFixtures.defaultJoint(node: 0)
-        anchor.stiffness = 0.0
-        anchor.gravityPower = 0.0
-        anchor.dragForce = 0.4
-
-        // Physics joint with strong lateral gravity.
-        var phys = SpringBoneTestFixtures.defaultJoint(node: 1)
-        phys.stiffness = 0.0           // no restoring force — only the cone clamps
-        phys.gravityPower = 5.0
+        anchor.stiffness = 0.0           // no restoring force — only the cone clamps
+        anchor.gravityPower = 5.0
         // Mostly horizontal so the joint wants to swing well past any cone.
-        phys.gravityDir = simd_normalize(SIMD3<Float>(1, -0.1, 0))
-        phys.dragForce = 0.4
-        phys.angleLimit = angleLimitRadians
+        anchor.gravityDir = simd_normalize(SIMD3<Float>(1, -0.1, 0))
+        anchor.dragForce = 0.4
+        anchor.angleLimit = angleLimitRadians
+
+        // Terminal tail joint (VRM 1.0 ignores its physics parameters).
+        var phys = SpringBoneTestFixtures.defaultJoint(node: 1)
+        phys.stiffness = 0.0
+        phys.gravityPower = 0.0
+        phys.dragForce = 0.0
+        phys.angleLimit = 0.0
 
         var spring = VRMSpring(name: "AngleLimitSpring")
         spring.joints = [anchor, phys]

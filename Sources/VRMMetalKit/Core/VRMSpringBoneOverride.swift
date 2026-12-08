@@ -21,9 +21,12 @@ import Foundation
 /// source `.vrm` file.
 ///
 /// All fields default to `nil`, which is a strict no-op: authored values pass
-/// through unchanged. When a clamp is set, it applies only to joints whose node
-/// name satisfies `jointNameMatches` (or to every named joint when the predicate
-/// is `nil`). Joints whose node has no name are never touched.
+/// through unchanged. When a clamp is set, it applies to each authored VRM 1.0
+/// driving joint `joints[i]` (the head joint whose parameters govern segment
+/// `joints[i] → joints[i + 1]`) whose node name satisfies `jointNameMatches`
+/// (or to every named driving joint when the predicate is `nil`). The terminal
+/// tail entry `joints[N - 1]` has no simulated parameters and is ignored;
+/// joints whose node has no name are never touched.
 ///
 /// Recommended values for assets where hair joints author `gravityPower = 0` and
 /// `stiffness ≈ 0.85` (e.g., AvatarSample_A_1.0):

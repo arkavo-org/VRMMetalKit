@@ -339,7 +339,258 @@ final class SpringBoneComputeSystemTests: XCTestCase {
                        "synchronous update() must zero stale GPU sleep flags before dispatching kernels")
     }
 
+    // MARK: - VRM 1.0 Joint-Parameter Indexing Tests
+
+    /// Per VRMC_springBone-1.0 §SpringBone Algorithm, `joints[i]` drives the
+    /// segment `joints[i] → joints[i + 1]` (stiffness, dragForce, gravityPower,
+    /// gravityDir, hitRadius, angleLimit). The terminal entry `joints[N - 1]`
+    /// supplies only the tail node transform and its parameters are ignored
+    /// (routinely all zeros on VRM 1.0 assets such as AvatarSample_A/U).
+    func testVRM1JointParametersDriveSegmentToNextJointAndIgnoreTerminalJoint() throws {
+        let system = try SpringBoneComputeSystem(device: device)
+        let model = try createThreeJointNonUniformChainModel()
+
+        try system.populateSpringBoneData(model: model)
+
+        guard let buffers = model.springBoneBuffers,
+              let boneParamsBuffer = buffers.boneParams else {
+            XCTFail("Spring-bone buffers not populated")
+            return
+        }
+        let ptr = boneParamsBuffer.contents().bindMemory(to: BoneParams.self, capacity: buffers.numBones)
+
+        // Bone slot 1 simulates segment j0 → j1, so it must carry j0's settings.
+        XCTAssertEqual(ptr[1].stiffness, 0.9, accuracy: 1e-6)
+        XCTAssertEqual(ptr[1].drag, 0.5, accuracy: 1e-6)
+        XCTAssertEqual(ptr[1].gravityPower, 0.25, accuracy: 1e-6)
+        XCTAssertEqual(ptr[1].gravityDir.x, 0.0, accuracy: 1e-5)
+        XCTAssertEqual(ptr[1].gravityDir.y, -1.0, accuracy: 1e-5)
+        XCTAssertEqual(ptr[1].gravityDir.z, 0.0, accuracy: 1e-5)
+        XCTAssertEqual(ptr[1].radius, 0.025, accuracy: 1e-6)
+        XCTAssertEqual(ptr[1].angleLimit, 0.6, accuracy: 1e-6)
+
+        // Bone slot 2 simulates segment j1 → j2, so it must carry j1's settings
+        // and ignore terminal joint j2's all-zero parameters.
+        XCTAssertEqual(ptr[2].stiffness, 0.45, accuracy: 1e-6)
+        XCTAssertEqual(ptr[2].drag, 0.35, accuracy: 1e-6)
+        XCTAssertEqual(ptr[2].gravityPower, 0.6, accuracy: 1e-6)
+        XCTAssertEqual(ptr[2].gravityDir.x, 1.0, accuracy: 1e-5)
+        XCTAssertEqual(ptr[2].gravityDir.y, 0.0, accuracy: 1e-5)
+        XCTAssertEqual(ptr[2].gravityDir.z, 0.0, accuracy: 1e-5)
+        XCTAssertEqual(ptr[2].radius, 0.015, accuracy: 1e-6)
+        XCTAssertEqual(ptr[2].angleLimit, 0.3, accuracy: 1e-6)
+    }
+
+    /// End-to-end GPU check: on a 2-joint VRM 1.0 chain whose terminal joint has
+    /// all-zero parameters (as in AvatarSample_A and AvatarSample_U), the tip
+    /// must still deflect under its parent joint's gravity rather than running
+    /// free with zero stiffness, drag, gravity, and hitRadius.
+    func testVRM1TerminalJointWithZeroSettingsUsesParentGravityOnGPU() throws {
+        let system = try SpringBoneComputeSystem(device: device)
+        let model = try createTwoJointSidewaysGravityModel()
+
+        try system.populateSpringBoneData(model: model)
+        model.springBoneGlobalParams?.settlingFrames = 0
+
+        for _ in 0..<60 {
+            system.update(model: model, deltaTime: 1.0 / 60.0)
+        }
+
+        guard let buffers = model.springBoneBuffers,
+              let currBuf = buffers.bonePosCurr else {
+            XCTFail("Missing bonePosCurr buffer")
+            return
+        }
+        let pos = currBuf.contents().bindMemory(to: SIMD3<Float>.self, capacity: buffers.numBones)
+        XCTAssertGreaterThan(pos[1].x, 0.05,
+                             "Tip joint j1 must deflect in +X under parent joint j0's gravity even when terminal j1 has all-zero parameters")
+    }
+
+    /// Name-based `VRMSpringBoneOverride` matches the driving joint `joints[i]`
+    /// whose parameters govern segment `joints[i] → joints[i + 1]` and ignores
+    /// the inert terminal joint `joints[N - 1]`.
+    func testVRM1OverrideNamePredicateMatchesDrivingParentJoint() throws {
+        let system = try SpringBoneComputeSystem(device: device)
+        let model = try createThreeJointNonUniformChainModel()
+
+        // Match only "HairMid" (joints[1]), which drives bone slot 2 (HairMid → HairTip).
+        system.springBoneOverride = VRMSpringBoneOverride(
+            minGravityPower: 0.8,
+            maxStiffness: 0.2,
+            jointNameMatches: { $0 == "HairMid" }
+        )
+        try system.populateSpringBoneData(model: model)
+
+        guard let buffers = model.springBoneBuffers,
+              let boneParamsBuffer = buffers.boneParams else {
+            XCTFail("Spring-bone buffers not populated")
+            return
+        }
+        let ptr = boneParamsBuffer.contents().bindMemory(to: BoneParams.self, capacity: buffers.numBones)
+
+        // Slot 1 is driven by HairRoot (unmatched) -> untouched.
+        XCTAssertEqual(ptr[1].stiffness, 0.9, accuracy: 1e-6)
+        XCTAssertEqual(ptr[1].gravityPower, 0.25, accuracy: 1e-6)
+
+        // Slot 2 is driven by HairMid (matched) -> clamped.
+        XCTAssertEqual(ptr[2].stiffness, 0.2, accuracy: 1e-6)
+        XCTAssertEqual(ptr[2].gravityPower, 0.8, accuracy: 1e-6)
+
+        // Matching only the terminal node "HairTip" must not clamp any segment.
+        system.springBoneOverride = VRMSpringBoneOverride(
+            minGravityPower: 0.9,
+            maxStiffness: 0.1,
+            jointNameMatches: { $0 == "HairTip" }
+        )
+        try system.populateSpringBoneData(model: model)
+        XCTAssertEqual(ptr[1].stiffness, 0.9, accuracy: 1e-6)
+        XCTAssertEqual(ptr[2].stiffness, 0.45, accuracy: 1e-6)
+        XCTAssertEqual(ptr[2].gravityPower, 0.6, accuracy: 1e-6)
+    }
+
     // MARK: - Helper Methods
+
+    private func createThreeJointNonUniformChainModel() throws -> VRMModel {
+        let builder = VRMBuilder()
+        let model = try builder.setSkeleton(.defaultHumanoid).build()
+        model.device = device
+
+        func makeNode(index: Int, name: String, translation: SIMD3<Float>, parent: VRMNode?) throws -> VRMNode {
+            let json = """
+            {"name":"\(name)","translation":[\(translation.x),\(translation.y),\(translation.z)],"rotation":[0,0,0,1],"scale":[1,1,1]}
+            """
+            let gltfNode = try JSONDecoder().decode(GLTFNode.self, from: Data(json.utf8))
+            let node = VRMNode(index: index, gltfNode: gltfNode)
+            if let parent {
+                node.parent = parent
+                parent.children.append(node)
+            }
+            return node
+        }
+
+        let baseIndex = model.nodes.count
+        let n0 = try makeNode(index: baseIndex, name: "HairRoot", translation: SIMD3<Float>(0, 1.5, 0), parent: nil)
+        let n1 = try makeNode(index: baseIndex + 1, name: "HairMid", translation: SIMD3<Float>(0, -0.1, 0), parent: n0)
+        let n2 = try makeNode(index: baseIndex + 2, name: "HairTip", translation: SIMD3<Float>(0, -0.1, 0), parent: n1)
+        n0.updateWorldTransform()
+        model.nodes.append(contentsOf: [n0, n1, n2])
+
+        var j0 = VRMSpringJoint(node: baseIndex)
+        j0.stiffness = 0.9
+        j0.dragForce = 0.5
+        j0.gravityPower = 0.25
+        j0.gravityDir = SIMD3<Float>(0, -1, 0)
+        j0.hitRadius = 0.025
+        j0.angleLimit = 0.6
+
+        var j1 = VRMSpringJoint(node: baseIndex + 1)
+        j1.stiffness = 0.45
+        j1.dragForce = 0.35
+        j1.gravityPower = 0.6
+        j1.gravityDir = SIMD3<Float>(1, 0, 0)
+        j1.hitRadius = 0.015
+        j1.angleLimit = 0.3
+
+        // VRM 1.0 terminal joint: all zeros (must be ignored by the solver).
+        var j2 = VRMSpringJoint(node: baseIndex + 2)
+        j2.stiffness = 0.0
+        j2.dragForce = 0.0
+        j2.gravityPower = 0.0
+        j2.gravityDir = SIMD3<Float>(0, 1, 0)
+        j2.hitRadius = 0.0
+        j2.angleLimit = 0.0
+
+        var spring = VRMSpring(name: "NonUniformHairChain")
+        spring.joints = [j0, j1, j2]
+
+        var springBone = VRMSpringBone()
+        springBone.springs = [spring]
+        model.springBone = springBone
+
+        let buffers = SpringBoneBuffers(device: device)
+        buffers.allocateBuffers(numBones: 3, numSpheres: 0, numCapsules: 0)
+        model.springBoneBuffers = buffers
+        model.springBoneGlobalParams = SpringBoneGlobalParams(
+            gravity: .zero,
+            dtSub: Float(1.0 / 120.0),
+            windAmplitude: 0.0,
+            windFrequency: 0.0,
+            windPhase: 0.0,
+            windDirection: SIMD3<Float>(1, 0, 0),
+            substeps: 1,
+            numBones: 3,
+            numSpheres: 0,
+            numCapsules: 0,
+            numPlanes: 0,
+            settlingFrames: 0
+        )
+        return model
+    }
+
+    private func createTwoJointSidewaysGravityModel() throws -> VRMModel {
+        let builder = VRMBuilder()
+        let model = try builder.setSkeleton(.defaultHumanoid).build()
+        model.device = device
+
+        func makeNode(index: Int, name: String, translation: SIMD3<Float>, parent: VRMNode?) throws -> VRMNode {
+            let json = """
+            {"name":"\(name)","translation":[\(translation.x),\(translation.y),\(translation.z)],"rotation":[0,0,0,1],"scale":[1,1,1]}
+            """
+            let gltfNode = try JSONDecoder().decode(GLTFNode.self, from: Data(json.utf8))
+            let node = VRMNode(index: index, gltfNode: gltfNode)
+            if let parent {
+                node.parent = parent
+                parent.children.append(node)
+            }
+            return node
+        }
+
+        let baseIndex = model.nodes.count
+        let n0 = try makeNode(index: baseIndex, name: "ChainRoot", translation: SIMD3<Float>(0, 1.0, 0), parent: nil)
+        let n1 = try makeNode(index: baseIndex + 1, name: "ChainTip", translation: SIMD3<Float>(0, -0.2, 0), parent: n0)
+        n0.updateWorldTransform()
+        model.nodes.append(contentsOf: [n0, n1])
+
+        var j0 = VRMSpringJoint(node: baseIndex)
+        j0.stiffness = 0.0
+        j0.dragForce = 0.2
+        j0.gravityPower = 1.0
+        j0.gravityDir = SIMD3<Float>(1, 0, 0)
+        j0.hitRadius = 0.04
+
+        var j1 = VRMSpringJoint(node: baseIndex + 1)
+        j1.stiffness = 0.0
+        j1.dragForce = 0.0
+        j1.gravityPower = 0.0
+        j1.gravityDir = SIMD3<Float>(0, -1, 0)
+        j1.hitRadius = 0.0
+
+        var spring = VRMSpring(name: "SidewaysGravityChain")
+        spring.joints = [j0, j1]
+
+        var springBone = VRMSpringBone()
+        springBone.springs = [spring]
+        model.springBone = springBone
+
+        let buffers = SpringBoneBuffers(device: device)
+        buffers.allocateBuffers(numBones: 2, numSpheres: 0, numCapsules: 0)
+        model.springBoneBuffers = buffers
+        model.springBoneGlobalParams = SpringBoneGlobalParams(
+            gravity: .zero,
+            dtSub: Float(1.0 / 120.0),
+            windAmplitude: 0.0,
+            windFrequency: 0.0,
+            windPhase: 0.0,
+            windDirection: SIMD3<Float>(1, 0, 0),
+            substeps: 1,
+            numBones: 2,
+            numSpheres: 0,
+            numCapsules: 0,
+            numPlanes: 0,
+            settlingFrames: 0
+        )
+        return model
+    }
 
     /// Builds a two-chain model with `springBoneGlobalParams` populated (both
     /// `warmupPhysics` and the synchronous `update()` path require it).
