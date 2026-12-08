@@ -53,7 +53,7 @@ final class MToonShaderGPUTests: XCTestCase {
     /// changing either file.
     ///
     /// To get the current hash, run: `swift test --filter testPrintCurrentShaderHash`
-    static let knownGoodShaderHash = "09221262ad803aa60a489763c3dd76bc4ef631013921c37867e07a55a1c6d6cd"
+    static let knownGoodShaderHash = "8629683803225e5e34d322c47ef1b68fc9c17dbd245011fe550cf28eb9eb944a"
 
     /// Test that the MToonShader.metal source file hash matches expected.
     /// This catches accidental shader modifications.
