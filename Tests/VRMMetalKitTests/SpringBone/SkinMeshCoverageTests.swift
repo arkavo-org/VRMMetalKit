@@ -57,12 +57,8 @@ final class SkinMeshCoverageTests: XCTestCase {
 
 extension SkinMeshCoverageTests {
 
-    /// Hand and finger bones take a tighter bound. `SkinReferenceMeasureUtil`
-    /// measured finger half-thickness directly against the skinned mesh on
-    /// both fixtures (leftIndexProximal/Intermediate, leftMiddleProximal):
-    /// 2.7mm-6.1mm across all three sampled joints. A flat 5mm body tolerance
-    /// would equal or exceed that entire range, blinding the case this gate
-    /// exists to catch, so hand/finger regions use 1mm instead.
+    /// Finger half-thickness on both skinned fixtures ranges from 2.7 to 6.1 mm.
+    /// The 5 mm body tolerance would miss contacts through the thinner fingers.
     private static let handTolerance: Float = 0.001
     private static let bodyTolerance: Float = 0.005
 
@@ -141,6 +137,7 @@ extension SkinMeshCoverageTests {
             renderer.advanceSimulation(commandBuffer: cb)
             cb.commit()
             while cb.status != .completed && cb.status != .error { await Task.yield() }
+            if let error = cb.error { throw error }
             XCTAssertEqual(cb.status, .completed)
             guard [75, 110, 145].contains(frame) else { continue }
             let oracle = try XCTUnwrap(SkinMeshOracle.build(
@@ -179,7 +176,11 @@ extension SkinMeshCoverageTests {
 
     @MainActor func testHandsDoNotPenetrateTheDress() async throws {
         let contacts = try await measure("AvatarSample_U_1.0.vrm.glb", pose: .armsAtSides)
-        XCTAssertNil(contacts.worstHand, "Hand contact above 1 mm. Depths by chain \(contacts.worstPerChain)")
+        XCTAssertTrue(contacts.sampledChains.contains("Sleeve"))
+        XCTAssertNil(contacts.worstHand,
+            "Hand contact above 1 mm. Reference hand depth on macOS was 0 mm. " +
+            "Above-tolerance depths across all regions in metres \(contacts.worstPerChain). " +
+            "Reference depths in mm were Hair 6.98, Sleeve 33.70, CatTail 40.99.")
     }
 
     @MainActor func testHairAndSkirtContacts() async throws {

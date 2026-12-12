@@ -73,13 +73,8 @@ final class SkinMeshOracleMathTests: XCTestCase {
         return out
     }
 
-    /// Square pyramid ("needle"): apex at `(0, height, 0)`, a tiny square base
-    /// at y=0. `height` is deliberately large relative to `baseHalfWidth` so
-    /// the four side faces are long and thin — their normals end up nearly
-    /// PERPENDICULAR to the apex axis, which is exactly what makes a single
-    /// face normal an unreliable stand-in for "outward" near the tip: fingers
-    /// are long and thin the same way, which is why the spec insists on
-    /// pseudonormals there.
+    /// The side normals on a thin pyramid are nearly perpendicular to its axis.
+    /// At a fingertip like this, a single face normal gives an unreliable sign.
     private func needle(height: Float, baseHalfWidth: Float) -> [SkinMeshOracle.Triangle] {
         let apex = SIMD3<Float>(0, height, 0)
         let base = [
@@ -166,7 +161,7 @@ final class SkinMeshOracleMathTests: XCTestCase {
                        "tessellation makes this approximate; 1cm on a 50cm sphere")
     }
 
-    // MARK: - Needle apex fixture (REQUIRED — convex shapes cannot observe this)
+    // MARK: - Needle apex fixture
 
     /// A tall thin spike, queried just past the tip along a direction tilted
     /// off-axis. The nearest feature is the apex VERTEX, shared by all four
@@ -196,12 +191,9 @@ final class SkinMeshOracleMathTests: XCTestCase {
                         "on-axis, well below the tip, is inside the tapered body")
     }
 
-    // MARK: - Roof ridge fixture (REQUIRED — the needle only exercises .vertex)
+    // MARK: - Roof ridge fixture
 
-    /// The ridge itself: confirms the closest feature this whole fixture
-    /// depends on is genuinely `.edge`, not `.face` or `.vertex`. Without
-    /// this, a fixture could silently regress to a non-discriminating shape
-    /// the way the original overlapping-box notch did.
+    /// The ridge must exercise the edge pseudonormal for this fixture to detect a regression.
     func testRoofRidgeClosestFeatureIsGenuinelyAnEdge() {
         let tris = roof(ridgeLength: 1.0, run: 1.0, halfWidth: 0.02)
         let query = SIMD3<Float>(-0.05, 0.5, -0.01)
@@ -304,10 +296,7 @@ extension SkinMeshOracleMathTests {
         for q in queries {
             let viaGrid = oracle.penetration(of: q, radius: 0)
             let viaBrute = SkinMeshOracle.bruteForcePenetrationForTesting(oracle: oracle, point: q, radius: 0)
-            // Compared as depth-plus-verdict rather than through the `?? .nan`
-            // sentinel the brief's text uses: XCTAssertEqual's accuracy check
-            // treats NaN as unequal to NaN, so two independently-nil results —
-            // the correct, agreeing answer — would read as a spurious failure.
+            // Check presence separately because NaN sentinels would compare unequal for two nils.
             XCTAssertEqual(viaGrid != nil, viaBrute != nil,
                            "grid and brute force disagree on the nil verdict at \(q)")
             if let g = viaGrid, let b = viaBrute {
