@@ -91,8 +91,77 @@ public final class VRMModel: VRMSceneContent, @unchecked Sendable {
         springBoneRevision &+= 1
     }
 
-    /// Runs a transactional batch of model edits while holding the model lock once,
-    /// publishing all affected revision counters atomically on exit.
+    /// Both SpringBone counters, so a rolled-back replacement can restore them. Caller holds `lock`.
+    internal var springBoneRevisionsLocked: (physics: UInt64, springBone: UInt64) {
+        get { (physicsRevision, springBoneRevision) }
+        set { (physicsRevision, springBoneRevision) = newValue }
+    }
+
+    /// All revision counters. Caller holds `lock`.
+    internal var revisionLocked: VRMModelRevision {
+        var revision = VRMModelRevision()
+        revision.topology = topologyRevision
+        revision.material = materialRevision
+        revision.visibility = visibilityRevision
+        revision.skinLayout = skinLayoutRevision
+        revision.skinContent = skinContentRevision
+        revision.physics = physicsRevision
+        revision.geometry = geometryRevision
+        return revision
+    }
+
+    /// Nodes whose rest transform changed since the spring solver last rebuilt. Chains that
+    /// contain or hang below them restart from the new rest pose instead of keeping
+    /// positions simulated for the old one.
+    internal var rebindNodeIDs = Set<ObjectIdentifier>()
+
+    /// Publishes what a ``VRMStagedEdit`` transferred: each affected revision advances by
+    /// one. `springBone` is non-nil when the edit replaced the spring setup. Caller holds `lock`.
+    internal func publishStagedLocked(
+        editor: VRMModelEditor,
+        springBone replacement: (VRMSpringBone?, SpringBoneBuffers?, SpringBoneGlobalParams?)?
+    ) {
+        let before = springBoneRevisionsLocked
+        if let (newSpringBone, newBuffers, newParams) = replacement {
+            springBone = newSpringBone
+            if newSpringBone == nil {
+                springBoneBuffers = nil
+                springBoneGlobalParams = nil
+            } else {
+                // A staging copy has no solver state unless the edit built some. The next
+                // rebuild needs the live state to carry motion over.
+                springBoneBuffers = newBuffers ?? springBoneBuffers
+                if let newParams {
+                    var kept = springBoneGlobalParams ?? newParams
+                    kept.numBones = newParams.numBones
+                    kept.numSpheres = newParams.numSpheres
+                    kept.numCapsules = newParams.numCapsules
+                    kept.numPlanes = newParams.numPlanes
+                    springBoneGlobalParams = kept
+                }
+            }
+        }
+        springBoneRevisionsLocked = editor.physicsDirty
+            ? (before.physics &+ 1, before.springBone &+ 1)
+            : before
+        rebindNodeIDs.formUnion(editor.touchedBindNodes.map { ObjectIdentifier(nodes[$0]) })
+        if editor.topologyDirty { topologyRevision &+= 1 }
+        if editor.materialsDirty { materialRevision &+= 1 }
+        if editor.visibilityDirty { visibilityRevision &+= 1 }
+        if editor.skinContentDirty { skinContentRevision &+= 1 }
+        if editor.geometryDirty { geometryRevision &+= 1 }
+        if editor.topologyDirty || editor.geometryDirty {
+            refreshModelLocalBoundsLocked()
+        }
+    }
+
+    /// Runs a batch of model edits while holding the model lock once, publishing each
+    /// affected revision counter once on exit.
+    ///
+    /// This entry point is **not atomic**. If `body` throws, edits made before the throw
+    /// remain in the model and their revisions are still published, so a renderer redraws
+    /// exactly what the model now holds. Use ``editAtomically(_:)`` when a failed update
+    /// must leave the previous state on screen.
     public func edit<T>(_ body: (VRMModelEditor) throws -> T) rethrows -> T {
         lock.lock()
         let editor = VRMModelEditor(model: self)
@@ -106,14 +175,14 @@ public final class VRMModel: VRMSceneContent, @unchecked Sendable {
                 physicsRevision &+= 1
                 springBoneRevision &+= 1
             }
+            rebindNodeIDs.formUnion(editor.touchedBindNodes.map { ObjectIdentifier(nodes[$0]) })
             if editor.geometryDirty {
                 geometryRevision &+= 1
             }
-            let shouldRecomputeBounds = editor.topologyDirty || editor.boundsDirty || editor.geometryDirty
-            lock.unlock()
-            if shouldRecomputeBounds {
-                finalizeModelLocalBounds()
+            if editor.topologyDirty || editor.boundsDirty || editor.geometryDirty {
+                refreshModelLocalBoundsLocked()
             }
+            lock.unlock()
         }
         return try body(editor)
     }
@@ -542,6 +611,15 @@ public final class VRMModel: VRMSceneContent, @unchecked Sendable {
         let computed = withLock {
             computeModelLocalBoundsWithModelLock()
         }
+        _boundsLock.lock()
+        _cachedLocalBounds = computed
+        _boundsLock.unlock()
+    }
+
+    /// Recomputes the cached bounds before `lock` is released, so no frame can cull new
+    /// geometry against old bounds. Caller must hold `lock`.
+    internal func refreshModelLocalBoundsLocked() {
+        let computed = computeModelLocalBoundsWithModelLock()
         _boundsLock.lock()
         _cachedLocalBounds = computed
         _boundsLock.unlock()
@@ -1188,6 +1266,22 @@ public final class VRMModel: VRMSceneContent, @unchecked Sendable {
         augmentColliders: Bool = true,
         limits: VRMLoaderLimits = .default
     ) throws {
+        try initializeSpringBoneGPUSystem(
+            device: device, syntheticColliders: augmentColliders ? .synthesize : .omit, limits: limits)
+    }
+
+    internal enum SyntheticColliderSource {
+        case synthesize
+        case omit
+        /// Use the ones already on `springBone`.
+        case keep
+    }
+
+    internal func initializeSpringBoneGPUSystem(
+        device: MTLDevice,
+        syntheticColliders source: SyntheticColliderSource,
+        limits: VRMLoaderLimits = .default
+    ) throws {
         guard springBone != nil else {
             return // No SpringBone data in this model
         }
@@ -1206,7 +1300,7 @@ public final class VRMModel: VRMSceneContent, @unchecked Sendable {
         // Preserve the 32-bit collider-group mask invariant (CLAUDE.md §4): up to 31
         // authored groups (bits 0–30) leave bit 31 free for the synthetic group; with
         // 32+ authored groups every bit is claimed, so disable all synthetic augmentation.
-        if augmentColliders && expandedSpringBone.colliderGroups.count < 32 {
+        if source == .synthesize && expandedSpringBone.colliderGroups.count < 32 {
             var synthetic = SpringBoneColliderAugmentor.synthesize(model: self)
             let prefixCount = synthetic.count
             // Single-pass mesh-name-agnostic collider fit (#377, #478): scans all
@@ -1225,7 +1319,7 @@ public final class VRMModel: VRMSceneContent, @unchecked Sendable {
             // (except legs) to the authored radius on the same node.
             SpringBoneSegmentFit.apply(to: &synthetic, prefixCount: prefixCount, model: self)
             expandedSpringBone.syntheticColliders = synthetic
-        } else {
+        } else if source != .keep {
             expandedSpringBone.syntheticColliders = []
         }
         self.springBone = expandedSpringBone
@@ -1433,12 +1527,21 @@ public final class VRMModel: VRMSceneContent, @unchecked Sendable {
     }
 
     internal func cloneInstanceModel(device targetDevice: MTLDevice?, enableSpringBone: Bool) throws -> VRMModel {
-        try withLock {
-            try cloneInstanceModelLocked(device: targetDevice ?? self.device, enableSpringBone: enableSpringBone)
+        var textureOrigins: [ObjectIdentifier: VRMTexture] = [:]
+        return try withLock {
+            try cloneInstanceModelLocked(
+                device: targetDevice ?? self.device,
+                enableSpringBone: enableSpringBone,
+                textureOrigins: &textureOrigins)
         }
     }
 
-    private func cloneInstanceModelLocked(device targetDevice: MTLDevice?, enableSpringBone: Bool) throws -> VRMModel {
+    /// `textureOrigins` receives the source wrapper of every cloned texture, keyed by the clone.
+    internal func cloneInstanceModelLocked(
+        device targetDevice: MTLDevice?,
+        enableSpringBone: Bool,
+        textureOrigins: inout [ObjectIdentifier: VRMTexture]
+    ) throws -> VRMModel {
         let clonedHumanoid: VRMHumanoid?
         if let h = humanoid {
             let copyH = VRMHumanoid()
@@ -1476,6 +1579,7 @@ public final class VRMModel: VRMSceneContent, @unchecked Sendable {
             let copy = VRMTexture(name: tex.name, mtlTexture: tex.mtlTexture)
             copy.sampler = tex.sampler
             textureMap[ObjectIdentifier(tex)] = copy
+            textureOrigins[ObjectIdentifier(copy)] = tex
             clonedTextures.append(copy)
         }
 
@@ -1487,6 +1591,7 @@ public final class VRMModel: VRMSceneContent, @unchecked Sendable {
             let copy = VRMTexture(name: original.name, mtlTexture: original.mtlTexture)
             copy.sampler = original.sampler
             textureMap[ObjectIdentifier(original)] = copy
+            textureOrigins[ObjectIdentifier(copy)] = original
             clonedTextures.append(copy)
             return copy
         }
@@ -1570,10 +1675,10 @@ public final class VRMModel: VRMSceneContent, @unchecked Sendable {
             clone.springBone = sb
             clone.didExpandVRM0SpringBoneChains = didExpandVRM0SpringBoneChains
             if enableSpringBone, let dev = targetDevice {
-                let alreadyAugmented = !sb.syntheticColliders.isEmpty
+                // An initialised blueprint already holds the colliders its load options asked for.
                 try clone.initializeSpringBoneGPUSystem(
                     device: dev,
-                    augmentColliders: !alreadyAugmented
+                    syntheticColliders: springBoneBuffers == nil ? .synthesize : .keep
                 )
             }
         }

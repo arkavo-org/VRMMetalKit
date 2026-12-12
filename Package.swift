@@ -80,6 +80,7 @@ let package = Package(
                 "Shaders/SkinnedShader.metal",
                 "Shaders/SpriteShader.metal",
                 "Shaders/CosmeticComposite.metal",
+                "Shaders/EditorShaders.metal",
                 "Shaders/MToonShared.h"
             ],
             resources: [
@@ -121,6 +122,10 @@ let package = Package(
         ),
         .executableTarget(
             name: "VRMBenchmark",
+            dependencies: ["VRMMetalKit"]
+        ),
+        .executableTarget(
+            name: "VRMEditorReview",
             dependencies: ["VRMMetalKit"]
         ),
         .executableTarget(

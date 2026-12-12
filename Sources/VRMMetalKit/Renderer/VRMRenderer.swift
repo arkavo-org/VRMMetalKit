@@ -639,6 +639,7 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
     private var syncedModelID: ObjectIdentifier?
     private var lastTopologyRevision: UInt64 = 0
     private var lastMaterialRevision: UInt64 = 0
+    private var lastGeometryRevision: UInt64 = 0
     private var lastSkinLayoutRevision: UInt64 = 0
     private var lastSkinContentRevision: UInt64 = 0
     private var lastPhysicsRevision: UInt64 = 0
@@ -875,6 +876,31 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
     public func warmupPhysics(steps: Int = 30) {
         guard let model = model else { return }
         springBoneComputeSystem?.warmupPhysics(model: model, steps: steps)
+    }
+
+    /// When spring simulation is enabled, uploads pending spring edits and runs
+    /// ``warmupPhysics(steps:)`` with no edit from another thread in between.
+    ///
+    /// - Parameter keepsEarlierFrames: Settles in new buffers, for strands that a frame
+    ///   still running on the GPU may be using.
+    func settleSpringBones(steps: Int, keepsEarlierFrames: Bool = false) {
+        guard enableSpringBone, let model else { return }
+        model.withLock {
+            synchronizeSpringBoneDataLocked(model, always: keepsEarlierFrames)
+            springBoneComputeSystem?.warmupPhysics(model: model, steps: steps)
+        }
+    }
+
+    private func synchronizeSpringBoneDataLocked(_ model: VRMModel, always: Bool = false) {
+        guard enableSpringBone, always || model.physicsRevision != lastPhysicsRevision else { return }
+        model.updateAttachmentWorldTransformsLocked()
+        do {
+            springBoneComputeSystem?.springBoneOverride = springBoneOverride
+            try springBoneComputeSystem?.rebuildSpringBoneData(model: model, warmupNewChainSteps: 15)
+        } catch {
+            vrmLogPhysics("⚠️ [VRMRenderer] Dynamic SpringBone rebuild failed: \(error)")
+        }
+        lastPhysicsRevision = model.physicsRevision
     }
 
     /// Joins this renderer's spring-bone system to a cross-avatar contact group
@@ -1156,6 +1182,13 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
     private var morphedBuffers: [MorphKey: MTLBuffer] = [:]
     /// Expression-weight fingerprint that produced ``morphedBuffers``.
     private var lastMorphWeightsFingerprint: UInt64?
+
+    /// When set, every surface and outline draw of the next render pass is recorded so an
+    /// editor pass can replay it. `nil` costs one optional check per draw.
+    var drawRecorder: VRMDrawRecorder?
+
+    /// The model state the most recent draw was encoded from.
+    public private(set) var lastDrawnFrame: VRMDrawnFrame?
     /// Model `geometryRevision` that produced ``morphedBuffers``.
     private var lastMorphGeometryRevision: UInt64 = 0
 
@@ -1573,6 +1606,7 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
         syncedModelID = ObjectIdentifier(model)
         lastTopologyRevision = model.topologyRevision
         lastMaterialRevision = model.materialRevision
+        lastGeometryRevision = model.geometryRevision
         lastSkinLayoutRevision = model.skinLayoutRevision
         lastSkinContentRevision = model.skinContentRevision
         lastPhysicsRevision = model.physicsRevision
@@ -2333,6 +2367,29 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
         drawCore(viewport: .view(view), commandBuffer: commandBuffer, mode: .full(renderPassDescriptor))
     }
 
+    /// Drops morph and pre-skin output for streams no primitive uses any more. Both are
+    /// keyed by the shared stream, not the primitive. Caller holds the model lock.
+    private func pruneStreamCachesLocked(_ model: VRMModel) {
+        var live = Set<ObjectIdentifier>()
+        for content in model.allSceneContentsLocked() {
+            for mesh in content.meshes {
+                for primitive in mesh.primitives {
+                    live.insert(ObjectIdentifier(primitive))
+                    live.insert(primitive.morphStreamID)
+                }
+            }
+        }
+        morphTargetSystem?.prune(keeping: live)
+        for slot in preSkinnedBufferRings.indices {
+            preSkinnedBufferRings[slot] = preSkinnedBufferRings[slot].filter { live.contains($0.key.streamID) }
+        }
+    }
+
+    /// Streams with cached pre-skin output in any frame slot.
+    var cachedPreSkinStreamCount: Int {
+        Set(preSkinnedBufferRings.flatMap { $0.keys.map(\.streamID) }).count
+    }
+
     private func drawCore(viewport: ViewportSource, commandBuffer: MTLCommandBuffer, mode: DrawExecutionMode) {
         // DEBUG: Confirm we're in drawCore
         if frameCounter <= 2 || frameCounter % 60 == 0 {
@@ -2381,6 +2438,7 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
                 syncedModelID = currentModelID
                 lastTopologyRevision = model.topologyRevision
                 lastMaterialRevision = model.materialRevision
+                lastGeometryRevision = model.geometryRevision
                 lastSkinLayoutRevision = model.skinLayoutRevision
                 lastSkinContentRevision = model.skinContentRevision
                 lastPhysicsRevision = model.physicsRevision
@@ -2416,25 +2474,21 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
                         preSkinnedBufferRings[slot].removeAll(keepingCapacity: true)
                     }
                     lastMorphWeightsFingerprint = nil
-                    if let morphTargetSystem {
-                        var livePrimitives = Set<ObjectIdentifier>()
-                        for content in model.allSceneContentsLocked() {
-                            for mesh in content.meshes {
-                                for primitive in mesh.primitives {
-                                    // Morph output rings and active-set caches are keyed by
-                                    // the shared stream, not the primitive.
-                                    livePrimitives.insert(ObjectIdentifier(primitive))
-                                    livePrimitives.insert(primitive.morphStreamID)
-                                }
-                            }
-                        }
-                        morphTargetSystem.prune(keeping: livePrimitives)
-                    }
+                    pruneStreamCachesLocked(model)
+                    lastGeometryRevision = model.geometryRevision
                     expressionController?.refreshBaseMaterialColors(from: model)
                     lastMaterialRevision = model.materialRevision
                 } else if model.materialRevision != lastMaterialRevision {
                     lastMaterialRevision = model.materialRevision
                     expressionController?.refreshBaseMaterialColors(from: model)
+                }
+                if model.geometryRevision != lastGeometryRevision {
+                    // Every vertex upload starts a new stream, so repeated edits would
+                    // otherwise keep the output buffers of every superseded one.
+                    lastGeometryRevision = model.geometryRevision
+                    contactShadowMeshCache = nil
+                    pruneStreamCachesLocked(model)
+                    lastMorphWeightsFingerprint = nil
                 }
             }
             expressionController?.ensureWeightsUpdated()
@@ -2557,19 +2611,7 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
             frameDeltaTime = clampedDeltaTime
             uvAnimationTime += TimeInterval(clampedDeltaTime)
 
-            if enableSpringBone, model.physicsRevision != lastPhysicsRevision {
-                model.updateAttachmentWorldTransformsLocked()
-                do {
-                    springBoneComputeSystem?.springBoneOverride = self.springBoneOverride
-                    try springBoneComputeSystem?.rebuildSpringBoneData(
-                        model: model,
-                        warmupNewChainSteps: 15
-                    )
-                } catch {
-                    vrmLogPhysics("⚠️ [VRMRenderer] Dynamic SpringBone rebuild failed: \(error)")
-                }
-                lastPhysicsRevision = model.physicsRevision
-            }
+            synchronizeSpringBoneDataLocked(model)
 
             var localComputeEncoder: MTLComputeCommandEncoder?
             let encodeIntoExternalCompute: Bool
@@ -4391,13 +4433,6 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
                     precondition(primitive.indexBufferOffset == 0,
                                "[INDEX BUG] Primitive has its own buffer but a non-zero offset! Offset: \(primitive.indexBufferOffset)")
 
-                    if meshName.lowercased().contains("hair") && frameCounter <= 2 {
-                        precondition(indexBuffer.gpuAddress != 0,
-                                   "[BUFFER GUARD] Invalid index buffer GPU address for \(meshName) prim \(meshPrimIndex)")
-                        precondition(indexBuffer.length > 0,
-                                   "[BUFFER GUARD] Zero-length index buffer for \(meshName) prim \(meshPrimIndex)")
-                    }
-
                     encoder.drawIndexedPrimitives(
                         type: primitive.primitiveType,
                         indexCount: primitive.indexCount,
@@ -4405,6 +4440,8 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
                         indexBuffer: indexBuffer,
                         indexBufferOffset: MToonOutlineDraw.indexBufferOffset(for: primitive)
                     )
+                recordDraw(item, skin: resolvedSkin, isSkinned: isSkinned,
+                           morphFlag: preSkinnedBuf != nil ? 2 : (morphedPosBuffer != nil ? 1 : 0), pass: .surface)
                 totalPrimitivesDrawn += 1
                 totalTriangles += primitive.indexCount / 3
                 performanceTracker?.recordDrawCall(triangles: primitive.indexCount / 3, vertices: primitive.vertexCount)
@@ -4418,6 +4455,8 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
                         baseUniforms: mtoonUniforms,
                         depthBias: colorDepthBias,
                         reusedOffset: resolveFreshMaterial ? -1 : item.frameHullMatOffset)
+                    recordDraw(item, skin: resolvedSkin, isSkinned: isSkinned,
+                               morphFlag: preSkinnedBuf != nil ? 2 : (morphedPosBuffer != nil ? 1 : 0), pass: .mergedOutline)
                     performanceTracker?.recordDrawCall(triangles: primitive.indexCount / 3, vertices: primitive.vertexCount)
                 }
             } else {
@@ -4453,6 +4492,7 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
                         reusedOffset: item.frameColorMatOffset
                     )
                 }
+                bindOutlineWidthVertexTexture(encoder: encoder, material: drawMaterial, model: model)
                 encoderStateCache.setFragmentBuffer(encoder, uniformsBuffer, offset: uniformOffset, index: 1)
 
                 encoder.drawPrimitives(
@@ -4460,6 +4500,8 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
                     vertexStart: 0,
                     vertexCount: primitive.vertexCount
                 )
+                recordDraw(item, skin: resolvedSkin, isSkinned: isSkinned,
+                           morphFlag: preSkinnedBuf != nil ? 2 : (morphedPosBuffer != nil ? 1 : 0), pass: .surface)
                 totalPrimitivesDrawn += 1
                 totalTriangles += primitive.vertexCount / 3
                 performanceTracker?.recordDrawCall(triangles: primitive.vertexCount / 3, vertices: primitive.vertexCount)
@@ -4469,6 +4511,13 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
         if !compositorDeferCompletion {
             frameCounter += 1
         }
+
+        lastDrawnFrame = VRMDrawnFrame(
+            model: ObjectIdentifier(model),
+            revision: model.revisionLocked,
+            frameIndex: UInt64(frameCounter),
+            viewMatrix: viewMatrix,
+            projectionMatrix: projectionMatrix)
 
         performanceTracker?.beginPhase(.outlinePass)
         renderMToonOutlines(
@@ -5293,6 +5342,9 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
                 indexBuffer: indexBuffer,
                 indexBufferOffset: MToonOutlineDraw.indexBufferOffset(for: primitive)
             )
+            recordDraw(item, skin: resolvedSkin, isSkinned: isSkinned,
+                       morphFlag: preSkinnedBuf != nil ? 2 : (morphedBuffers[ObjectIdentifier(primitive)] != nil ? 1 : 0),
+                       pass: .dedicatedOutline)
 
             performanceTracker?.recordDrawCall(triangles: primitive.indexCount / 3, vertices: primitive.vertexCount)
         }
@@ -5303,6 +5355,40 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
             encoderStateCache.setDepthStencilState(encoder, opaqueState)
         }
         encoderStateCache.invalidateVertexBuffer(index: ResourceIndices.hasMorphedPositionsFlag)
+    }
+
+    private func recordDraw(
+        _ item: RenderItem,
+        skin: VRMSkin?,
+        isSkinned: Bool,
+        morphFlag: UInt32,
+        pass: VRMDrawRecorder.Pass
+    ) {
+        guard let drawRecorder else { return }
+        var bindings = encoderStateCache.snapshot()
+        // The prepass already laid down this surface's depth; a replay has not. Metal shares one
+        // object between equal states, so a blend or outline draw can carry this one too.
+        if item.effectiveAlphaMode == .opaque, item.faceCategory == nil, !pass.isOutline,
+           let state = bindings.depthStencilState, state === opaqueEqualDepthState {
+            bindings.depthStencilState = opaqueDepthState
+        }
+        drawRecorder.append(VRMDrawRecorder.Draw(
+            renderer: self,
+            node: item.node,
+            mesh: item.mesh,
+            meshIndex: item.meshIndex,
+            primitiveIndex: item.primIdxInMesh,
+            geometry: VRMDrawRecorder.Geometry(item.primitive),
+            materialIndex: item.primitive.materialIndex,
+            materialName: item.materialName,
+            attachment: item.attachment,
+            skin: skin,
+            isSkinned: isSkinned,
+            alphaMode: item.effectiveAlphaMode,
+            pass: pass,
+            morphFlag: morphFlag,
+            rigidUniforms: isSkinned ? nil : uniforms,
+            bindings: bindings))
     }
 
     private func bindAttributeStream(_ encoder: MTLRenderCommandEncoder, primitive: VRMPrimitive) {

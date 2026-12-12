@@ -956,6 +956,46 @@ public final class VRMExpressionController: @unchecked Sendable {
         return customWeights[slot]
     }
 
+    /// Every weight assigned so far, preset and custom.
+    struct AssignedWeights {
+        var presets: [VRMExpressionPreset: Float] = [:]
+        var custom: [String: Float] = [:]
+    }
+
+    var assignedWeights: AssignedWeights {
+        var result = AssignedWeights()
+        for preset in VRMExpressionPreset.allCases where weight(for: preset) != 0 {
+            result.presets[preset] = weight(for: preset)
+        }
+        for (name, slot) in customIndexByName where customWeightIsSet[slot] {
+            result.custom[name] = customWeights[slot]
+        }
+        return result
+    }
+
+    func assign(_ weights: AssignedWeights) {
+        for (preset, weight) in weights.presets { setExpressionWeight(preset, weight: weight) }
+        setCustomExpressionWeights(weights.custom)
+    }
+
+    /// Forgets every registered expression and weight, so a different model can register its own.
+    func removeAllExpressions() {
+        presetExpressionSlots = Array(repeating: -1, count: Self.presetCount)
+        registeredPresetExpressions.removeAll()
+        registeredPresetOrdinals.removeAll()
+        registeredPresetMeta.removeAll()
+        customIndexByName.removeAll()
+        customExpressions.removeAll()
+        customMeta.removeAll()
+        customWeights.removeAll()
+        customWeightIsSet.removeAll()
+        presetWeights = Array(repeating: 0, count: Self.presetCount)
+        effectivePresetWeights = Array(repeating: 0, count: Self.presetCount)
+        baseMaterialColors.removeAll()
+        weightReadScratch.removeAll()
+        weightsDirty = true
+    }
+
     // MARK: - Preset Animations
 
     /// Plays a one-shot blink that rises to full weight over `duration` and decays back to `0` over the same `duration`.

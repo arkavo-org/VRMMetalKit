@@ -158,6 +158,10 @@ Use VRMMetalKit when you need a self-contained, Metal-native avatar runtime on m
 - ``VRMUVRect``
 - ``VRMCosmeticError``
 
+### Editors
+
+- <doc:EditorViewport>
+
 ### Animation
 
 - <doc:AnimationAndRetargeting>

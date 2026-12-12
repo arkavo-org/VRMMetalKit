@@ -32,13 +32,18 @@ public protocol VRMSceneContent: AnyObject {
     var skins: [VRMSkin] { get }
 }
 
-/// Transactional editor passed to ``VRMModel/edit(_:)``.
+/// Editor passed to ``VRMModel/edit(_:)`` and ``VRMModel/stageEdit(_:)``.
 ///
-/// Mutations performed through this editor run while holding `VRMModel.lock`
-/// and coalesce all affected revision counter bumps into a single atomic
-/// publication when the transaction exits.
+/// Under ``VRMModel/edit(_:)`` the editor mutates the live model while holding its lock
+/// and publishes each affected revision counter once when the closure exits. That path
+/// is **not atomic**: if the closure throws, writes made before the throw stay in the
+/// model and their revisions are still published, so renderers never draw new state
+/// through stale caches. Use ``VRMModel/editAtomically(_:)`` or
+/// ``VRMModel/stageEdit(_:)`` for all-or-nothing updates; there ``model`` is a private
+/// copy and nothing reaches the live model unless the whole update commits.
 public final class VRMModelEditor {
-    /// The model being edited. Caller already holds the model lock.
+    /// The model being edited: the live model under ``VRMModel/edit(_:)`` (the caller
+    /// already holds its lock), or a private staging copy under ``VRMModel/stageEdit(_:)``.
     public let model: VRMModel
 
     internal var topologyDirty = false
@@ -49,6 +54,27 @@ public final class VRMModelEditor {
     internal var physicsDirty = false
     internal var boundsDirty = false
     internal var geometryDirty = false
+
+    internal struct PrimitiveAddress: Hashable {
+        let mesh: Int
+        let primitive: Int
+    }
+
+    /// What the closure touched, so a staged edit transfers only those objects.
+    internal var touchedMaterials = Set<Int>()
+    internal var touchedTextures = Set<Int>()
+    internal var touchedPrimitives = Set<PrimitiveAddress>()
+    internal var touchedNodeVisibility = Set<Int>()
+    internal var touchedPrimitiveVisibility = Set<PrimitiveAddress>()
+    internal var touchedBindNodes = Set<Int>()
+    internal var touchedSkins = Set<Int>()
+    internal var springBoneReplaced = false
+    /// Set by the index-free `mark…Modified()` calls: the closure mutated objects
+    /// reached through ``model`` without saying which.
+    internal var markedMaterials = false
+    internal var markedVisibility = false
+    internal var markedSkinContent = false
+    internal var markedUntrackedStructure = false
 
     internal init(model: VRMModel) {
         self.model = model
@@ -67,11 +93,15 @@ public final class VRMModelEditor {
             updateShadeColor: updateShadeColor,
             shadeTintMultiplier: shadeTintMultiplier
         )
+        touchedMaterials.insert(index)
         materialsDirty = true
     }
 
     /// Mutates a material in place and automatically bumps ``VRMModel/materialRevision``
     /// (and ``VRMModel/topologyRevision`` if pipeline-affecting properties changed).
+    ///
+    /// The revisions are published even when `body` throws, because under
+    /// ``VRMModel/edit(_:)`` the writes `body` already made stay in the material.
     public func mutateMaterial(at index: Int, _ body: (VRMMaterial) throws -> Void) rethrows {
         guard index >= 0 && index < model.materials.count else { return }
         let material = model.materials[index]
@@ -81,16 +111,18 @@ public final class VRMModelEditor {
         let oldRenderQueue = material.renderQueue
         let oldAlphaCutoff = material.alphaCutoff
 
-        try body(material)
-
-        materialsDirty = true
-        if material.alphaMode != oldAlphaMode
-            || material.transparentWithZWrite != oldTransparentWithZWrite
-            || material.doubleSided != oldDoubleSided
-            || material.renderQueue != oldRenderQueue
-            || material.alphaCutoff != oldAlphaCutoff {
-            topologyDirty = true
+        touchedMaterials.insert(index)
+        defer {
+            materialsDirty = true
+            if material.alphaMode != oldAlphaMode
+                || material.transparentWithZWrite != oldTransparentWithZWrite
+                || material.doubleSided != oldDoubleSided
+                || material.renderQueue != oldRenderQueue
+                || material.alphaCutoff != oldAlphaCutoff {
+                topologyDirty = true
+            }
         }
+        try body(material)
     }
 
     /// Replaces the GPU texture backing `model.textures[index]` directly from raw straight-alpha
@@ -143,7 +175,43 @@ public final class VRMModelEditor {
         if let sampler {
             model.textures[index].sampler = sampler
         }
+        touchedTextures.insert(index)
         materialsDirty = true
+    }
+
+    /// Replaces the pixels of `model.textures[index]` with straight-alpha RGBA8 data, keeping
+    /// everything the loader derived from the file.
+    ///
+    /// Colour space, mip chain, block compression and sampler stay as they were, and alpha is
+    /// treated as coverage when a masked or blended material uses the texture as its base
+    /// colour. The result therefore matches a fresh load of the exported file, which
+    /// ``replaceTexture(at:rgba8Data:width:height:bytesPerRow:sRGB:mipmapped:alphaIsCoverage:blockCompress:sampler:device:)``
+    /// only does when its arguments repeat the loader's choices.
+    public func replaceTexturePixels(
+        at index: Int,
+        rgba8Data: Data,
+        width: Int,
+        height: Int,
+        bytesPerRow: Int? = nil
+    ) throws {
+        guard let texture = model.textures[safe: index], let current = texture.mtlTexture else {
+            throw VRMError.invalidEdit("texture \(index) has no pixels to replace (count: \(model.textures.count))")
+        }
+        let isSRGB: Bool, isCompressed: Bool
+        switch current.pixelFormat {
+        case .rgba8Unorm, .bgra8Unorm: (isSRGB, isCompressed) = (false, false)
+        case .rgba8Unorm_srgb, .bgra8Unorm_srgb: (isSRGB, isCompressed) = (true, false)
+        case .bc7_rgbaUnorm_srgb: (isSRGB, isCompressed) = (true, true)
+        default:
+            throw VRMError.invalidEdit("texture \(index) has pixel format \(current.pixelFormat.rawValue), which RGBA8 data cannot replace")
+        }
+        let coverage = isSRGB && model.materials.contains {
+            $0.baseColorTexture === texture && $0.alphaMode != .opaque
+        }
+        try replaceTexture(
+            at: index, rgba8Data: rgba8Data, width: width, height: height, bytesPerRow: bytesPerRow,
+            sRGB: isSRGB, mipmapped: current.mipmapLevelCount > 1 || current.width * current.height == 1,
+            alphaIsCoverage: coverage, blockCompress: isCompressed, device: current.device)
     }
 
     /// Replaces the GPU texture backing `model.textures[index]` with an already-allocated
@@ -158,6 +226,7 @@ public final class VRMModelEditor {
         if let sampler {
             model.textures[index].sampler = sampler
         }
+        touchedTextures.insert(index)
         materialsDirty = true
     }
 
@@ -165,6 +234,7 @@ public final class VRMModelEditor {
     public func setNodeHidden(_ hidden: Bool, at index: Int) {
         guard index >= 0 && index < model.nodes.count else { return }
         model.nodes[index].isHidden = hidden
+        touchedNodeVisibility.insert(index)
         visibilityDirty = true
     }
 
@@ -174,6 +244,7 @@ public final class VRMModelEditor {
         let mesh = model.meshes[meshIndex]
         guard primitiveIndex >= 0 && primitiveIndex < mesh.primitives.count else { return }
         mesh.primitives[primitiveIndex].isHidden = hidden
+        touchedPrimitiveVisibility.insert(PrimitiveAddress(mesh: meshIndex, primitive: primitiveIndex))
         visibilityDirty = true
     }
 
@@ -228,6 +299,7 @@ public final class VRMModelEditor {
             primitive.localMin = lo
             primitive.localMax = hi
         }
+        touchedPrimitives.insert(PrimitiveAddress(mesh: meshIndex, primitive: primitiveIndex))
         geometryDirty = true
         boundsDirty = true
     }
@@ -299,6 +371,10 @@ public final class VRMModelEditor {
             maxJoint = max(maxJoint, max(max(j.x, j.y), max(j.z, j.w)))
         }
 
+        touchedPrimitives.insert(PrimitiveAddress(mesh: meshIndex, primitive: primitiveIndex))
+        geometryDirty = true
+        boundsDirty = true
+        if countChanged { topologyDirty = true }
         primitive.uploadVertices(sanitizedVertices, device: targetDevice)
         if !sanitizedVertices.isEmpty && (primitive.vertexBuffer == nil || primitive.attributeBuffer == nil) {
             throw VRMError.invalidEdit("Failed to allocate GPU vertex/attribute buffers for primitive (\(meshIndex), \(primitiveIndex))")
@@ -308,12 +384,14 @@ public final class VRMModelEditor {
         if hasJointData {
             primitive.hasJoints = true
             primitive.requiredPaletteSize = sanitizedVertices.isEmpty ? 0 : Int(maxJoint) + 1
-            if !model.skins.isEmpty {
-                VRMResourceLoader.sanitizeAllMeshJoints(
-                    nodes: model.nodes,
-                    meshes: [mesh],
-                    skins: model.skins
-                )
+            // `uploadVertices` gave this primitive its own attribute buffer, so clamping
+            // joints here cannot reach sibling primitives or other instances.
+            let jointCounts = model.nodes.compactMap { node -> Int? in
+                guard node.mesh == meshIndex, let skin = node.skin, model.skins.indices.contains(skin) else { return nil }
+                return model.skins[skin].joints.count
+            }
+            if let smallestPalette = jointCounts.min(), smallestPalette > 0 {
+                primitive.sanitizeJoints(maxJointIndex: smallestPalette - 1)
             }
         }
 
@@ -333,7 +411,6 @@ public final class VRMModelEditor {
                     primitive.createMorphTargetBuffers(device: targetDevice)
                 }
             }
-            topologyDirty = true
         }
 
         if let first = sanitizedVertices.first {
@@ -349,8 +426,6 @@ public final class VRMModelEditor {
             primitive.localMin = .zero
             primitive.localMax = .zero
         }
-        geometryDirty = true
-        boundsDirty = true
     }
 
     private static func maxIndexValue(in buffer: MTLBuffer, count: Int, type: MTLIndexType, byteOffset: Int) -> Int {
@@ -396,6 +471,7 @@ public final class VRMModelEditor {
         }
         node.updateLocalMatrix()
         node.updateWorldTransform()
+        touchedBindNodes.insert(index)
         skinContentDirty = true
         if model.springBone != nil {
             physicsDirty = true
@@ -415,6 +491,7 @@ public final class VRMModelEditor {
             throw VRMError.invalidEdit("Inverse bind matrix count \(matrices.count) does not match joint count \(skin.joints.count) for skin \(skinIndex)")
         }
         skin.inverseBindMatrices = matrices
+        touchedSkins.insert(skinIndex)
         skinContentDirty = true
     }
 
@@ -442,6 +519,7 @@ public final class VRMModelEditor {
         let previousSpringBone = model.springBone
         let previousBuffers = model.springBoneBuffers
         let previousGlobalParams = model.springBoneGlobalParams
+        let previousRevisions = model.springBoneRevisionsLocked
 
         do {
             model.springBone = springBone
@@ -455,11 +533,14 @@ public final class VRMModelEditor {
                     limits: limits
                 )
             }
+            springBoneReplaced = true
             physicsDirty = true
         } catch {
             model.springBone = previousSpringBone
             model.springBoneBuffers = previousBuffers
             model.springBoneGlobalParams = previousGlobalParams
+            // Nothing changed, so renderers must not rebuild (and disturb) live strands.
+            model.springBoneRevisionsLocked = previousRevisions
             throw error
         }
     }
@@ -545,31 +626,37 @@ public final class VRMModelEditor {
 
     /// Marks scene topology (nodes, meshes, primitives, alpha/cull/queue modes) as modified.
     public func markTopologyModified() {
+        markedUntrackedStructure = true
         topologyDirty = true
     }
 
     /// Marks material colors, textures, or MToon parameters as modified.
     public func markMaterialsModified() {
+        markedMaterials = true
         materialsDirty = true
     }
 
     /// Marks node or primitive visibility flags as modified.
     public func markVisibilityModified() {
+        markedVisibility = true
         visibilityDirty = true
     }
 
     /// Marks the set of skins or their joint counts as modified.
     public func markSkinsLayoutModified() {
+        markedUntrackedStructure = true
         skinLayoutDirty = true
     }
 
     /// Marks skin joint arrays or inverse bind matrices as modified (same layout).
     public func markSkinsContentModified() {
+        markedSkinContent = true
         skinContentDirty = true
     }
 
     /// Marks SpringBone chains or colliders as modified.
     public func markPhysicsModified() {
+        springBoneReplaced = true
         physicsDirty = true
     }
 }

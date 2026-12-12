@@ -213,6 +213,15 @@ final class MToonShaderGPUTests: XCTestCase {
         "debug_unlit_fragment",
         "debug_unlit_vertex",
         "debug_weights_fragment",
+        // EditorShaders.metal
+        "editor_color_fragment",
+        "editor_fullscreen_vertex",
+        "editor_mask_fragment",
+        "editor_pick_depth",
+        "editor_pick_fragment",
+        "editor_segment_vertex",
+        "editor_selection_fragment",
+        "editor_triangle_vertex",
         // MorphAccumulate.metal
         "morph_accumulate_combined",
         "morph_accumulate_normals",

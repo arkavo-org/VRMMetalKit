@@ -32,7 +32,7 @@ import ImageIO
 /// Supported encodings are whatever `CGImageSource` accepts — in practice
 /// PNG, JPEG, HEIC, and other formats registered by ImageIO. Images are
 /// decoded into 8-bit-per-channel RGBA and uploaded with
-/// `.storageModeShared`; alpha is preserved via `CGContext.setBlendMode(.copy)`.
+/// `.storageModeShared`; alpha is stored unassociated.
 ///
 /// Image data is resolved in the same order as ``BufferLoader``: embedded
 /// buffer view first, then `data:` URI, then external file (subject to
@@ -309,7 +309,7 @@ public final class TextureLoader {
 
     private func createTexture(from imageData: Data, mimeType: String?, textureIndex: Int, sRGB: Bool, mipmapped: Bool, alphaIsCoverage: Bool) async throws -> MTLTexture? {
         // Try using CGImage directly to avoid MTKTextureLoader async crash
-        if let cgImage = createCGImage(from: imageData) {
+        if let cgImage = TextureUploader.decodeImage(from: imageData) {
             do {
                 let texture = try createTexture(from: cgImage, textureIndex: textureIndex, sRGB: sRGB,
                                                 mipmapped: mipmapped, alphaIsCoverage: alphaIsCoverage)
@@ -341,10 +341,6 @@ public final class TextureLoader {
                 filePath: baseURL?.path
             )
         }
-    }
-
-    private func createCGImage(from data: Data) -> CGImage? {
-        TextureUploader.decodeImage(from: data)
     }
 
     private func createTexture(from cgImage: CGImage, textureIndex: Int, sRGB: Bool, mipmapped: Bool, alphaIsCoverage: Bool) throws -> MTLTexture? {

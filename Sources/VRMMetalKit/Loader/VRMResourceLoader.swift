@@ -16,7 +16,24 @@
 
 import Foundation
 import Metal
+import Synchronization
 import simd
+
+/// One sampler cache per device for the life of the process, so loads of the same file share
+/// sampler states. Not every Metal driver returns the same object for equal descriptors.
+internal enum VRMSamplerCaches {
+    private static let caches = Mutex<[ObjectIdentifier: GLTFSamplerCache]>([:])
+
+    static func cache(for device: MTLDevice) -> GLTFSamplerCache {
+        caches.withLock { caches in
+            // The cache keeps its device alive, so the identifier is never reused.
+            if let cache = caches[ObjectIdentifier(device)] { return cache }
+            let cache = GLTFSamplerCache(device: device)
+            caches[ObjectIdentifier(device)] = cache
+            return cache
+        }
+    }
+}
 
 /// Decoded scene resources produced by ``VRMResourceLoader``.
 internal struct VRMLoadedSceneResources {
@@ -174,7 +191,7 @@ internal enum VRMResourceLoader {
         let preloadedTextures = context?.options.preloadedTextures ?? [:]
 
         if let device = device {
-            let samplerCache = GLTFSamplerCache(device: device)
+            let samplerCache = VRMSamplerCaches.cache(for: device)
             let useParallelLoading = context?.options.optimizations.contains(.parallelTextureLoading) ?? false
             let compressColorTextures = context?.options.optimizations.contains(.aggressiveTextureCompression) ?? false
 
@@ -519,7 +536,7 @@ internal enum VRMResourceLoader {
 
         for (index, gltfNode) in gltfNodes.enumerated() {
             guard let childIndices = gltfNode.children else { continue }
-            for childIndex in childIndices where childIndex < nodes.count {
+            for childIndex in childIndices where nodes.indices.contains(childIndex) {
                 let childNode = nodes[childIndex]
                 if let existingParent = childNode.parent {
                     vrmLog("⚠️ [HIERARCHY] Node \(childIndex) ('\(childNode.name ?? "unnamed")') already has parent '\(existingParent.name ?? "unnamed")'. Skipping re-parenting to '\(nodes[index].name ?? "unnamed")'.")
@@ -527,6 +544,13 @@ internal enum VRMResourceLoader {
                 }
                 if nodes[index].children.contains(where: { $0 === childNode }) {
                     vrmLog("⚠️ [HIERARCHY] Node \(childIndex) is already a child of '\(nodes[index].name ?? "unnamed")'. Skipping duplicate add.")
+                    continue
+                }
+                // Every ancestor walk relies on parent links ending at a root.
+                var ancestor: VRMNode? = nodes[index]
+                while let node = ancestor, node !== childNode { ancestor = node.parent }
+                if ancestor != nil {
+                    vrmLog("⚠️ [HIERARCHY] Node \(childIndex) ('\(childNode.name ?? "unnamed")') is an ancestor of '\(nodes[index].name ?? "unnamed")'. Skipping the link that would close a cycle.")
                     continue
                 }
                 if offline {

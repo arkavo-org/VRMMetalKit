@@ -75,6 +75,8 @@ tmp/
 /emote-output/
 .bench-out/
 /perf-review-output/
+/editor-review*/
+/editor-host/
 
 # VisionHost build products — `xcodegen generate` recreates them
 /VisionHost/VRMVisionHost.xcodeproj/
