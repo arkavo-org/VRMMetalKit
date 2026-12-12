@@ -124,10 +124,21 @@ public enum TextureUploader {
     /// ImageIO worker with no QoS class (a priority inversion the Thread
     /// Performance Checker flags). Decoding here keeps the work on the
     /// caller's thread at the caller's QoS.
-    static func decodeImage(from data: Data) -> CGImage? {
+    package static func decodeImage(from data: Data) -> CGImage? {
         guard let imageSource = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
         let options = [kCGImageSourceShouldCacheImmediately: true] as CFDictionary
-        return CGImageSourceCreateImageAtIndex(imageSource, 0, options)
+        func decoded() -> CGImage? { CGImageSourceCreateImageAtIndex(imageSource, 0, options) }
+        // Where ImageIO premultiplies, it discards RGB at zero alpha. The header alone says so.
+        let deferred = [kCGImageSourceShouldCache: false] as CFDictionary
+        guard let header = CGImageSourceCreateImageAtIndex(imageSource, 0, deferred) else { return nil }
+        guard header.alphaInfo == .premultipliedLast || header.alphaInfo == .premultipliedFirst,
+              let png = StraightAlphaPNG.decode(data), png.width == header.width, png.height == header.height,
+              let provider = CGDataProvider(data: png.rgba as CFData) else { return decoded() }
+        return CGImage(
+            width: png.width, height: png.height, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: png.width * 4,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.last.rawValue | CGBitmapInfo.byteOrder32Big.rawValue),
+            provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent) ?? decoded()
     }
 
     /// Decodes `cgImage` and uploads it as a straight-alpha texture.
@@ -149,12 +160,12 @@ public enum TextureUploader {
     ///     callers should leave this off.
     /// - Returns: A texture holding the straight-alpha image, or `nil` if
     ///   both the straight decode and the premultiplied fallback fail.
-    static func makeTexture(cgImage: CGImage,
-                            pixelFormat: MTLPixelFormat,
-                            device: MTLDevice,
-                            mipmapped: Bool = false,
-                            alphaIsCoverage: Bool = false,
-                            blockCompress: Bool = false) -> MTLTexture? {
+    package static func makeTexture(cgImage: CGImage,
+                                    pixelFormat: MTLPixelFormat,
+                                    device: MTLDevice,
+                                    mipmapped: Bool = false,
+                                    alphaIsCoverage: Bool = false,
+                                    blockCompress: Bool = false) -> MTLTexture? {
         if let decoded = makeTextureFromStraightDecode(cgImage: cgImage,
                                                        pixelFormat: pixelFormat,
                                                        device: device,

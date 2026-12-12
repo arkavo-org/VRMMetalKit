@@ -15,7 +15,7 @@
 //
 import Accelerate
 import Foundation
-import ImageIO
+import CoreGraphics
 import Metal
 import VRMMetalKit
 
@@ -33,8 +33,7 @@ enum TexturePixels {
             }
             let start = binary.startIndex + offset
             let encoded = binary.subdata(in: start..<start + length)
-            guard let decoder = CGImageSourceCreateWithData(encoded as CFData, nil),
-                  let image = CGImageSourceCreateImageAtIndex(decoder, 0, nil),
+            guard let image = TextureUploader.decodeImage(from: encoded),
                   var format = vImage_CGImageFormat(
                     bitsPerComponent: 8, bitsPerPixel: 32, colorSpace: CGColorSpaceCreateDeviceRGB(),
                     bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.last.rawValue | CGBitmapInfo.byteOrder32Big.rawValue)) else {

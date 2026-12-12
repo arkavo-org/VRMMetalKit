@@ -34,6 +34,7 @@ struct ParityAvatar {
         var outlineWidth = 0.008
         var cutoff = 0.5
         var maskAlphaMode = "MASK"
+        var sharedOcclusion = false
         /// Colour of the detail pattern in the base texture.
         var pattern: SIMD3<UInt8> = [230, 120, 90]
 
@@ -149,7 +150,8 @@ struct ParityAvatar {
                     "extensions": ["VRMC_materials_mtoon": defaults.merging(mtoon) { $1 }]].merging(extra) { $1 }
         }
         return [
-            material("Skin", color: look.tint, mtoon: ["shadeMultiplyTexture": ["index": shade]]),
+            material("Skin", color: look.tint, mtoon: ["shadeMultiplyTexture": ["index": shade]],
+                     extra: look.sharedOcclusion ? ["occlusionTexture": ["index": base]] : [:]),
             material("Matcap", color: look.tint, mtoon: ["matcapFactor": [1, 1, 1], "matcapTexture": ["index": matcap]]),
             material("Rim", color: look.tint, mtoon: [
                 "parametricRimColorFactor": look.rim, "parametricRimFresnelPowerFactor": 3, "parametricRimLiftFactor": 0.1,
@@ -238,20 +240,5 @@ struct ParityAvatar {
         })
         return try await VRMModel.load(
             document: document, binaryData: bin, device: device, options: VRMLoadingOptions(preloadedTextures: textures))
-    }
-
-    /// `true` when loading the file gives back the exact pixels written to it.
-    static func decodesExactly(_ device: MTLDevice) async throws -> Bool {
-        let avatar = try ParityAvatar()
-        let model = try await avatar.reload(device)
-        return try zip(avatar.images, model.textures).allSatisfy { image, texture in
-            let texture = try XCTUnwrap(texture.mtlTexture)
-            var pixels = Data(count: image.rgba.count)
-            pixels.withUnsafeMutableBytes {
-                texture.getBytes($0.baseAddress!, bytesPerRow: image.width * 4,
-                                 from: MTLRegionMake2D(0, 0, image.width, image.height), mipmapLevel: 0)
-            }
-            return pixels == image.rgba
-        }
     }
 }

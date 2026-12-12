@@ -14,10 +14,8 @@
 // limitations under the License.
 //
 
-import Accelerate
-import Foundation
 import CoreGraphics
-import ImageIO
+import Foundation
 import Metal
 import simd
 
@@ -339,9 +337,7 @@ public final class VRMTextureLayerStack: @unchecked Sendable {
         sRGB: Bool = true,
         label: String? = nil
     ) throws -> MTLTexture {
-        guard !imageData.isEmpty,
-              let source = CGImageSourceCreateWithData(imageData as CFData, nil),
-              let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
+        guard let cgImage = TextureUploader.decodeImage(from: imageData) else {
             throw VRMCosmeticError.imageDecodingFailed(context: label ?? "in-memory image data (\(imageData.count) bytes)")
         }
 
@@ -351,65 +347,11 @@ public final class VRMTextureLayerStack: @unchecked Sendable {
             throw VRMCosmeticError.invalidCanvasSize(width: width, height: height)
         }
 
-        let bytesPerRow = width * 4
-        var rgba = [UInt8](repeating: 0, count: height * bytesPerRow)
-        let colorSpace = CGColorSpaceCreateDeviceRGB()
-        let bitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue)
-
-        let drawn: Bool = rgba.withUnsafeMutableBytes { ptr in
-            guard let baseAddress = ptr.baseAddress,
-                  let ctx = CGContext(
-                      data: baseAddress,
-                      width: width,
-                      height: height,
-                      bitsPerComponent: 8,
-                      bytesPerRow: bytesPerRow,
-                      space: colorSpace,
-                      bitmapInfo: bitmapInfo.rawValue
-                  ) else {
-                return false
-            }
-            ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
-            return true
-        }
-        guard drawn else {
-            throw VRMCosmeticError.imageDecodingFailed(context: "CGContext rasterization failed for \(label ?? "layer")")
-        }
-
-        // Unpremultiply RGB via Accelerate vImage SIMD so alpha blending sees straight alpha.
-        rgba.withUnsafeMutableBytes { ptr in
-            guard let baseAddress = ptr.baseAddress else { return }
-            var buf = vImage_Buffer(
-                data: baseAddress,
-                height: vImagePixelCount(height),
-                width: vImagePixelCount(width),
-                rowBytes: bytesPerRow
-            )
-            _ = vImageUnpremultiplyData_RGBA8888(&buf, &buf, vImage_Flags(kvImageNoFlags))
-        }
-
         let pixelFormat: MTLPixelFormat = sRGB ? .rgba8Unorm_srgb : .rgba8Unorm
-        let desc = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: pixelFormat,
-            width: width,
-            height: height,
-            mipmapped: false
-        )
-        desc.usage = [.shaderRead]
-        desc.storageMode = .shared
-
-        guard let texture = device.makeTexture(descriptor: desc) else {
+        guard let texture = TextureUploader.makeTexture(cgImage: cgImage, pixelFormat: pixelFormat, device: device) else {
             throw VRMCosmeticError.textureAllocationFailed(width: width, height: height, pixelFormat: pixelFormat)
         }
         texture.label = label ?? "Cosmetic Layer (\(width)x\(height))"
-        rgba.withUnsafeBytes { ptr in
-            texture.replace(
-                region: MTLRegionMake2D(0, 0, width, height),
-                mipmapLevel: 0,
-                withBytes: ptr.baseAddress!,
-                bytesPerRow: bytesPerRow
-            )
-        }
         return texture
     }
 

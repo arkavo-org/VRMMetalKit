@@ -15,6 +15,7 @@
 //
 
 import XCTest
+import zlib
 import Metal
 import ImageIO
 import UniformTypeIdentifiers
@@ -175,5 +176,98 @@ final class StraightAlphaDecodeTests: XCTestCase {
         let uploaded = try upload(authored, width: 2, height: 2)
         XCTAssertEqual(uploaded, authored,
                        "Transparent texels lost their color — the decode premultiplied")
+    }
+
+    private func png(type: UInt8, rows: [UInt8], width: UInt32 = 3, height: UInt32 = 5,
+                     profile: Bool = false, transparency: Bool = true, interlace: UInt8 = 0) -> Data {
+        var data = Data([137, 80, 78, 71, 13, 10, 26, 10])
+        func word(_ value: UInt32) -> [UInt8] { withUnsafeBytes(of: value.bigEndian) { Array($0) } }
+        func chunk(_ name: String, _ bytes: [UInt8]) {
+            let payload = Array(name.utf8) + bytes
+            data.append(contentsOf: word(UInt32(bytes.count)) + payload)
+            data.append(contentsOf: word(UInt32(crc32(0, payload, UInt32(payload.count)))))
+        }
+        chunk("IHDR", word(width) + word(height) + [8, type, 0, 0, interlace])
+        if profile { chunk("iCCP", [65, 0, 0, 1]) }
+        if type == 3 { chunk("PLTE", [230, 17, 48, 5, 201, 31, 9, 17, 81]) }
+        if transparency {
+            switch type {
+            case 0: chunk("tRNS", [0, 230])
+            case 2: chunk("tRNS", [0, 230, 0, 17, 0, 48])
+            case 3: chunk("tRNS", [0, 3])
+            default: break
+            }
+        }
+        var count = compressBound(uLong(rows.count))
+        var deflated = [UInt8](repeating: 0, count: Int(count))
+        XCTAssertEqual(compress(&deflated, &count, rows, uLong(rows.count)), Z_OK)
+        chunk("IDAT", Array(deflated.prefix(2)))
+        chunk("IDAT", Array(deflated[2..<Int(count)]))
+        chunk("IEND", [])
+        return data
+    }
+
+    func testAllFiltersAndStraightAlphaColourTypes() throws {
+        let cases: [(UInt8, Int, [UInt8], [UInt8])] = [
+            (0, 1, [230, 5, 9], [230, 230, 230, 0, 5, 5, 5, 255, 9, 9, 9, 255]),
+            (2, 3, [230, 17, 48, 5, 201, 31, 9, 17, 81], [230, 17, 48, 0, 5, 201, 31, 255, 9, 17, 81, 255]),
+            (3, 1, [0, 1, 2], [230, 17, 48, 0, 5, 201, 31, 3, 9, 17, 81, 255]),
+            (4, 2, [230, 0, 5, 3, 9, 255], [230, 230, 230, 0, 5, 5, 5, 3, 9, 9, 9, 255]),
+            (6, 4, [230, 17, 48, 0, 5, 201, 31, 3, 9, 17, 81, 255], [230, 17, 48, 0, 5, 201, 31, 3, 9, 17, 81, 255]),
+        ]
+        for (type, stride, raw, rgba) in cases {
+            var rows: [UInt8] = [], expected: [UInt8] = [], previous = raw.map { _ in 0 }
+            for filter in 0...4 {
+                let order = (0..<3).map { ($0 + filter) % 3 }
+                let row = order.flatMap { raw[($0 * stride)..<(($0 + 1) * stride)].map(Int.init) }
+                rows.append(UInt8(filter))
+                for i in row.indices {
+                    let left = i < stride ? 0 : row[i - stride], up = previous[i]
+                    let diagonal = i < stride ? 0 : previous[i - stride]
+                    let p = left + up - diagonal
+                    let paeth = [left, up, diagonal].min { abs(p - $0) < abs(p - $1) }!
+                    let predicted = [0, left, up, (left + up) / 2, paeth][filter]
+                    rows.append(UInt8(truncatingIfNeeded: row[i] - predicted))
+                }
+                previous = row
+                for i in order { expected += rgba[(4 * i)..<(4 * i + 4)] }
+            }
+            let data = png(type: type, rows: rows)
+            let decoded = try XCTUnwrap(StraightAlphaPNG.decode(data), "type \(type)")
+            XCTAssertEqual(Array(decoded.rgba), expected, "type \(type), rows use filters 0...4")
+            guard let device else { continue }
+            #if os(macOS)
+            let source = try XCTUnwrap(CGImageSourceCreateWithData(data as CFData, nil))
+            let image = try XCTUnwrap(CGImageSourceCreateImageAtIndex(source, 0, nil))
+            #else
+            let image = try decodePNG(data)
+            #endif
+            let texture = try XCTUnwrap(TextureUploader.makeTexture(cgImage: image, pixelFormat: .rgba8Unorm, device: device))
+            XCTAssertEqual(readBack(texture), expected, "uploaded type \(type)")
+        }
+    }
+
+    func testRejectsMalformedOrUnsupportedPNG() throws {
+        let row: [UInt8] = [0, 230, 17, 48, 0]
+        let valid = png(type: 6, rows: row, width: 1, height: 1)
+        XCTAssertEqual(StraightAlphaPNG.decode(valid)?.rgba, Data(row.dropFirst()))
+        for length in 0..<valid.count {
+            XCTAssertNil(StraightAlphaPNG.decode(valid.prefix(length)), "truncated at \(length)")
+        }
+        for index in valid.indices {
+            var damaged = valid
+            damaged[index] ^= 0xFF
+            XCTAssertNil(StraightAlphaPNG.decode(damaged), "corrupt byte \(index)")
+        }
+        for invalid in [
+            png(type: 6, rows: row, width: 1, height: 1, profile: true),
+            png(type: 6, rows: row, width: 1, height: 1, interlace: 1),
+            png(type: 6, rows: row, width: .max, height: .max),
+            png(type: 6, rows: row + [0], width: 1, height: 1),
+            png(type: 6, rows: row, width: 1, height: 2),
+            png(type: 6, rows: [5, 1, 2, 3, 4], width: 1, height: 1),
+            png(type: 3, rows: [0, 3], width: 1, height: 1),
+            png(type: 0, rows: [0, 1], width: 1, height: 1, transparency: false),
+        ] { XCTAssertNil(StraightAlphaPNG.decode(invalid)) }
     }
 }
