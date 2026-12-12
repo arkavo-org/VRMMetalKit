@@ -86,20 +86,31 @@ func run() async throws {
     print("  recipe material \(source), triangle \(hit.triangle), springs: \(session.model.springs(moving: hit).map { $0.name ?? "?" })")
     viewport.overlay.options = []
 
-    // Colour change: same structure, so the live model is patched.
+    // Colour drag: each step changes one material factor and compiles nothing.
+    let package = try compiler.previewPackage(recipe)
+    for step in 2...31 as ClosedRange<UInt64> {
+        let warmth = Float(step) / 31
+        _ = try document.drag(material: source, tint: [1, 1 - 0.4 * warmth, 1 - 0.6 * warmth, 1], in: package, revision: step)
+        session.prepareFrame()
+        _ = try capture.capture([renderer], viewport: viewport)
+    }
+    _ = try frame("1b-dragged")
+    print("  \(session.statistics)")
+
+    // Colour change in the recipe: same structure, so the live model is patched.
     recipe.hair[0].texture.baseColour = Colour(rgba: [0.15, 0.45, 0.90, 1])
     recipe.hair[0].texture.tipColour = Colour(rgba: [0.35, 0.70, 1.00, 1])
-    print("recolour: \(try await document.apply(recipe, revision: 2))")
+    print("recolour: \(try await document.apply(recipe, revision: 32))")
     _ = try frame("2-recoloured")
 
     // New hair preset: the session patches it if the node, mesh and material layout still
     // matches, and otherwise swaps in the new model at the next prepareFrame().
     recipe.hair[0].preset = "long-v1"
-    print("reshape: \(try await document.apply(recipe, revision: 3))")
+    print("reshape: \(try await document.apply(recipe, revision: 33))")
     _ = try frame("3-reshaped")
 
     // A build that finishes late does not replace a newer one.
-    print("late revision 2: \(try await document.apply(recipe, revision: 2))")
+    print("late revision 32: \(try await document.apply(recipe, revision: 32))")
 
     // The written file, compiled with the same options, loaded as any viewer would.
     let file = try compiler.previewGLB(recipe).data

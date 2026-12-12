@@ -141,7 +141,8 @@ public final class VRMPreviewSession: @unchecked Sendable {
     /// live one at the next ``prepareFrame()``.
     ///
     /// Run it from a background task. The builder's model belongs to the session
-    /// afterwards. Cancelling the task discards the build.
+    /// afterwards. Cancelling the task discards the build. A source map that `build` set on
+    /// the session's viewport for its model applies to the preview either way.
     ///
     /// - Throws: Whatever `build` throws, `CancellationError`, or ``VRMStagedEditError``.
     ///   The preview is unchanged.
@@ -177,6 +178,7 @@ public final class VRMPreviewSession: @unchecked Sendable {
                     movesRig = !editor.touchedBindNodes.isEmpty || Self.chains(editor.model) != chains
                 }
                 let unchanged = difference?.isEmpty ?? false
+                viewport?.moveSourceMap(from: candidate, to: head)
                 publish(head, modelRevision, revision, unchanged: unchanged, movesRig: movesRig)
                 return unchanged ? .unchanged : .patched
             } catch is CandidateIncompatible {

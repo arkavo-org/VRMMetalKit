@@ -67,7 +67,7 @@ The next frame drawn answers the request, on a Metal completion thread. The CPU 
 
 ``VRMEditorViewport/blendedSelectionPolicy`` decides between translucent layers under one pixel. By default the layer that contributes most to the final colour wins, so a faint hair margin does not take a click meant for the skin behind it.
 
-A ``VRMSurfaceSourceMap`` belongs to one model instance. Set it for a built model before returning that model from `submit`, and set a new one when an `update` changes which triangles belong to what.
+A ``VRMSurfaceSourceMap`` belongs to one model instance. Set it for a built model before returning that model from `submit`; the session carries it over when it patches the live model instead. Set a new one when an `update` changes which triangles belong to what.
 
 ### Set the review camera
 

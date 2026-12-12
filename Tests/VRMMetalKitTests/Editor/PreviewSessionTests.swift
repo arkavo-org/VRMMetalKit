@@ -367,6 +367,97 @@ final class PreviewSessionTests: XCTestCase {
         XCTAssertTrue(model.nodes[EditorFixture.NodeIndex.hair1].worldPosition.x.isFinite)
     }
 
+    /// Settling waits for the solver's last frame, which in the default configuration is
+    /// still running on the GPU when the next one is prepared.
+    func testSettlingDoesNotBlockWithAsynchronousSprings() async throws {
+        let model = try EditorFixture.makeAvatar(device: device)
+        let renderer = EditorFixture.makeRenderer(model, device: device, config: RendererConfig())
+        renderer.enableSpringBone = true
+        renderer.simulationDeltaTime = 1.0 / 60
+        let session = VRMPreviewSession(renderer: renderer, model: model, revision: 0)
+        let target = try EditorRenderTarget(device: device, size: 64)
+        let queue = try XCTUnwrap(device.makeCommandQueue())
+        let drawn = expectation(description: "every frame finished")
+        drawn.expectedFulfillmentCount = 180
+        var rows = 2
+        for round in 0..<60 {
+            if round % 10 == 9 { rows = rows == 2 ? 6 : 2 }
+            let offset = Float(round % 3) * 0.02
+            let outcome = try await session.submit(revision: UInt64(round * 2 + 1), build: build(rows: rows) { editor in
+                editor.updateNodeBindPose(at: EditorFixture.NodeIndex.hair1, translation: [offset, -0.15, 0])
+            })
+            XCTAssertNotEqual(outcome, .superseded)
+            let tinted = expectation(description: "tinted")
+            Thread.detachNewThread {
+                _ = try? session.update(revision: UInt64(round * 2 + 2), Self.tintHair)
+                tinted.fulfill()
+            }
+            for _ in 0..<3 {
+                session.prepareFrame()
+                let commandBuffer = try XCTUnwrap(queue.makeCommandBuffer())
+                renderer.drawOffscreen(
+                    to: target.color, depth: target.depth, commandBuffer: commandBuffer,
+                    renderPassDescriptor: target.passDescriptor)
+                commandBuffer.addCompletedHandler { _ in drawn.fulfill() }
+                commandBuffer.commit()
+            }
+            await fulfillment(of: [tinted], timeout: 20)
+        }
+        await fulfillment(of: [drawn], timeout: 20)
+        XCTAssertEqual(session.statistics.replaced, 6)
+        XCTAssertEqual(session.statistics.failed, 0)
+        XCTAssertTrue(session.model.nodes.allSatisfy { $0.worldPosition.x.isFinite })
+    }
+
+    /// The host's map arrives with the build it describes, whichever way that build is applied.
+    func testSourceMapFollowsTheBuildIntoTheLiveModel() async throws {
+        guard device.supportsShaderBarycentricCoordinates else { throw XCTSkip("No barycentric coordinates") }
+        let viewport = try VRMEditorViewport(device: device, colorPixelFormat: .rgba8Unorm)
+        let session = try makeSession(viewport: viewport)
+        @Sendable nonisolated func map(_ source: String) -> VRMSurfaceSourceMap {
+            VRMSurfaceSourceMap(entries: [.init(mesh: EditorFixture.hairMesh, primitive: 0, source: source)])
+        }
+        viewport.setSourceMap(map("first"), for: session.model)
+        let queue = try XCTUnwrap(device.makeCommandQueue())
+        func pickedSource() async throws -> String? {
+            session.prepareFrame()
+            viewport.requestHit(at: [64, 41])
+            let target = try EditorRenderTarget(device: device, size: 128)
+            let commandBuffer = try XCTUnwrap(queue.makeCommandBuffer())
+            viewport.draw([session.renderer], to: target.color, depth: target.depth,
+                          commandBuffer: commandBuffer, renderPassDescriptor: target.passDescriptor)
+            let done = expectation(description: "frame")
+            commandBuffer.addCompletedHandler { _ in done.fulfill() }
+            commandBuffer.commit()
+            await fulfillment(of: [done], timeout: 10)
+            return viewport.latestHit?.source?.source
+        }
+        func submit(_ revision: UInt64, rows: Int = 2, source: String?) async throws -> VRMPreviewOutcome {
+            let make = build(rows: rows)
+            return try await session.submit(revision: revision) {
+                let model = try await make()
+                if let source { viewport.setSourceMap(map(source), for: model) }
+                return model
+            }
+        }
+        var picked = try await pickedSource()
+        XCTAssertEqual(picked, "first")
+        var outcome = try await submit(2, source: "second")
+        XCTAssertEqual(outcome, .unchanged)
+        picked = try await pickedSource()
+        XCTAssertEqual(picked, "second")
+        outcome = try await submit(3, source: nil)
+        picked = try await pickedSource()
+        XCTAssertEqual(picked, "second", "a build without a map keeps the live one")
+        _ = try await submit(4, rows: 6, source: "third")
+        picked = try await pickedSource()
+        XCTAssertEqual(picked, "third")
+        for revision in 5..<25 { _ = try await submit(UInt64(revision), rows: 6, source: "r\(revision)") }
+        picked = try await pickedSource()
+        XCTAssertEqual(picked, "r24")
+        XCTAssertLessThanOrEqual(viewport.sourceMapCount, 2, "maps of discarded builds go away")
+    }
+
     func testComparisonSeesEveryKindOfMaterialAndSpringField() throws {
         let reference = try EditorFixture.makeAvatar(device: device)
         let hair = EditorFixture.hairMaterial

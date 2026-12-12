@@ -47,7 +47,12 @@ public final class VRMEditorViewport: @unchecked Sendable {
     private var pending: Request?
     private var latestID: UInt64 = 0
     private var latest: VRMSurfaceHit?
-    private var sourceMaps: [ObjectIdentifier: VRMSurfaceSourceMap] = [:]
+    /// Weak, so that a later model at a freed model's address does not inherit its map.
+    private struct SourceMap {
+        weak var model: VRMModel?
+        let map: VRMSurfaceSourceMap
+    }
+    private var sourceMaps: [ObjectIdentifier: SourceMap] = [:]
 
     /// - Throws: ``VRMEditorViewportError/unsupportedDevice(_:)`` on GPUs without
     ///   barycentric coordinates, or a pipeline error.
@@ -60,10 +65,25 @@ public final class VRMEditorViewport: @unchecked Sendable {
     public var latestHit: VRMSurfaceHit? { lock.withLock { latest } }
 
     /// Attaches the host's triangle-to-source sidecar for one model instance, or removes it.
-    /// Replace it together with the geometry it describes.
+    /// Replace it together with the geometry it describes. It is released with the model.
     public func setSourceMap(_ map: VRMSurfaceSourceMap?, for model: VRMModel) {
-        lock.withLock { sourceMaps[ObjectIdentifier(model)] = map }
+        lock.withLock {
+            sourceMaps = sourceMaps.filter { $0.value.model != nil }
+            sourceMaps[ObjectIdentifier(model)] = map.map { SourceMap(model: model, map: $0) }
+        }
     }
+
+    /// Gives `model` the map of `build`, whose content it now shows. Keeps its own when
+    /// `build` has none.
+    func moveSourceMap(from build: VRMModel, to model: VRMModel) {
+        guard build !== model else { return }
+        lock.withLock {
+            guard let entry = sourceMaps.removeValue(forKey: ObjectIdentifier(build)), entry.model === build else { return }
+            sourceMaps[ObjectIdentifier(model)] = SourceMap(model: model, map: entry.map)
+        }
+    }
+
+    var sourceMapCount: Int { lock.withLock { sourceMaps.count } }
 
     /// Asks for the surface under `pixel` (origin top-left, in drawable pixels) in the next
     /// frame drawn.
@@ -93,7 +113,7 @@ public final class VRMEditorViewport: @unchecked Sendable {
     ) {
         let (request, maps) = lock.withLock { () -> (Request?, [ObjectIdentifier: VRMSurfaceSourceMap]) in
             defer { pending = nil }
-            return (pending, sourceMaps)
+            return (pending, pending == nil ? [:] : sourceMaps.compactMapValues { $0.model == nil ? nil : $0.map })
         }
         let recorder = request != nil || overlay.needsDrawRecords ? VRMDrawRecorder() : nil
         for renderer in renderers { renderer.drawRecorder = recorder }

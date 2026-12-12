@@ -76,7 +76,7 @@ final class PreviewDocument: Sendable {
         try await session.submit(revision: revision) { [compiler, device, viewport] in
             let package = try compiler.previewPackage(recipe)
             let model = try await package.makeModel(device: device)
-            // Used if the model replaces the current one; a patch keeps the current map.
+            // The session hands the map to whichever model ends up showing this build.
             viewport.setSourceMap(package.sourceMap, for: model)
             return model
         }
