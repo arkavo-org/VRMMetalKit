@@ -582,6 +582,12 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
         #endif
 
         // Global params: one 256-byte-aligned slot per substep per in-flight frame.
+        replaceGlobalParamsBuffer()
+    }
+
+    /// Warm-up writes slot 0 at once. A frame still running on the GPU may be reading that
+    /// slot, so warm-up gets a buffer of its own.
+    private func replaceGlobalParamsBuffer() {
         globalParamsBuffer = device.makeBuffer(length: globalParamsStride * SpringBoneBuffers.totalDynamicSlots,
                                                options: [.storageModeShared])
         globalParamsBuffer?.label = "SpringBone GlobalParams"
@@ -2206,14 +2212,21 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
         )
     }
 
+    /// Fills the buffers made at load. Call without holding the model's lock.
     func populateSpringBoneData(model: VRMModel) throws {
         guard model.hasAnySpringBoneLocked(),
-              model.springBoneBuffers != nil,
+              let buffers = model.springBoneBuffers,
               model.device != nil else {
             return
         }
-        model.rebindNodeIDs.removeAll()
         let layout = try ComposedSpringBoneLayout.build(model: model)
+        let counts = layout.colliderCounts()
+        // Springs changed in place keep the buffers of the previous setup until a rebuild.
+        guard buffers.numBones == layout.totalBones, buffers.numSpheres == counts.spheres,
+              buffers.numCapsules == counts.capsules else {
+            return try model.withLock { try rebuildSpringBoneData(model: model, warmupNewChainSteps: 0) }
+        }
+        model.rebindNodeIDs.removeAll()
         try populateSpringBoneData(model: model, layout: layout, preserving: nil, warmupNewChainSteps: 0)
     }
 
@@ -2691,6 +2704,7 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
             warmupParams.settlingFrames = 0
             warmupParams.numSpheres = UInt32(buffers.numSpheres + activeForeignSpheres)
             warmupParams.numCapsules = UInt32(buffers.numCapsules + activeForeignCapsules)
+            replaceGlobalParamsBuffer()
             globalParamsBuffer?.contents().copyMemory(
                 from: &warmupParams,
                 byteCount: MemoryLayout<SpringBoneGlobalParams>.stride
@@ -4148,6 +4162,7 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
 
             var params = globalParams
             params.windPhase += Float(warmupDeltaTime)
+            replaceGlobalParamsBuffer()
             globalParamsBuffer?.contents().copyMemory(
                 from: &params,
                 byteCount: MemoryLayout<SpringBoneGlobalParams>.stride

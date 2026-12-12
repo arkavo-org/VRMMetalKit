@@ -320,4 +320,84 @@ final class SimulationReviewTests: XCTestCase {
         XCTAssertEqual(review.renderer.model!.springBone!.syntheticColliders.count, before)
         XCTAssertEqual(review.renderer.springBoneOverride.maxStiffness, 0.2)
     }
+
+    /// A joint's radius belongs to the segment below it, and the solver does not scale colliders.
+    func testContactsUseTheSolversRadii() throws {
+        // Hair_2 rests at (0, 1.2, 0.1), 0.1 m from this collider's centre.
+        func depth(middle: Float, tip: Float, size: Float = 0.08, scale: Float = 1) throws -> Float? {
+            let model = try EditorFixture.makeAvatar(device: device)
+            let hips = model.nodes[EditorFixture.NodeIndex.hips]
+            let anchor = VRMNode(index: model.nodes.count, name: "Anchor", translation: hips.worldPosition + [0.1, 0.3, 0.1])
+            anchor.initialScale = SIMD3(repeating: scale)
+            anchor.scale = anchor.initialScale
+            anchor.updateLocalMatrix()
+            anchor.updateWorldTransform()
+            model.nodes.append(anchor)
+            var springBone = try XCTUnwrap(model.springBone)
+            springBone.springs[0].joints[0].hitRadius = 0
+            springBone.springs[0].joints[1].hitRadius = middle
+            springBone.springs[0].joints[2].hitRadius = tip
+            springBone.colliders = [VRMCollider(node: anchor.index, shape: .sphere(offset: .zero, radius: size))]
+            springBone.colliderGroups = [VRMColliderGroup(name: "body", colliders: [0])]
+            springBone.springs[0].colliderGroups = [0]
+            model.springBone = springBone
+            var analysis = analysis(model)
+            for frame in 0..<30 { _ = analysis.observe(frame: frame, solver: []) }
+            return analysis.finish().first { $0.kind == .persistentPenetration && $0.jointName == "Hair_2" }?.value
+        }
+        XCTAssertEqual(try XCTUnwrap(try depth(middle: 0.04, tip: 0)), 0.02, accuracy: 1e-4)
+        XCTAssertNil(try depth(middle: 0, tip: 0.04), "the last joint's own settings are ignored")
+        XCTAssertNil(try depth(middle: 0, tip: 0, scale: 2))
+    }
+
+    /// The solver can hold a joint clear by stretching its segment. The drawn joint keeps the
+    /// segment's length and ends up inside, which is not a constraint the solver broke.
+    func testColliderOutOfReachOfTheSegmentIsNotTheSolversFault() throws {
+        let shape = VRMColliderShape.sphere(offset: [0, 0.3, 0.1], radius: 0.04)
+        for synthetic in [true, false] {
+            let model = try EditorFixture.makeAvatar(device: device)
+            let collider = VRMCollider(node: EditorFixture.NodeIndex.head, shape: shape)
+            if synthetic {
+                model.springBone?.syntheticColliders = [collider]
+            } else {
+                model.springBone?.colliders = [collider]
+                model.springBone?.colliderGroups = [VRMColliderGroup(name: "body", colliders: [0])]
+                model.springBone?.springs[0].colliderGroups = [0]
+            }
+            var analysis = analysis(model)
+            // After the bind pose was judged clear, the collider moves onto the strand's tip.
+            let head = model.nodes[EditorFixture.NodeIndex.head]
+            let tip = model.nodes[EditorFixture.NodeIndex.hair2].worldPosition
+            let hair = model.nodes[EditorFixture.NodeIndex.hair0]
+            head.translation.y -= 0.5
+            head.updateLocalMatrix()
+            hair.translation.y += 0.5
+            hair.updateLocalMatrix()
+            model.nodes[EditorFixture.NodeIndex.hips].updateWorldTransform()
+            XCTAssertLessThan(simd_distance(model.nodes[EditorFixture.NodeIndex.hair2].worldPosition, tip), 1e-4)
+            let held: [SIMD3<Float>] = [[0, 1.5, 0.1], [0, 1.35, 0.1], [0, 1.149, 0.1]]
+            for frame in 0..<30 { _ = analysis.observe(frame: frame, solver: held) }
+            let findings = analysis.finish()
+            let expected: VRMSimulationFinding.Cause = synthetic ? .runtimeAugmentation : .undetermined
+            for kind in [VRMSimulationFinding.Kind.persistentPenetration, .segmentStretch] {
+                let finding = try XCTUnwrap(findings.first { $0.kind == kind }, "\(kind)")
+                XCTAssertEqual(finding.cause, expected, "\(kind) synthetic: \(synthetic)")
+                XCTAssertEqual(finding.collider, 0)
+            }
+        }
+    }
+
+    func testRecordingAnotherSetupLeavesTheReviewAtItsFrame() throws {
+        let review = try makeReview(swing)
+        review.renderer.springBoneOverride = VRMSpringBoneOverride(maxStiffness: 0.2)
+        // Clamps reach the solver with the next spring edit.
+        review.renderer.model?.edit { $0.markPhysicsModified() }
+        review.reset()
+        review.seek(to: review.lastFrame)
+        let expected = positions(review)
+        _ = try review.record(variant: .authored)
+        review.seek(to: review.lastFrame)
+        XCTAssertEqual(review.frame, review.lastFrame)
+        for (position, other) in zip(positions(review), expected) { XCTAssertLessThan(simd_distance(position, other), 1e-4) }
+    }
 }

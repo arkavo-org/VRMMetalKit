@@ -37,6 +37,13 @@ enum EditorFixture {
         return device
     }
 
+    /// Skips where the GPU cannot pick, such as the iOS simulator's.
+    @MainActor
+    static func viewport(device: MTLDevice) throws -> VRMEditorViewport {
+        guard device.supportsShaderBarycentricCoordinates else { throw XCTSkip("No barycentric coordinates") }
+        return try VRMEditorViewport(device: device, colorPixelFormat: .rgba8Unorm)
+    }
+
     /// Grid of `columns` x `rows` quads in the XY plane at `z`, facing +Z.
     /// UV (0,0) is the top-left corner, as in glTF.
     static func card(

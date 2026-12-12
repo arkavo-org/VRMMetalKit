@@ -185,7 +185,7 @@ final class PreviewSessionTests: XCTestCase {
     }
 
     func testTopologyChangeDuringPlaybackSwapsOneCoherentModel() async throws {
-        let viewport = try VRMEditorViewport(device: device, colorPixelFormat: .rgba8Unorm)
+        let viewport = try EditorFixture.viewport(device: device)
         let session = try makeSession(viewport: viewport)
         let old = session.model
         viewport.overlay.selection = VRMSurfaceSelection(
@@ -225,7 +225,7 @@ final class PreviewSessionTests: XCTestCase {
     }
 
     func testSelectionIsDroppedWhenItsTargetIsGone() async throws {
-        let viewport = try VRMEditorViewport(device: device, colorPixelFormat: .rgba8Unorm)
+        let viewport = try EditorFixture.viewport(device: device)
         let session = try makeSession(viewport: viewport)
         viewport.overlay.selection = VRMSurfaceSelection(
             model: session.model, node: EditorFixture.NodeIndex.hairMesh, mesh: EditorFixture.hairMesh, primitive: 0)
@@ -411,8 +411,7 @@ final class PreviewSessionTests: XCTestCase {
 
     /// The host's map arrives with the build it describes, whichever way that build is applied.
     func testSourceMapFollowsTheBuildIntoTheLiveModel() async throws {
-        guard device.supportsShaderBarycentricCoordinates else { throw XCTSkip("No barycentric coordinates") }
-        let viewport = try VRMEditorViewport(device: device, colorPixelFormat: .rgba8Unorm)
+        let viewport = try EditorFixture.viewport(device: device)
         let session = try makeSession(viewport: viewport)
         @Sendable nonisolated func map(_ source: String) -> VRMSurfaceSourceMap {
             VRMSurfaceSourceMap(entries: [.init(mesh: EditorFixture.hairMesh, primitive: 0, source: source)])
@@ -481,6 +480,102 @@ final class PreviewSessionTests: XCTestCase {
         let description = ContentDescription.describe(
             [reference.materials as Any, reference.springBone as Any, reference.expressions as Any], textures: [:])
         XCTAssertFalse(description.contains("Opaque"))
+    }
+
+    /// Alpha mode, culling and draw order are cached by the renderer, not read per frame.
+    func testRebuildWithOtherBlendStateDrawsLikeAFreshLoad() async throws {
+        let session = try makeSession()
+        try draw(session)
+        let change: @Sendable (VRMModelEditor) throws -> Void = { editor in
+            editor.mutateMaterial(at: EditorFixture.hairMaterial) {
+                $0.alphaMode = .blend
+                $0.baseColorFactor = [1, 0, 0, 0.4]
+                $0.doubleSided = true
+                $0.renderQueue += 1
+            }
+        }
+        let before = session.model.revision
+        let outcome = try await session.submit(revision: 2, build: build(change))
+        XCTAssertEqual(outcome, .patched)
+        XCTAssertEqual(session.model.revision.topology, before.topology + 1)
+        session.renderer.enableSpringBone = false
+        let live = try draw(session)
+
+        let fresh = EditorFixture.makeRenderer(try await build(change)(), device: device)
+        fresh.enableSpringBone = false
+        XCTAssertEqual(live, try EditorFixture.render(fresh, device: device))
+    }
+
+    func testVisibilityComesFromTheBuild() async throws {
+        let session = try makeSession()
+        let hair = EditorFixture.NodeIndex.hairMesh
+        func hidden() -> [Bool] {
+            [session.model.nodes[hair].isHidden, session.model.meshes[EditorFixture.bodyMesh].primitives[0].isHidden]
+        }
+        let hide: @Sendable (VRMModelEditor) throws -> Void = { editor in
+            editor.setNodeHidden(true, at: EditorFixture.NodeIndex.hairMesh)
+            editor.setPrimitiveHidden(true, meshIndex: EditorFixture.bodyMesh, primitiveIndex: 0)
+        }
+        try session.update(revision: 2, hide)
+        XCTAssertEqual(hidden(), [true, true])
+        var outcome = try await session.submit(revision: 3, build: build())
+        XCTAssertEqual(outcome, .patched)
+        XCTAssertEqual(hidden(), [false, false])
+        outcome = try await session.submit(revision: 4, build: build(hide))
+        XCTAssertEqual(outcome, .patched)
+        XCTAssertEqual(hidden(), [true, true])
+        outcome = try await session.submit(revision: 5, build: build(hide))
+        XCTAssertEqual(outcome, .unchanged)
+
+        outcome = try await session.submit(revision: 6, build: build(rows: 6))
+        XCTAssertEqual(outcome, .replacing(reason: "mesh layout"))
+        XCTAssertTrue(session.prepareFrame())
+        XCTAssertEqual(hidden(), [false, false])
+    }
+
+    /// A host frame may still be running when strands settle, so its buffers are left alone.
+    func testSettlingLeavesTheBuffersOfEarlierFramesAlone() async throws {
+        let model = try EditorFixture.makeAvatar(device: device)
+        let renderer = EditorFixture.makeRenderer(model, device: device, config: RendererConfig())
+        let session = VRMPreviewSession(renderer: renderer, model: model, revision: 1)
+        for _ in 0..<4 { try draw(session) }
+        func bytes(_ buffer: MTLBuffer) -> Data { Data(bytes: buffer.contents(), count: buffer.length) }
+
+        for replaces in [false, true] {
+            let solver = try XCTUnwrap(renderer.springBoneComputeSystem)
+            if replaces {
+                _ = try await session.submit(revision: 4, build: build(rows: 6))
+            } else {
+                try session.update(revision: 2) { editor in
+                    editor.updateNodeBindPose(at: EditorFixture.NodeIndex.hair1, translation: [0.03, -0.15, 0])
+                }
+                // The draw picks the new rig up before the session settles it.
+                _ = try EditorFixture.render(renderer, device: device)
+                try session.update(revision: 3) { editor in
+                    editor.updateNodeBindPose(at: EditorFixture.NodeIndex.hair1, translation: [0.05, -0.15, 0])
+                }
+                _ = try EditorFixture.render(renderer, device: device)
+            }
+            let buffers = try XCTUnwrap(session.model.springBoneBuffers)
+            let used = try [
+                XCTUnwrap(solver.globalParamsBuffer), XCTUnwrap(buffers.bonePosCurr), XCTUnwrap(buffers.bonePosPrev),
+            ]
+            let before = used.map(bytes)
+            session.prepareFrame()
+            XCTAssertEqual(used.map(bytes), before, "replaces: \(replaces)")
+        }
+    }
+
+    func testReloadingAFileIsUnchanged() async throws {
+        let avatar = try ParityAvatar()
+        let model = try await avatar.reload(device)
+        let session = VRMPreviewSession(
+            renderer: EditorFixture.makeRenderer(model, device: device), model: model, revision: 1)
+        let box = UncheckedBox(value: (avatar.glb, device!))
+        let outcome = try await session.submit(revision: 2) {
+            try await VRMModel.load(from: box.value.0, device: box.value.1)
+        }
+        XCTAssertEqual(outcome, .unchanged)
     }
 
     /// Two loads of one real file must compare equal, or every full build would look changed.

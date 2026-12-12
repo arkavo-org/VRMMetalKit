@@ -56,8 +56,9 @@ public struct VRMSimulationFinding: Sendable, Equatable, Codable {
         /// The file's own data: skin weights, a rest pose that already overlaps, a spring
         /// whose colliders are missing.
         case authoredSetup
-        /// A collider VRMMetalKit synthesised at load overlaps the strand at rest. The file is
-        /// not at fault, and other runtimes will not show it.
+        /// A collider VRMMetalKit synthesised at load overlaps the strand at rest, or holds it
+        /// where its segments cannot reach. The file is not at fault, and other runtimes will
+        /// not show it.
         case runtimeAugmentation
         /// The solver broke a constraint it was given.
         case solver
@@ -279,6 +280,8 @@ public final class VRMSimulationReview {
     }
 
     /// Replays the whole motion and judges it. `onFrame` runs after each frame, for capture.
+    ///
+    /// Ends on ``lastFrame``, or back on frame 0 when `variant` is not the live setup.
     public func record(
         variant: VRMSpringVariant = .runtimeFixes,
         onFrame: (Int) throws -> Void = { _ in }
@@ -359,6 +362,7 @@ public final class VRMSimulationReview {
         } catch {
             vrmLog("[VRMSimulationReview] could not restore the spring setup: \(error.localizedDescription)")
         }
+        reset()
     }
 
     private func replace(_ springBone: VRMSpringBone, augmentColliders: Bool) throws {
@@ -385,6 +389,10 @@ struct VRMSimulationAnalysis {
         let restLengths: [Float]
         let colliders: [Int]
         let scalp: [ScalpPoint]
+
+        /// A joint's settings drive the segment below it, so the solver collides joint `index`
+        /// with the radius of the joint above.
+        func radius(_ index: Int) -> Float { joints[max(index - 1, 0)].hitRadius }
     }
 
     /// A vertex at the top of a strand and where its anchor bone expects it.
@@ -446,13 +454,13 @@ struct VRMSimulationAnalysis {
 
         var overlap: [Key: Float] = [:]
         for (strandIndex, strand) in strands.enumerated() {
-            for (jointIndex, joint) in strand.joints.enumerated().dropFirst() {
+            for jointIndex in strand.joints.indices.dropFirst() {
                 let position = (bind[ObjectIdentifier(strand.nodes[jointIndex])] ?? matrix_identity_float4x4).point(.zero)
                 for collider in strand.colliders {
                     guard let shape = colliders[safe: collider], let node = model.nodes[safe: shape.node],
                           let transform = bind[ObjectIdentifier(node)] else { continue }
                     overlap[Key(kind: .persistentPenetration, strand: strandIndex, joint: jointIndex, collider: collider)] =
-                        Self.penetration(of: position, radius: joint.hitRadius, in: shape.shape, transform: transform)
+                        Self.penetration(of: position, radius: strand.radius(jointIndex), in: shape.shape, transform: transform)
                 }
             }
         }
@@ -554,11 +562,11 @@ struct VRMSimulationAnalysis {
         return total > 0 ? sum / total : position
     }
 
-    /// Depth of a sphere inside a collider; zero or negative when clear.
+    /// Depth of a sphere inside a collider; zero or negative when clear. Collider sizes are
+    /// not scaled by their node, as in the solver.
     static func penetration(
         of point: SIMD3<Float>, radius: Float, in shape: VRMColliderShape, transform: float4x4
     ) -> Float {
-        let scale = simd_length(transform.direction([1, 0, 0]))
         func segmentDistance(_ a: SIMD3<Float>, _ b: SIMD3<Float>) -> Float {
             let axis = b - a, lengthSquared = simd_length_squared(axis)
             let t = lengthSquared > 1e-12 ? simd_clamp(simd_dot(point - a, axis) / lengthSquared, 0, 1) : 0
@@ -566,13 +574,13 @@ struct VRMSimulationAnalysis {
         }
         switch shape {
         case .sphere(let offset, let size):
-            return size * scale + radius - simd_distance(point, transform.point(offset))
+            return size + radius - simd_distance(point, transform.point(offset))
         case .insideSphere(let offset, let size):
-            return simd_distance(point, transform.point(offset)) + radius - size * scale
+            return simd_distance(point, transform.point(offset)) + radius - size
         case .capsule(let offset, let size, let tail):
-            return size * scale + radius - segmentDistance(transform.point(offset), transform.point(tail))
+            return size + radius - segmentDistance(transform.point(offset), transform.point(tail))
         case .insideCapsule(let offset, let size, let tail):
-            return segmentDistance(transform.point(offset), transform.point(tail)) + radius - size * scale
+            return segmentDistance(transform.point(offset), transform.point(tail)) + radius - size
         case .plane(let offset, let normal):
             return radius - simd_dot(point - transform.point(offset), simd_normalize(transform.direction(normal)))
         }
@@ -626,13 +634,17 @@ struct VRMSimulationAnalysis {
                 }
                 observeMotion(strandIndex, jointIndex, index: first + jointIndex, relative: relative, frame: frame)
                 if jointIndex > 0 {
-                    observeContacts(strandIndex, jointIndex, position: position, frame: frame)
+                    observeContacts(
+                        strandIndex, jointIndex, position: position,
+                        solverPosition: solverMatches ? solverPosition : nil, frame: frame)
                     let rest = strand.restLengths[jointIndex - 1]
                     if solverMatches, rest > 1e-4 {
                         let length = simd_distance(solver[first + jointIndex], solver[first + jointIndex - 1])
                         let stretch = abs(length / rest - 1)
                         if stretch > tolerances.stretchFraction {
-                            reportStretch(strandIndex, jointIndex, length: length, rest: rest, value: stretch, frame: frame)
+                            reportStretch(
+                                strandIndex, jointIndex, solver: Array(solver[first..<(first + strand.nodes.count)]),
+                                length: length, rest: rest, value: stretch, frame: frame)
                         }
                     }
                 }
@@ -647,29 +659,52 @@ struct VRMSimulationAnalysis {
         collider < firstSynthetic ? .authoredSetup : .runtimeAugmentation
     }
 
-    /// A segment cannot keep its length while a collider that overlaps it at rest pushes one end out.
+    /// Cause of a collider holding a joint where its segment cannot reach. The file is only at
+    /// fault when the two already overlap in its bind pose; otherwise the motion brought them
+    /// together.
+    private func reachCause(of collider: Int) -> VRMSimulationFinding.Cause {
+        collider < firstSynthetic ? .undetermined : .runtimeAugmentation
+    }
+
+    /// A segment cannot keep its length while a collider pushes one end out of its reach.
     private mutating func reportStretch(
-        _ strandIndex: Int, _ joint: Int, length: Float, rest: Float, value: Float, frame: Int
+        _ strandIndex: Int, _ joint: Int, solver: [SIMD3<Float>], length: Float, rest: Float, value: Float, frame: Int
     ) {
         let strand = strands[strandIndex]
-        var conflict: (collider: Int, overlap: Float)?
+        var atRest: (collider: Int, overlap: Float)?, inMotion: (collider: Int, overlap: Float)?
         for end in [joint - 1, joint] where end > 0 {
             for collider in strand.colliders {
+                guard let shape = colliders[safe: collider], let node = model.nodes[safe: shape.node] else { continue }
+                func depth(_ point: SIMD3<Float>) -> Float {
+                    Self.penetration(of: point, radius: strand.radius(end), in: shape.shape, transform: node.worldMatrix)
+                }
+                let drawn = depth(strand.nodes[end].worldMatrix.point(.zero))
                 let overlap = restPenetration[Key(kind: .persistentPenetration, strand: strandIndex, joint: end, collider: collider)] ?? 0
-                guard overlap > max(tolerances.penetrationDepth, conflict?.overlap ?? 0),
-                      let shape = colliders[safe: collider], let node = model.nodes[safe: shape.node],
-                      Self.penetration(
-                        of: strand.nodes[end].worldMatrix.point(.zero), radius: strand.joints[end].hitRadius,
-                        in: shape.shape, transform: node.worldMatrix) > -tolerances.penetrationDepth else { continue }
-                conflict = (collider, overlap)
+                if overlap > max(tolerances.penetrationDepth, atRest?.overlap ?? 0), drawn > -tolerances.penetrationDepth {
+                    atRest = (collider, overlap)
+                }
+                // The solver holds the joint on the surface; with its own length it would be inside.
+                if drawn > max(tolerances.penetrationDepth, inMotion?.overlap ?? 0),
+                   abs(depth(solver[end])) <= tolerances.penetrationDepth {
+                    inMotion = (collider, drawn)
+                }
             }
         }
         // One finding per segment, whichever colliders it meets along the way.
         let key = Key(kind: .segmentStretch, strand: strandIndex, joint: joint, collider: -1)
         let lengths = "solver segment is \(length) m, rest length \(rest) m"
+        let cause: VRMSimulationFinding.Cause, detail: String
+        if let atRest {
+            cause = origin(of: atRest.collider)
+            detail = "\(lengths); collider \(atRest.collider) overlaps it by \(atRest.overlap) m at bind pose"
+        } else if let inMotion {
+            cause = reachCause(of: inMotion.collider)
+            detail = "\(lengths); collider \(inMotion.collider) pushes the joint \(inMotion.overlap) m further than it reaches"
+        } else {
+            (cause, detail) = (.solver, lengths)
+        }
         report(key, frame: frame, value: value, tolerance: tolerances.stretchFraction,
-               cause: conflict.map { origin(of: $0.collider) } ?? .solver, collider: conflict?.collider,
-               detail: conflict.map { "\(lengths); collider \($0.collider) overlaps it by \($0.overlap) m at bind pose" } ?? lengths)
+               cause: cause, collider: (atRest ?? inMotion)?.collider, detail: detail)
     }
 
     private mutating func observeMotion(_ strand: Int, _ joint: Int, index: Int, relative: [SIMD3<Float>], frame: Int) {
@@ -682,14 +717,19 @@ struct VRMSimulationAnalysis {
                detail: "moved \(moved * length) m in one frame relative to its anchor")
     }
 
-    private mutating func observeContacts(_ strandIndex: Int, _ joint: Int, position: SIMD3<Float>, frame: Int) {
+    private mutating func observeContacts(
+        _ strandIndex: Int, _ joint: Int, position: SIMD3<Float>, solverPosition: SIMD3<Float>?, frame: Int
+    ) {
         let strand = strands[strandIndex]
         let needed = max(1, Int((simd_clamp(tolerances.penetrationDuration, 0, 600) / timestep).rounded()))
         for collider in strand.colliders {
             guard let shape = colliders[safe: collider], let node = model.nodes[safe: shape.node] else { continue }
             let key = Key(kind: .persistentPenetration, strand: strandIndex, joint: joint, collider: collider)
-            let depth = Self.penetration(
-                of: position, radius: strand.joints[joint].hitRadius, in: shape.shape, transform: node.worldMatrix)
+            func depth(_ point: SIMD3<Float>) -> Float {
+                Self.penetration(of: point, radius: strand.radius(joint), in: shape.shape, transform: node.worldMatrix)
+            }
+            let solverDepth = solverPosition.map(depth)
+            let depth = depth(position)
             guard depth > tolerances.penetrationDepth else {
                 contactStart[key] = nil
                 continue
@@ -698,12 +738,16 @@ struct VRMSimulationAnalysis {
             contactStart[key] = start
             guard frame - start + 1 >= needed else { continue }
             let rest = restPenetration[key] ?? 0
-            let overlaps = rest > tolerances.penetrationDepth
-            report(key, frame: start, value: depth, tolerance: tolerances.penetrationDepth,
-                   cause: overlaps ? origin(of: collider) : .solver,
-                   detail: overlaps
-                       ? "the bind pose already overlaps by \(rest) m"
-                       : "clear at bind pose, \(depth) m deep since frame \(start)")
+            let cause: VRMSimulationFinding.Cause, detail: String
+            if rest > tolerances.penetrationDepth {
+                (cause, detail) = (origin(of: collider), "the bind pose already overlaps by \(rest) m")
+            } else if let solverDepth, solverDepth <= tolerances.penetrationDepth {
+                cause = reachCause(of: collider)
+                detail = "clear at bind pose; the solver holds the joint outside, further than its segment reaches"
+            } else {
+                (cause, detail) = (.solver, "clear at bind pose, \(depth) m deep since frame \(start)")
+            }
+            report(key, frame: start, value: depth, tolerance: tolerances.penetrationDepth, cause: cause, detail: detail)
         }
     }
 

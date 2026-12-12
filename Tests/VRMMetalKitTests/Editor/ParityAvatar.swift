@@ -239,4 +239,19 @@ struct ParityAvatar {
         return try await VRMModel.load(
             document: document, binaryData: bin, device: device, options: VRMLoadingOptions(preloadedTextures: textures))
     }
+
+    /// `true` when loading the file gives back the exact pixels written to it.
+    static func decodesExactly(_ device: MTLDevice) async throws -> Bool {
+        let avatar = try ParityAvatar()
+        let model = try await avatar.reload(device)
+        return try zip(avatar.images, model.textures).allSatisfy { image, texture in
+            let texture = try XCTUnwrap(texture.mtlTexture)
+            var pixels = Data(count: image.rgba.count)
+            pixels.withUnsafeMutableBytes {
+                texture.getBytes($0.baseAddress!, bytesPerRow: image.width * 4,
+                                 from: MTLRegionMake2D(0, 0, image.width, image.height), mipmapLevel: 0)
+            }
+            return pixels == image.rgba
+        }
+    }
 }

@@ -27,9 +27,8 @@ final class SurfacePickTests: XCTestCase {
 
     override func setUp() async throws {
         device = try EditorFixture.device()
-        guard device.supportsShaderBarycentricCoordinates else { throw XCTSkip("No barycentric coordinates") }
         queue = try XCTUnwrap(device.makeCommandQueue())
-        viewport = try VRMEditorViewport(device: device, colorPixelFormat: .rgba8Unorm)
+        viewport = try EditorFixture.viewport(device: device)
     }
 
     /// Fixture camera: 128 px over 2 m centred on (0, 1).

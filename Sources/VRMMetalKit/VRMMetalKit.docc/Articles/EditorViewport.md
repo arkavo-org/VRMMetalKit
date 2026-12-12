@@ -30,7 +30,7 @@ try session.update(revision: 2) { editor in
 let outcome = try await session.submit(revision: 3) { try await buildModel(document) }
 ```
 
-`update` carries one change and `submit` carries everything. A build that started before an `update` does not contain that change, so it is discarded when it finishes. The host's next full build must include the change.
+`update` carries one change and `submit` carries everything. A build that started before an `update` does not contain that change, so it is discarded when it finishes. The host's next full build must include the change. That covers visibility too: nodes and primitives are shown or hidden as in the submitted model.
 
 ``VRMPreviewOutcome`` says what happened:
 
@@ -104,11 +104,11 @@ review.seek(to: 90)                     // the same result every time
 let comparison = try review.compare()   // authored setup against VRMMetalKit's added colliders
 ```
 
-Findings name the frame, spring, joint, measured value, ``VRMSimulationTolerances`` limit and a cause. `solver` means the runtime broke a constraint. `authoredSetup` means the file's weights, rest pose or collider groups are at fault. `runtimeAugmentation` means a collider that VRMMetalKit added is, and other runtimes will not show the problem. `undetermined` means the recording cannot tell.
+Findings name the frame, spring, joint, measured value, ``VRMSimulationTolerances`` limit and a cause. `solver` means the runtime broke a constraint. `authoredSetup` means the file's weights, rest pose or collider groups are at fault. `runtimeAugmentation` means a collider that VRMMetalKit added is, and other runtimes will not show the problem. `undetermined` means the recording cannot tell, for example when the motion brings one of the file's colliders to where a strand cannot get clear of it.
 
 ## Limitations
 
-- Picking needs an Apple7 or newer GPU. It tests the pixel centre once, so under MSAA a partly covered edge pixel can answer for its neighbour.
+- ``VRMEditorViewport`` needs an Apple7 or newer GPU, so it is not available in the simulator. Picking tests the pixel centre once, so under MSAA a partly covered edge pixel can answer for its neighbour.
 - Frames drawn through the compositor or with several views are not recorded for picking.
 - The selection outline, bones and colliders draw on top of nearer surfaces. UV and weight fills are hidden by them.
 - A replacement drops attached cosmetics. Attach them again to `session.model`.

@@ -255,7 +255,9 @@ public final class VRMPreviewSession: @unchecked Sendable {
             defer { rigMoved = false }
             return (replacement != nil, rigMoved)
         }
-        if settles, renderer.enableSpringBone { renderer.settleSpringBones(steps: replacementWarmupSteps) }
+        if settles, renderer.enableSpringBone {
+            renderer.settleSpringBones(steps: replacementWarmupSteps, keepsEarlierFrames: true)
+        }
         // A change being applied right now may be meant for the waiting model, so the swap
         // leaves it to the next frame instead of making this one wait.
         guard waiting, stagingLock.try() else { return false }
@@ -323,7 +325,6 @@ private struct CarriedPose {
         let translation: SIMD3<Float>
         let rotation: simd_quatf
         let scale: SIMD3<Float>
-        let isHidden: Bool
     }
 
     private var bones: [VRMHumanoidBone: Offset] = [:]
@@ -359,15 +360,13 @@ private struct CarriedPose {
     private static func offset(_ node: VRMNode) -> Offset {
         Offset(translation: node.translation - node.initialTranslation,
                rotation: node.initialRotation.inverse * node.rotation,
-               scale: node.scale / node.initialScale,
-               isHidden: node.isHidden)
+               scale: node.scale / node.initialScale)
     }
 
     private static func place(_ node: VRMNode, _ offset: Offset) {
         node.translation = node.initialTranslation + offset.translation
         node.rotation = simd_normalize(node.initialRotation * offset.rotation)
         node.scale = node.initialScale * offset.scale
-        node.isHidden = offset.isHidden
         node.updateLocalMatrix()
     }
 

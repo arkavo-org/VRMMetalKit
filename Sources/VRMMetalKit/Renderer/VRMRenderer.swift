@@ -880,16 +880,19 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
 
     /// Uploads spring edits the solver has not seen, then runs ``warmupPhysics(steps:)``,
     /// with no edit from another thread in between.
-    func settleSpringBones(steps: Int) {
+    ///
+    /// - Parameter keepsEarlierFrames: Settles in new buffers, for strands that a frame
+    ///   still running on the GPU may be using.
+    func settleSpringBones(steps: Int, keepsEarlierFrames: Bool = false) {
         guard let model else { return }
         model.withLock {
-            synchronizeSpringBoneDataLocked(model)
+            synchronizeSpringBoneDataLocked(model, always: keepsEarlierFrames)
             springBoneComputeSystem?.warmupPhysics(model: model, steps: steps)
         }
     }
 
-    private func synchronizeSpringBoneDataLocked(_ model: VRMModel) {
-        guard enableSpringBone, model.physicsRevision != lastPhysicsRevision else { return }
+    private func synchronizeSpringBoneDataLocked(_ model: VRMModel, always: Bool = false) {
+        guard enableSpringBone, always || model.physicsRevision != lastPhysicsRevision else { return }
         model.updateAttachmentWorldTransformsLocked()
         do {
             springBoneComputeSystem?.springBoneOverride = springBoneOverride
@@ -4429,13 +4432,6 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
 
                     precondition(primitive.indexBufferOffset == 0,
                                "[INDEX BUG] Primitive has its own buffer but a non-zero offset! Offset: \(primitive.indexBufferOffset)")
-
-                    if meshName.lowercased().contains("hair") && frameCounter <= 2 {
-                        precondition(indexBuffer.gpuAddress != 0,
-                                   "[BUFFER GUARD] Invalid index buffer GPU address for \(meshName) prim \(meshPrimIndex)")
-                        precondition(indexBuffer.length > 0,
-                                   "[BUFFER GUARD] Zero-length index buffer for \(meshName) prim \(meshPrimIndex)")
-                    }
 
                     encoder.drawIndexedPrimitives(
                         type: primitive.primitiveType,

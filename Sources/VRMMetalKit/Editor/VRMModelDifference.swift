@@ -25,13 +25,16 @@ struct VRMModelDifference {
     var materials = Set<Int>()
     var textures = Set<Int>()
     var primitives = Set<VRMModelEditor.PrimitiveAddress>()
+    /// Nodes and primitives to show or hide.
+    var nodeVisibility = Set<Int>()
+    var primitiveVisibility = Set<VRMModelEditor.PrimitiveAddress>()
     var bindNodes = Set<Int>()
     var skins = Set<Int>()
     var springBone = false
 
     var isEmpty: Bool {
         incompatibility == nil && materials.isEmpty && textures.isEmpty && primitives.isEmpty
-            && bindNodes.isEmpty && skins.isEmpty && !springBone
+            && nodeVisibility.isEmpty && primitiveVisibility.isEmpty && bindNodes.isEmpty && skins.isEmpty && !springBone
     }
 
     /// Reads both models without locking; pass private copies.
@@ -50,13 +53,16 @@ struct VRMModelDifference {
             materials.insert(index)
         }
         for (meshIndex, mesh) in live.meshes.enumerated() {
-            for (primitiveIndex, primitive) in mesh.primitives.enumerated()
-            where !Self.sameVertices(primitive, candidate.meshes[meshIndex].primitives[primitiveIndex]) {
-                primitives.insert(.init(mesh: meshIndex, primitive: primitiveIndex))
+            for (primitiveIndex, primitive) in mesh.primitives.enumerated() {
+                let other = candidate.meshes[meshIndex].primitives[primitiveIndex]
+                let address = VRMModelEditor.PrimitiveAddress(mesh: meshIndex, primitive: primitiveIndex)
+                if !Self.sameVertices(primitive, other) { primitives.insert(address) }
+                if primitive.isHidden != other.isHidden { primitiveVisibility.insert(address) }
             }
         }
         for (index, node) in live.nodes.enumerated() {
             let other = candidate.nodes[index]
+            if node.isHidden != other.isHidden { nodeVisibility.insert(index) }
             if simd_distance(node.initialTranslation, other.initialTranslation) > 1e-6
                 || simd_distance(node.initialScale, other.initialScale) > 1e-6
                 || abs(simd_dot(node.initialRotation.vector, other.initialRotation.vector)) < 1 - 1e-6 {
@@ -82,11 +88,17 @@ struct VRMModelDifference {
         }
         let candidateTextures = Self.indices(of: candidate.textures)
         for index in materials {
-            model.materials[index].copyValues(from: candidate.materials[index]) { texture in
-                texture.map { texture in candidateTextures[ObjectIdentifier(texture)].map { model.textures[$0] } ?? texture }
+            editor.mutateMaterial(at: index) { material in
+                material.copyValues(from: candidate.materials[index]) { texture in
+                    texture.map { texture in candidateTextures[ObjectIdentifier(texture)].map { model.textures[$0] } ?? texture }
+                }
             }
-            editor.touchedMaterials.insert(index)
-            editor.materialsDirty = true
+        }
+        for index in nodeVisibility { editor.setNodeHidden(candidate.nodes[index].isHidden, at: index) }
+        for address in primitiveVisibility {
+            editor.setPrimitiveHidden(
+                candidate.meshes[address.mesh].primitives[address.primitive].isHidden,
+                meshIndex: address.mesh, primitiveIndex: address.primitive)
         }
         for address in primitives {
             model.meshes[address.mesh].primitives[address.primitive]

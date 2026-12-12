@@ -49,11 +49,17 @@ final class PreviewParityTests: XCTestCase {
         return try Dictionary(uniqueKeysWithValues: layers.map { ($0, try capture.capture([renderer], layer: $0)) })
     }
 
+    /// Compares a live preview with the same avatar reloaded from its file.
+    ///
+    /// Some platforms decode PNG through premultiplied alpha. That drops the colour of
+    /// transparent texels, which only the base-colour layer shows, and rounds the rest.
     private func assertEqual(
-        _ a: [VRMCaptureLayer: VRMCapturedFrame], _ b: [VRMCaptureLayer: VRMCapturedFrame], tolerance: Int = 0,
+        _ a: [VRMCaptureLayer: VRMCapturedFrame], _ b: [VRMCaptureLayer: VRMCapturedFrame],
         _ message: String = "", file: StaticString = #filePath, line: UInt = #line
-    ) throws {
-        for (layer, frame) in a {
+    ) async throws {
+        let exact = try await ParityAvatar.decodesExactly(device)
+        let tolerance = exact ? 0 : 3
+        for (layer, frame) in a where exact || layer != .baseColor {
             let difference = try XCTUnwrap(VRMFrameDifference(frame, try XCTUnwrap(b[layer]), threshold: tolerance))
             XCTAssertLessThanOrEqual(
                 difference.maximum, tolerance, "\(message) \(layer.rawValue): \(difference)", file: file, line: line)
@@ -93,7 +99,7 @@ final class PreviewParityTests: XCTestCase {
     func testDirectPreviewMatchesTheReloadedFile() async throws {
         let avatar = try ParityAvatar()
         for (samples, format) in [(1, MTLPixelFormat.bgra8Unorm), (4, .bgra8Unorm), (4, .bgra8Unorm_srgb)] {
-            try assertEqual(
+            try await assertEqual(
                 captures(try await avatar.direct(device), samples: samples, format: format),
                 captures(try await avatar.reload(device), samples: samples, format: format), "\(samples)x \(format.rawValue)")
         }
@@ -128,7 +134,7 @@ final class PreviewParityTests: XCTestCase {
             _ = try captures(live, samples: samples, layers: [.beauty])
             try applyEditedLook(to: live, .edited, pixels: edited)
             XCTAssertEqual(live.revision.geometry, before.geometry)
-            try assertEqual(captures(live, samples: samples), captures(try await edited.reload(device), samples: samples), "\(samples)x")
+            try await assertEqual(captures(live, samples: samples), captures(try await edited.reload(device), samples: samples), "\(samples)x")
         }
     }
 
@@ -145,9 +151,9 @@ final class PreviewParityTests: XCTestCase {
                 editor.mutateMaterial(at: ParityAvatar.material("Mask")) { $0.alphaMode = mode }
             }
             let reloaded = try await target.reload(device)
-            try assertEqual(captures(live), captures(reloaded), mode.rawValue)
+            try await assertEqual(captures(live), captures(reloaded), mode.rawValue)
             // Far enough away that the texture is minified.
-            try assertEqual(captures(live, height: 5), captures(reloaded, height: 5), "\(mode.rawValue) far")
+            try await assertEqual(captures(live, height: 5), captures(reloaded, height: 5), "\(mode.rawValue) far")
         }
     }
 }

@@ -87,7 +87,7 @@ final class ViewportOverlayTests: XCTestCase {
         let model = try EditorFixture.makeAvatar(device: device, spring: false)
         let renderer = EditorFixture.makeRenderer(model, device: device)
         model.nodes[EditorFixture.NodeIndex.hair0].rotation = simd_quatf(angle: 1.2, axis: [0, 0, 1])
-        let viewport = try VRMEditorViewport(device: device, colorPixelFormat: .rgba8Unorm)
+        let viewport = try EditorFixture.viewport(device: device)
         try model.edit { editor in
             editor.mutateMaterial(at: EditorFixture.hairMaterial) {
                 $0.baseColorFactor = [1, 0, 0, 1]; $0.mtoon?.shadeColorFactor = [1, 0, 0]
@@ -107,7 +107,7 @@ final class ViewportOverlayTests: XCTestCase {
     func testOutlineSurroundsTheSelectionAndLeavesItsInterior() throws {
         let model = try EditorFixture.makeAvatar(device: device, spring: false)
         let renderer = EditorFixture.makeRenderer(model, device: device)
-        let viewport = try VRMEditorViewport(device: device, colorPixelFormat: .rgba8Unorm)
+        let viewport = try EditorFixture.viewport(device: device)
         let plain = try draw(viewport, renderer)
         viewport.overlay.options = .selectionOutline
         viewport.overlay.selection = hairSelection(model)
@@ -132,7 +132,7 @@ final class ViewportOverlayTests: XCTestCase {
                 for column in 0..<4 { projection[column].z = projection[column].w - projection[column].z }
                 renderer.projectionMatrix = projection
             }
-            let viewport = try VRMEditorViewport(device: device, colorPixelFormat: .rgba8Unorm)
+            let viewport = try EditorFixture.viewport(device: device)
             let plain = try draw(viewport, renderer)
             viewport.overlay.selection = VRMSurfaceSelection(
                 model: model, node: EditorFixture.NodeIndex.bodyMesh, mesh: EditorFixture.bodyMesh, primitive: 0)
@@ -154,7 +154,7 @@ final class ViewportOverlayTests: XCTestCase {
         let model = try EditorFixture.makeAvatar(device: device)
         model.springBone?.colliders = [VRMCollider(node: EditorFixture.NodeIndex.hips, shape: .capsule(offset: [-0.6, 0, 0], radius: 0.1, tail: [-0.6, -0.3, 0]))]
         let renderer = EditorFixture.makeRenderer(model, device: device)
-        let viewport = try VRMEditorViewport(device: device, colorPixelFormat: .rgba8Unorm)
+        let viewport = try EditorFixture.viewport(device: device)
         viewport.overlay.selection = hairSelection(model)
         viewport.overlay.weightNode = EditorFixture.NodeIndex.hair0
         let plain = try draw(viewport, renderer)
@@ -183,7 +183,7 @@ final class ViewportOverlayTests: XCTestCase {
         let model = try EditorFixture.makeAvatar(device: device, spring: false)
         let lash = try EditorFixture.addEyelash(to: model, device: device)
         let renderer = EditorFixture.makeRenderer(model, device: device)
-        let viewport = try VRMEditorViewport(device: device, colorPixelFormat: .rgba8Unorm)
+        let viewport = try EditorFixture.viewport(device: device)
         viewport.overlay.selection = lash
         viewport.overlay.options = .morphDeltas
         _ = try draw(viewport, renderer)

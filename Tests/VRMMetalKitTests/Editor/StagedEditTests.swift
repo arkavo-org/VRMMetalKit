@@ -405,6 +405,25 @@ final class StagedEditTests: XCTestCase {
         XCTAssertEqual(edited.springBoneGlobalParams?.gravity, [0.5, -3, 0])
     }
 
+    /// The buffers kept for a longer chain are too small until the solver rebuilds them.
+    func testLoadingAfterAChainGrewRebuildsTheBuffers() throws {
+        for atomic in [true, false] {
+            let model = try EditorFixture.makeAvatar(device: device)
+            let grow: (VRMModelEditor) throws -> Void = { editor in
+                let joints = try XCTUnwrap(editor.model.springBone?.springs[0].joints)
+                var extra = VRMSpring(name: "Copy")
+                extra.joints = joints
+                editor.model.springBone?.springs.append(contentsOf: Array(repeating: extra, count: 8))
+                editor.markPhysicsModified()
+            }
+            if atomic { try model.editAtomically(grow) } else { try model.edit(grow) }
+            XCTAssertEqual(model.springBoneBuffers?.numBones, 3)
+            _ = EditorFixture.makeRenderer(model, device: device)
+            XCTAssertEqual(model.springBoneBuffers?.numBones, 27, "staged: \(atomic)")
+            XCTAssertEqual(model.springBoneGlobalParams?.numBones, 27)
+        }
+    }
+
     func testRemovingTheSpringsReleasesTheirBuffers() throws {
         let model = try EditorFixture.makeAvatar(device: device)
         XCTAssertNotNil(model.springBoneBuffers)
