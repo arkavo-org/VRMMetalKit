@@ -20,6 +20,7 @@ A high-performance Swift Package for loading and rendering 3D assets on Apple's 
 - **Advanced Rendering** — MToon NPR with matcap, rim, and outline passes; block-sparse GPU morph targets; skinning up to 1024 joints; triple-buffered uniforms; async pipeline warm-up (`VRMRenderer.createAsync`, `warmUpPipelines`); step-only `advanceSimulation(commandBuffer:)`.
 - **Multi-Avatar Instancing & Crowds** — `VRMAsset` / `VRMInstance` shared-asset instancing, single-pass `VRMRenderEngine` / `VRMRenderer.drawComposite`, and `VRMCrowdRenderer` with offscreen culling and full-quality budgets.
 - **Runtime Cosmetics & Live Authoring** — layered GPU makeup (`VRMTextureLayerStack`), face UV landmarks (`ARKAVO_vrm_cosmetics`), rigid and skinned attachments (`VRMCosmeticAsset`, 2-bit body masks, single-solver cosmetic SpringBones), and direct construction/editing (`VRMModel.make`, `VRMModelEditor`).
+- **Editor Viewport** — live document revisions that patch or swap the running avatar (`VRMPreviewSession`), GPU surface picking and inspection overlays (`VRMEditorViewport`), measured review cameras, per-term captures, and repeatable SpringBone review. Try `VRMEditorReview workflow avatar.vrm`.
 - **Device-Driven Input** — `ArmIKLayer` hand targets with finger curl, `AudioVisemeDriver` microphone lip-sync, and `VMCDriver`/`VMCReceiver` for VMC Protocol.
 - **Performance & Debugging** — built-in metrics, three-level StrictMode validation, enforced `VRMLoaderLimits` quotas, `@concurrent` off-main-thread loads, and zero-cost conditional debug logging.
 
