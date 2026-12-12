@@ -878,6 +878,24 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
         springBoneComputeSystem?.warmupPhysics(model: model, steps: steps)
     }
 
+    /// Uploads spring edits the solver has not seen. Drawing does this by itself.
+    func synchronizeSpringBoneData() {
+        guard let model else { return }
+        model.withLock { synchronizeSpringBoneDataLocked(model) }
+    }
+
+    private func synchronizeSpringBoneDataLocked(_ model: VRMModel) {
+        guard enableSpringBone, model.physicsRevision != lastPhysicsRevision else { return }
+        model.updateAttachmentWorldTransformsLocked()
+        do {
+            springBoneComputeSystem?.springBoneOverride = springBoneOverride
+            try springBoneComputeSystem?.rebuildSpringBoneData(model: model, warmupNewChainSteps: 15)
+        } catch {
+            vrmLogPhysics("⚠️ [VRMRenderer] Dynamic SpringBone rebuild failed: \(error)")
+        }
+        lastPhysicsRevision = model.physicsRevision
+    }
+
     /// Joins this renderer's spring-bone system to a cross-avatar contact group
     /// so its hair/cloth yields to other members' bodies (and vice versa). Call
     /// after `loadModel`. No-op if this renderer has no spring-bone system yet.
@@ -2586,19 +2604,7 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
             frameDeltaTime = clampedDeltaTime
             uvAnimationTime += TimeInterval(clampedDeltaTime)
 
-            if enableSpringBone, model.physicsRevision != lastPhysicsRevision {
-                model.updateAttachmentWorldTransformsLocked()
-                do {
-                    springBoneComputeSystem?.springBoneOverride = self.springBoneOverride
-                    try springBoneComputeSystem?.rebuildSpringBoneData(
-                        model: model,
-                        warmupNewChainSteps: 15
-                    )
-                } catch {
-                    vrmLogPhysics("⚠️ [VRMRenderer] Dynamic SpringBone rebuild failed: \(error)")
-                }
-                lastPhysicsRevision = model.physicsRevision
-            }
+            synchronizeSpringBoneDataLocked(model)
 
             var localComputeEncoder: MTLComputeCommandEncoder?
             let encodeIntoExternalCompute: Bool

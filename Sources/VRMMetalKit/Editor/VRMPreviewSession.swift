@@ -59,8 +59,10 @@ public final class VRMPreviewSession: @unchecked Sendable {
     public let renderer: VRMRenderer
     /// Its selection follows the avatar through model replacements.
     public let viewport: VRMEditorViewport?
-    /// Silent spring steps run after a replacement so strands start settled.
-    public var replacementWarmupSteps = 30
+    /// Silent spring steps run after a replacement, or a patch that moves the rig, so strands
+    /// start settled. They run inside ``prepareFrame()``, so fewer steps shorten that call
+    /// and leave soft strands swinging for longer.
+    public var replacementWarmupSteps = 60
 
     private struct Publication {
         let model: ObjectIdentifier
@@ -74,6 +76,8 @@ public final class VRMPreviewSession: @unchecked Sendable {
     private var liveModel: VRMModel
     private var replacement: (model: VRMModel, revision: UInt64)?
     private var newestRevision: UInt64
+    /// A patch moved the rig under the live model's strands.
+    private var rigMoved = false
     private var publications: [Publication] = []
     private var counts = VRMPreviewStatistics()
 
@@ -114,8 +118,13 @@ public final class VRMPreviewSession: @unchecked Sendable {
         try stagingLock.withLock {
             guard let head = claim(revision) else { return .superseded }
             do {
-                let modelRevision = try head.editAtomically(body)
-                publish(head, modelRevision, revision)
+                var movesRig = false
+                let modelRevision = try head.editAtomically { editor in
+                    let chains = Self.chains(editor.model)
+                    try body(editor)
+                    movesRig = !editor.touchedBindNodes.isEmpty || Self.chains(editor.model) != chains
+                }
+                publish(head, modelRevision, revision, movesRig: movesRig)
                 return .patched
             } catch {
                 countFailure()
@@ -157,15 +166,18 @@ public final class VRMPreviewSession: @unchecked Sendable {
             // Compared inside the edit, against a private copy: the live model's lock is
             // held by every frame being encoded.
             var difference: VRMModelDifference?
+            var movesRig = false
             do {
                 let modelRevision = try head.editAtomically { editor in
                     let found = VRMModelDifference(from: editor.model, to: candidate)
                     difference = found
                     guard found.incompatibility == nil else { throw CandidateIncompatible() }
+                    let chains = Self.chains(editor.model)
                     found.apply(candidate, to: editor)
+                    movesRig = !editor.touchedBindNodes.isEmpty || Self.chains(editor.model) != chains
                 }
                 let unchanged = difference?.isEmpty ?? false
-                publish(head, modelRevision, revision, unchanged: unchanged)
+                publish(head, modelRevision, revision, unchanged: unchanged, movesRig: movesRig)
                 return unchanged ? .unchanged : .patched
             } catch is CandidateIncompatible {
                 stateLock.withLock {
@@ -179,6 +191,10 @@ public final class VRMPreviewSession: @unchecked Sendable {
 
     private struct CandidateIncompatible: Error {}
 
+    private static func chains(_ model: VRMModel) -> [[Int]] {
+        model.springBone?.springs.map { $0.joints.map(\.node) } ?? []
+    }
+
     /// The model the next change applies to, or `nil` when `revision` is too old.
     private func claim(_ revision: UInt64) -> VRMModel? {
         stateLock.withLock {
@@ -190,9 +206,14 @@ public final class VRMPreviewSession: @unchecked Sendable {
         }
     }
 
-    private func publish(_ model: VRMModel, _ modelRevision: VRMModelRevision, _ revision: UInt64, unchanged: Bool = false) {
+    private func publish(
+        _ model: VRMModel, _ modelRevision: VRMModelRevision, _ revision: UInt64,
+        unchanged: Bool = false, movesRig: Bool = false
+    ) {
         stateLock.withLock {
             newestRevision = revision
+            // A waiting replacement settles when it goes on screen.
+            if movesRig, replacement?.model !== model { rigMoved = true }
             if unchanged { counts.unchanged += 1 } else { counts.patched += 1 }
             if replacement?.model === model {
                 replacement?.revision = revision
@@ -210,8 +231,11 @@ public final class VRMPreviewSession: @unchecked Sendable {
 
     private func countFailure() { stateLock.withLock { counts.failed += 1 } }
 
-    /// Puts a pending replacement model on screen. Call on the render thread before each
-    /// draw; it does nothing when no replacement is waiting.
+    /// Puts a pending replacement model on screen, and settles strands whose rig a patch
+    /// moved. Call on the render thread before each draw; otherwise it does nothing.
+    ///
+    /// A patch that arrives between this call and the draw shows one frame with the strands'
+    /// previous shape.
     ///
     /// Carried over where the new model has the same target: humanoid and named-node pose
     /// (as offsets from the bind pose), expression weights, gaze settings and the
@@ -222,10 +246,14 @@ public final class VRMPreviewSession: @unchecked Sendable {
     ///   working; pass it ``model`` from now on.
     @discardableResult
     public func prepareFrame() -> Bool {
-        guard let next = stateLock.withLock({ () -> (model: VRMModel, revision: UInt64)? in
-            defer { replacement = nil }
-            return replacement
-        }) else { return false }
+        let (waiting, settles) = stateLock.withLock {
+            defer { (replacement, rigMoved) = (nil, false) }
+            return (replacement, rigMoved)
+        }
+        guard let next = waiting else {
+            if settles { settleStrands() }
+            return false
+        }
         let old = model
         let pose = CarriedPose(old)
         let expressions = renderer.expressionController?.assignedWeights
@@ -249,6 +277,12 @@ public final class VRMPreviewSession: @unchecked Sendable {
             remember(next.model, next.model.revision, next.revision)
         }
         return true
+    }
+
+    private func settleStrands() {
+        guard renderer.enableSpringBone, model.springBone != nil else { return }
+        renderer.synchronizeSpringBoneData()
+        renderer.warmupPhysics(steps: replacementWarmupSteps)
     }
 
     /// The primitive in `new` drawn by a node and mesh of the same names with the same

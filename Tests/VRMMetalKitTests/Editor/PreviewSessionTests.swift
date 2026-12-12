@@ -127,6 +127,63 @@ final class PreviewSessionTests: XCTestCase {
         XCTAssertGreaterThan(EditorFixture.pixel(try draw(session), 72, 41).x, 60)
     }
 
+    /// Even while time stands still, strands take their settled shape on the new rig instead
+    /// of keeping the one they had on the old.
+    func testMovingTheRigSettlesStrandsBeforeTheNextFrame() async throws {
+        let soften: @Sendable (VRMModelEditor) throws -> Void = { editor in
+            var springBone = try XCTUnwrap(editor.model.springBone)
+            for joint in springBone.springs[0].joints.indices {
+                springBone.springs[0].joints[joint].stiffness = 0.05
+                springBone.springs[0].joints[joint].gravityPower = 1
+            }
+            try editor.replaceSpringBone(springBone, augmentColliders: false)
+        }
+        let session = try makeSession()
+        let model = session.model
+        try model.edit(soften)
+        model.nodes[EditorFixture.NodeIndex.head].rotation = simd_quatf(angle: 0.9, axis: [0, 0, 1])
+        model.updateNodeTransforms()
+        for _ in 0..<120 { try draw(session) }
+
+        // The strand now leaves the head sideways instead of hanging down.
+        let outcome = try await session.submit(revision: 2, build: build { editor in
+            try soften(editor)
+            editor.updateNodeBindPose(at: EditorFixture.NodeIndex.hair1, translation: [0.15, 0, 0])
+            editor.updateNodeBindPose(at: EditorFixture.NodeIndex.hair2, translation: [0.15, 0, 0])
+        })
+        XCTAssertEqual(outcome, .patched)
+        XCTAssertTrue(session.model === model)
+        XCTAssertEqual(model.nodes[EditorFixture.NodeIndex.head].rotation.angle, 0.9, accuracy: 1e-5, "the pose stays")
+        session.renderer.simulationDeltaTime = 0
+        try draw(session)
+        let paused = model.nodes[EditorFixture.NodeIndex.hair2].worldPosition
+        session.renderer.simulationDeltaTime = 1.0 / 60
+        for _ in 0..<240 { try draw(session) }
+        XCTAssertLessThan(simd_distance(model.nodes[EditorFixture.NodeIndex.hair2].worldPosition, paused), 0.02)
+    }
+
+    /// Only a rig change restarts strands; tuning a spring keeps them moving.
+    func testSpringTuningDoesNotRestartStrands() throws {
+        let tuned = try makeSession(), control = try makeSession()
+        for session in [tuned, control] {
+            for _ in 0..<60 { try draw(session) }
+            session.model.nodes[EditorFixture.NodeIndex.head].rotation = simd_quatf(angle: 0.9, axis: [0, 0, 1])
+            session.model.updateNodeTransforms()
+            for _ in 0..<3 { try draw(session) }
+        }
+        let before = control.model.nodes[EditorFixture.NodeIndex.hair2].worldPosition
+        try tuned.update(revision: 2) { editor in
+            var springBone = try XCTUnwrap(editor.model.springBone)
+            springBone.springs[0].joints[0].dragForce += 0.01
+            try editor.replaceSpringBone(springBone, augmentColliders: false)
+        }
+        try draw(tuned)
+        try draw(control)
+        let expected = control.model.nodes[EditorFixture.NodeIndex.hair2].worldPosition
+        XCTAssertGreaterThan(simd_distance(expected, before), 0.01, "the strand is in motion")
+        XCTAssertLessThan(simd_distance(tuned.model.nodes[EditorFixture.NodeIndex.hair2].worldPosition, expected), 0.002)
+    }
+
     func testTopologyChangeDuringPlaybackSwapsOneCoherentModel() async throws {
         let viewport = try VRMEditorViewport(device: device, colorPixelFormat: .rgba8Unorm)
         let session = try makeSession(viewport: viewport)
