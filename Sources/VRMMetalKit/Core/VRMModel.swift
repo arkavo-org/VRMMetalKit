@@ -1260,6 +1260,22 @@ public final class VRMModel: VRMSceneContent, @unchecked Sendable {
         augmentColliders: Bool = true,
         limits: VRMLoaderLimits = .default
     ) throws {
+        try initializeSpringBoneGPUSystem(
+            device: device, syntheticColliders: augmentColliders ? .synthesize : .omit, limits: limits)
+    }
+
+    internal enum SyntheticColliderSource {
+        case synthesize
+        case omit
+        /// Use the ones already on `springBone`.
+        case keep
+    }
+
+    internal func initializeSpringBoneGPUSystem(
+        device: MTLDevice,
+        syntheticColliders source: SyntheticColliderSource,
+        limits: VRMLoaderLimits = .default
+    ) throws {
         guard springBone != nil else {
             return // No SpringBone data in this model
         }
@@ -1278,7 +1294,7 @@ public final class VRMModel: VRMSceneContent, @unchecked Sendable {
         // Preserve the 32-bit collider-group mask invariant (CLAUDE.md §4): up to 31
         // authored groups (bits 0–30) leave bit 31 free for the synthetic group; with
         // 32+ authored groups every bit is claimed, so disable all synthetic augmentation.
-        if augmentColliders && expandedSpringBone.colliderGroups.count < 32 {
+        if source == .synthesize && expandedSpringBone.colliderGroups.count < 32 {
             var synthetic = SpringBoneColliderAugmentor.synthesize(model: self)
             let prefixCount = synthetic.count
             // Single-pass mesh-name-agnostic collider fit (#377, #478): scans all
@@ -1297,7 +1313,7 @@ public final class VRMModel: VRMSceneContent, @unchecked Sendable {
             // (except legs) to the authored radius on the same node.
             SpringBoneSegmentFit.apply(to: &synthetic, prefixCount: prefixCount, model: self)
             expandedSpringBone.syntheticColliders = synthetic
-        } else {
+        } else if source != .keep {
             expandedSpringBone.syntheticColliders = []
         }
         self.springBone = expandedSpringBone
@@ -1653,10 +1669,10 @@ public final class VRMModel: VRMSceneContent, @unchecked Sendable {
             clone.springBone = sb
             clone.didExpandVRM0SpringBoneChains = didExpandVRM0SpringBoneChains
             if enableSpringBone, let dev = targetDevice {
-                let alreadyAugmented = !sb.syntheticColliders.isEmpty
+                // An initialised blueprint already holds the colliders its load options asked for.
                 try clone.initializeSpringBoneGPUSystem(
                     device: dev,
-                    augmentColliders: !alreadyAugmented
+                    syntheticColliders: springBoneBuffers == nil ? .synthesize : .keep
                 )
             }
         }

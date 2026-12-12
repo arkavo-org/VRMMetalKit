@@ -49,6 +49,26 @@ final class VRM20ArchitectureTests: XCTestCase {
         XCTAssertEqual(root.worldMatrix.columns.3.y, 1, accuracy: 1e-6)
     }
 
+    /// An instance must simulate like a directly loaded avatar: same colliders, whether the
+    /// asset was loaded with collider augmentation or without.
+    func testInstancesKeepTheSynthesizedCollidersOfTheirAsset() async throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("No Metal device") }
+        let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().appending(path: "AvatarSample_A_1.0.vrm.glb")
+        guard FileManager.default.fileExists(atPath: url.path) else { throw XCTSkip("\(url.lastPathComponent) not found") }
+        for augment in [true, false] {
+            let blueprint = try await VRMModel.load(
+                from: url, device: device, options: VRMLoadingOptions(augmentSpringBoneColliders: augment))
+            let expected = try XCTUnwrap(blueprint.springBone).syntheticColliders
+            XCTAssertEqual(expected.isEmpty, !augment)
+            let instance = try VRMAsset(blueprintModel: blueprint, device: device).makeInstance().runtimeModel
+            let actual = try XCTUnwrap(instance.springBone).syntheticColliders
+            XCTAssertEqual(actual.map { "\($0)" }, expected.map { "\($0)" }, "augment: \(augment)")
+            XCTAssertEqual(instance.springBoneBuffers?.numSpheres, blueprint.springBoneBuffers?.numSpheres)
+            XCTAssertEqual(instance.springBoneBuffers?.numCapsules, blueprint.springBoneBuffers?.numCapsules)
+        }
+    }
+
     func testVRMAssetSharesGPUBuffersAcrossInstancesAndBuildsResidencySet() throws {
         guard let device = MTLCreateSystemDefaultDevice() else {
             throw XCTSkip("No Metal device")
