@@ -62,6 +62,24 @@ final class EncoderStateCache {
         emittedCalls = 0
     }
 
+    /// What the encoder has bound right now, for ``VRMDrawRecorder``. A slot last written
+    /// with inline bytes reads as `nil`.
+    func snapshot() -> EncoderBindings {
+        EncoderBindings(
+            depthStencilState: depthStencilState,
+            cullMode: cullMode ?? .none,
+            depthBias: depthBias.map { SIMD3($0.bias, $0.slope, $0.clamp) } ?? .zero,
+            vertexBuffers: vertexBuffers.enumerated().compactMap { index, bound in
+                bound.map { (index, $0.buffer, $0.offset) }
+            },
+            vertexTextures: (vertexTextures[0], vertexTextures[1]),
+            vertexSampler: vertexSamplers[0],
+            materialBuffer: fragmentBuffers[8].map { ($0.buffer, $0.offset) },
+            baseColorTexture: fragmentTextures[0],
+            uvAnimationMaskTexture: fragmentTextures[7],
+            fragmentSampler: fragmentSamplers[0])
+    }
+
     func invalidateVertexBuffer(index: Int) {
         if index >= 0 && index < vertexBuffers.count {
             vertexBuffers[index] = nil

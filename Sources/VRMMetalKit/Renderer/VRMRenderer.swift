@@ -1157,6 +1157,13 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
     private var morphedBuffers: [MorphKey: MTLBuffer] = [:]
     /// Expression-weight fingerprint that produced ``morphedBuffers``.
     private var lastMorphWeightsFingerprint: UInt64?
+
+    /// When set, every surface and outline draw of the next render pass is recorded so an
+    /// editor pass can replay it. `nil` costs one optional check per draw.
+    var drawRecorder: VRMDrawRecorder?
+
+    /// The model state the most recent draw was encoded from.
+    public private(set) var lastDrawnFrame: VRMDrawnFrame?
     /// Model `geometryRevision` that produced ``morphedBuffers``.
     private var lastMorphGeometryRevision: UInt64 = 0
 
@@ -4427,6 +4434,8 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
                         indexBuffer: indexBuffer,
                         indexBufferOffset: MToonOutlineDraw.indexBufferOffset(for: primitive)
                     )
+                recordDraw(item, skin: resolvedSkin, isSkinned: isSkinned,
+                           morphFlag: preSkinnedBuf != nil ? 2 : (morphedPosBuffer != nil ? 1 : 0), pass: .surface)
                 totalPrimitivesDrawn += 1
                 totalTriangles += primitive.indexCount / 3
                 performanceTracker?.recordDrawCall(triangles: primitive.indexCount / 3, vertices: primitive.vertexCount)
@@ -4440,6 +4449,8 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
                         baseUniforms: mtoonUniforms,
                         depthBias: colorDepthBias,
                         reusedOffset: resolveFreshMaterial ? -1 : item.frameHullMatOffset)
+                    recordDraw(item, skin: resolvedSkin, isSkinned: isSkinned,
+                               morphFlag: preSkinnedBuf != nil ? 2 : (morphedPosBuffer != nil ? 1 : 0), pass: .mergedOutline)
                     performanceTracker?.recordDrawCall(triangles: primitive.indexCount / 3, vertices: primitive.vertexCount)
                 }
             } else {
@@ -4482,6 +4493,8 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
                     vertexStart: 0,
                     vertexCount: primitive.vertexCount
                 )
+                recordDraw(item, skin: resolvedSkin, isSkinned: isSkinned,
+                           morphFlag: preSkinnedBuf != nil ? 2 : (morphedPosBuffer != nil ? 1 : 0), pass: .surface)
                 totalPrimitivesDrawn += 1
                 totalTriangles += primitive.vertexCount / 3
                 performanceTracker?.recordDrawCall(triangles: primitive.vertexCount / 3, vertices: primitive.vertexCount)
@@ -4491,6 +4504,13 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
         if !compositorDeferCompletion {
             frameCounter += 1
         }
+
+        lastDrawnFrame = VRMDrawnFrame(
+            model: ObjectIdentifier(model),
+            revision: model.revisionLocked,
+            frameIndex: UInt64(frameCounter),
+            viewMatrix: viewMatrix,
+            projectionMatrix: projectionMatrix)
 
         performanceTracker?.beginPhase(.outlinePass)
         renderMToonOutlines(
@@ -5315,6 +5335,9 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
                 indexBuffer: indexBuffer,
                 indexBufferOffset: MToonOutlineDraw.indexBufferOffset(for: primitive)
             )
+            recordDraw(item, skin: resolvedSkin, isSkinned: isSkinned,
+                       morphFlag: preSkinnedBuf != nil ? 2 : (morphedBuffers[ObjectIdentifier(primitive)] != nil ? 1 : 0),
+                       pass: .dedicatedOutline)
 
             performanceTracker?.recordDrawCall(triangles: primitive.indexCount / 3, vertices: primitive.vertexCount)
         }
@@ -5325,6 +5348,38 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
             encoderStateCache.setDepthStencilState(encoder, opaqueState)
         }
         encoderStateCache.invalidateVertexBuffer(index: ResourceIndices.hasMorphedPositionsFlag)
+    }
+
+    private func recordDraw(
+        _ item: RenderItem,
+        skin: VRMSkin?,
+        isSkinned: Bool,
+        morphFlag: UInt32,
+        pass: VRMDrawRecorder.Pass
+    ) {
+        guard let drawRecorder else { return }
+        var bindings = encoderStateCache.snapshot()
+        // The prepass already laid down this surface's depth; a replay has not.
+        if let state = bindings.depthStencilState, state === opaqueEqualDepthState {
+            bindings.depthStencilState = opaqueDepthState
+        }
+        drawRecorder.append(VRMDrawRecorder.Draw(
+            renderer: self,
+            node: item.node,
+            mesh: item.mesh,
+            meshIndex: item.meshIndex,
+            primitiveIndex: item.primIdxInMesh,
+            geometry: VRMDrawRecorder.Geometry(item.primitive),
+            materialIndex: item.primitive.materialIndex,
+            materialName: item.materialName,
+            attachment: item.attachment,
+            skin: skin,
+            isSkinned: isSkinned,
+            alphaMode: item.effectiveAlphaMode,
+            pass: pass,
+            morphFlag: morphFlag,
+            rigidUniforms: isSkinned ? nil : uniforms,
+            bindings: bindings))
     }
 
     private func bindAttributeStream(_ encoder: MTLRenderCommandEncoder, primitive: VRMPrimitive) {

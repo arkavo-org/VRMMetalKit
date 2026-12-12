@@ -70,6 +70,32 @@ enum EditorFixture {
         return (vertices, indices)
     }
 
+    /// UV sphere with outward normals, weighted to joint 0.
+    static func sphere(center: SIMD3<Float>, radius: Float, segments: Int = 24) -> (vertices: [VRMVertex], indices: [UInt16]) {
+        var vertices: [VRMVertex] = []
+        let rings = segments / 2
+        for ring in 0...rings {
+            for segment in 0...segments {
+                let uv = SIMD2<Float>(Float(segment) / Float(segments), Float(ring) / Float(rings))
+                let theta = uv.x * 2 * .pi, phi = uv.y * .pi
+                let normal = SIMD3<Float>(sin(phi) * sin(theta), cos(phi), sin(phi) * cos(theta))
+                vertices.append(VRMVertex(
+                    position: center + normal * radius, normal: normal, texCoord: uv,
+                    joints: [0, 0, 0, 0], weights: [1, 0, 0, 0]))
+            }
+        }
+        var indices: [UInt16] = []
+        let stride = segments + 1
+        for ring in 0..<rings {
+            for segment in 0..<segments {
+                let a = UInt16(ring * stride + segment), b = a + 1
+                let c = a + UInt16(stride), d = c + 1
+                indices += [a, c, b, b, c, d]
+            }
+        }
+        return (vertices, indices)
+    }
+
     static func primitive(
         _ geometry: (vertices: [VRMVertex], indices: [UInt16]),
         material: Int,
