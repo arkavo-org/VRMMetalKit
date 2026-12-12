@@ -91,8 +91,19 @@ public final class VRMModel: VRMSceneContent, @unchecked Sendable {
         springBoneRevision &+= 1
     }
 
-    /// Runs a transactional batch of model edits while holding the model lock once,
-    /// publishing all affected revision counters atomically on exit.
+    /// Both SpringBone counters, so a rolled-back replacement can restore them. Caller holds `lock`.
+    internal var springBoneRevisionsLocked: (physics: UInt64, springBone: UInt64) {
+        get { (physicsRevision, springBoneRevision) }
+        set { (physicsRevision, springBoneRevision) = newValue }
+    }
+
+    /// Runs a batch of model edits while holding the model lock once, publishing each
+    /// affected revision counter once on exit.
+    ///
+    /// This entry point is **not atomic**. If `body` throws, edits made before the throw
+    /// remain in the model and their revisions are still published, so a renderer redraws
+    /// exactly what the model now holds. Use ``editAtomically(_:)`` when a failed update
+    /// must leave the previous state on screen.
     public func edit<T>(_ body: (VRMModelEditor) throws -> T) rethrows -> T {
         lock.lock()
         let editor = VRMModelEditor(model: self)
@@ -109,11 +120,10 @@ public final class VRMModel: VRMSceneContent, @unchecked Sendable {
             if editor.geometryDirty {
                 geometryRevision &+= 1
             }
-            let shouldRecomputeBounds = editor.topologyDirty || editor.boundsDirty || editor.geometryDirty
-            lock.unlock()
-            if shouldRecomputeBounds {
-                finalizeModelLocalBounds()
+            if editor.topologyDirty || editor.boundsDirty || editor.geometryDirty {
+                refreshModelLocalBoundsLocked()
             }
+            lock.unlock()
         }
         return try body(editor)
     }
@@ -542,6 +552,15 @@ public final class VRMModel: VRMSceneContent, @unchecked Sendable {
         let computed = withLock {
             computeModelLocalBoundsWithModelLock()
         }
+        _boundsLock.lock()
+        _cachedLocalBounds = computed
+        _boundsLock.unlock()
+    }
+
+    /// Recomputes the cached bounds before `lock` is released, so no frame can cull new
+    /// geometry against old bounds. Caller must hold `lock`.
+    internal func refreshModelLocalBoundsLocked() {
+        let computed = computeModelLocalBoundsWithModelLock()
         _boundsLock.lock()
         _cachedLocalBounds = computed
         _boundsLock.unlock()
