@@ -59,8 +59,8 @@ public final class VRMPreviewSession: @unchecked Sendable {
     public let renderer: VRMRenderer
     /// Its selection follows the avatar through model replacements.
     public let viewport: VRMEditorViewport?
-    /// Silent spring steps run after a replacement, or a patch that moves the rig, so strands
-    /// start settled. They run inside ``prepareFrame()``, so fewer steps shorten that call
+    /// When ``VRMRenderer/enableSpringBone`` is on, silent spring steps settle strands after
+    /// a replacement or a patch that moves the rig. Fewer steps shorten ``prepareFrame()``
     /// and leave soft strands swinging for longer.
     public var replacementWarmupSteps: Int {
         get { stateLock.withLock { warmupSteps } }
@@ -259,8 +259,8 @@ public final class VRMPreviewSession: @unchecked Sendable {
     ///
     /// Carried over where the new model has the same target: humanoid and named-node pose
     /// (as offsets from the bind pose), expression weights, gaze settings and the
-    /// viewport's selection. The renderer's camera and lights are untouched. Spring strands
-    /// restart settled in the carried pose.
+    /// viewport's selection. The renderer's camera and lights are untouched. When spring
+    /// simulation is enabled, strands settle in the carried pose.
     ///
     /// While another thread is inside ``update(revision:_:)`` or finishing a
     /// ``submit(revision:build:)``, the replacement waits for the next frame.
@@ -273,7 +273,7 @@ public final class VRMPreviewSession: @unchecked Sendable {
             defer { rigMoved = false }
             return (replacement != nil, rigMoved)
         }
-        if settles, renderer.enableSpringBone {
+        if settles {
             renderer.settleSpringBones(steps: replacementWarmupSteps, keepsEarlierFrames: true)
         }
         // A change being applied right now may be meant for the waiting model, so the swap

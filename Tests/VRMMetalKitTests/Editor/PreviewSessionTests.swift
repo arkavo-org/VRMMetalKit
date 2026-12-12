@@ -308,6 +308,22 @@ final class PreviewSessionTests: XCTestCase {
         XCTAssertEqual(session.hostRevision(of: try XCTUnwrap(session.renderer.lastDrawnFrame)), 2)
     }
 
+    func testReplacementPreservesSpringPoseWhenPhysicsIsDisabled() async throws {
+        let session = try makeSession()
+        session.renderer.enableSpringBone = false
+        let pose = simd_quatf(angle: 0.7, axis: [0, 0, 1])
+        let outcome = try await session.submit(revision: 2, build: build(rows: 6) { editor in
+            editor.model.nodes[EditorFixture.NodeIndex.hair1].rotation = pose
+            editor.model.updateNodeTransforms()
+        })
+        XCTAssertEqual(outcome, .replacing(reason: "mesh layout"))
+        XCTAssertTrue(session.prepareFrame())
+        let joint = session.model.nodes[EditorFixture.NodeIndex.hair1]
+        XCTAssertEqual(joint.rotation.vector, pose.vector)
+        try draw(session)
+        XCTAssertEqual(joint.rotation.vector, pose.vector)
+    }
+
     func testSelectionIsDroppedWhenItsTargetIsGone() async throws {
         let viewport = try EditorFixture.viewport(device: device)
         let session = try makeSession(viewport: viewport)

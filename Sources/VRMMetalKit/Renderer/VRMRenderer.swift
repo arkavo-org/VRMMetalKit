@@ -878,13 +878,13 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
         springBoneComputeSystem?.warmupPhysics(model: model, steps: steps)
     }
 
-    /// Uploads spring edits the solver has not seen, then runs ``warmupPhysics(steps:)``,
-    /// with no edit from another thread in between.
+    /// When spring simulation is enabled, uploads pending spring edits and runs
+    /// ``warmupPhysics(steps:)`` with no edit from another thread in between.
     ///
     /// - Parameter keepsEarlierFrames: Settles in new buffers, for strands that a frame
     ///   still running on the GPU may be using.
     func settleSpringBones(steps: Int, keepsEarlierFrames: Bool = false) {
-        guard let model else { return }
+        guard enableSpringBone, let model else { return }
         model.withLock {
             synchronizeSpringBoneDataLocked(model, always: keepsEarlierFrames)
             springBoneComputeSystem?.warmupPhysics(model: model, steps: steps)

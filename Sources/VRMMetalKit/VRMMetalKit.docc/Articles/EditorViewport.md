@@ -35,9 +35,11 @@ let outcome = try await session.submit(revision: 3) { try await buildModel(docum
 ``VRMPreviewOutcome`` says what happened:
 
 - `unchanged`: the build equals what is on screen.
-- `patched`: the live model received only what differs. Other GPU resources, the pose, expressions and camera stay. If bind poses or spring chains moved, strands settle again before the next frame.
+- `patched`: the live model received only what differs. Other GPU resources, the pose, expressions and camera stay.
 - `replacing(reason:)`: the structure differs, so the new model takes over at the next `prepareFrame()`, or the one after if another change is being applied at that moment. Pose, expressions, gaze settings and the selection carry over where the new model has a counterpart.
 - `superseded`: a newer revision arrived first.
+
+When ``VRMRenderer/enableSpringBone`` is on, `prepareFrame()` settles strands after a replacement or a patch that moves bind poses or spring chains. With simulation off, replacement strands keep the pose supplied by the build.
 
 An error or a cancelled task leaves the last valid avatar on screen. Keep using `session.model` rather than the model you passed in, because a replacement changes it.
 
