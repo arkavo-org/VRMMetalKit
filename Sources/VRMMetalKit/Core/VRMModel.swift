@@ -381,6 +381,8 @@ public final class VRMModel: VRMSceneContent, @unchecked Sendable {
     /// and ``attachSkinned(_:options:)``.
     public internal(set) var attachments: [VRMAttachmentInstance] = []
 
+    internal var attachmentMorphRevision: UInt64 = 0
+
     /// Composable named vertex body-mask layers applied to bit 1 of skinned primitives'
     /// per-vertex hidden-flag buffers.
     internal var bodyMaskLayers: [String: [ObjectIdentifier: [UInt8]]] = [:]

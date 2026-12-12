@@ -156,6 +156,8 @@ public final class VRMAttachmentInstance: VRMSceneContent, @unchecked Sendable {
     public let colliderBinding: VRMCosmeticColliderBinding
     public let springBone: VRMSpringBone?
 
+    /// Mesh-local weights, accessed under the host model lock.
+    internal fileprivate(set) var morphWeights: [Int: [Float]] = [:]
     internal let isSkinnedAttachment: Bool
     internal let parentAttachmentHandle: VRMAttachmentHandle?
     internal let bodyMaskID: String?
@@ -381,6 +383,61 @@ extension VRMModel {
             finalizeModelLocalBounds()
         }
         return updated
+    }
+
+    /// Sets a morph on one attached mesh by its zero-based target index, across all primitives.
+    /// Returns false for an unknown handle, invalid mesh or target, or a non-finite weight.
+    /// A weight of zero restores the target to neutral.
+    @discardableResult
+    public func setMorphWeight(
+        _ weight: Float, for handle: VRMAttachmentHandle, mesh: Int = 0, target: Int
+    ) -> Bool {
+        setAttachmentMorphWeight(weight, for: handle, mesh: mesh) { _ in target }
+    }
+
+    /// Sets a morph by its exact name on one attached mesh, independently of host expressions.
+    /// Missing or ambiguous names return false. Use the target index to disambiguate.
+    @discardableResult
+    public func setMorphWeight(
+        _ weight: Float, for handle: VRMAttachmentHandle, mesh: Int = 0, targetNamed name: String
+    ) -> Bool {
+        setAttachmentMorphWeight(weight, for: handle, mesh: mesh) { targets in
+            guard let index = targets.firstIndex(where: { $0.name == name }),
+                  index == targets.lastIndex(where: { $0.name == name }) else { return nil }
+            return index
+        }
+    }
+
+    private func setAttachmentMorphWeight(
+        _ weight: Float, for handle: VRMAttachmentHandle, mesh: Int,
+        resolve: ([VRMMorphTarget]) -> Int?
+    ) -> Bool {
+        withLock {
+            guard weight.isFinite, let instance = attachments.first(where: { $0.handle == handle }),
+                  let targets = instance.meshes[safe: mesh]?.primitives.first?.morphTargets,
+                  let index = resolve(targets), targets.indices.contains(index) else { return false }
+            if let existing = instance.morphWeights[mesh], existing.count != targets.count { return false }
+            if (instance.morphWeights[mesh]?[index] ?? 0) == weight { return true }
+            instance.morphWeights[mesh, default: Array(repeating: 0, count: targets.count)][index] = weight
+            if weight == 0, instance.morphWeights[mesh]?.allSatisfy({ $0 == 0 }) == true {
+                instance.morphWeights.removeValue(forKey: mesh)
+            }
+            attachmentMorphRevision &+= 1
+            return true
+        }
+    }
+
+    /// Restores every mesh on this attachment to neutral. Returns false if it was detached.
+    @discardableResult
+    public func resetMorphWeights(for handle: VRMAttachmentHandle) -> Bool {
+        withLock {
+            guard let instance = attachments.first(where: { $0.handle == handle }) else { return false }
+            if !instance.morphWeights.isEmpty {
+                instance.morphWeights.removeAll()
+                attachmentMorphRevision &+= 1
+            }
+            return true
+        }
     }
 
     /// Updates the first-person visibility flag for an attached cosmetic.

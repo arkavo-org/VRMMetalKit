@@ -176,7 +176,8 @@ public final class VRMMesh: @unchecked Sendable {
                             document: job.document,
                             device: job.device,
                             bufferLoader: job.bufferLoader,
-                            retainCPUMorphDeltas: job.retainCPUMorphDeltas
+                            retainCPUMorphDeltas: job.retainCPUMorphDeltas,
+                            targetNames: gltfMesh.extras?.targetNames
                         )
                         var results: [(Int, VRMPrimitive)] = []
                         results.reserveCapacity(job.groupIndices.count)
@@ -453,6 +454,14 @@ public final class VRMPrimitive: @unchecked Sendable {
                            device: MTLDevice?,
                            bufferLoader: BufferLoader,
                            retainCPUMorphDeltas: Bool = false) async throws -> VRMPrimitive {
+        try await load(from: gltfPrimitive, document: document, device: device, bufferLoader: bufferLoader,
+                       retainCPUMorphDeltas: retainCPUMorphDeltas, targetNames: nil)
+    }
+
+    fileprivate static func load(
+        from gltfPrimitive: GLTFPrimitive, document: GLTFDocument, device: MTLDevice?,
+        bufferLoader: BufferLoader, retainCPUMorphDeltas: Bool, targetNames: [String]?
+    ) async throws -> VRMPrimitive {
         let primitive = VRMPrimitive()
         primitive.materialIndex = gltfPrimitive.material
 
@@ -647,7 +656,8 @@ public final class VRMPrimitive: @unchecked Sendable {
             primitive.morphTargets.reserveCapacity(gltfTargets.count)
 
             for (targetIndex, target) in gltfTargets.enumerated() {
-                var morphTarget = VRMMorphTarget(name: "target_\(targetIndex)")
+                let name = targetNames?[safe: targetIndex].flatMap { $0.isEmpty ? nil : $0 }
+                var morphTarget = VRMMorphTarget(name: name ?? "target_\(targetIndex)")
                 if let positionAccessor = target.position {
                     let deltaPositions = try bufferLoader.loadAccessorAsFloat(positionAccessor)
                     rawTargetFloats.append(deltaPositions)
