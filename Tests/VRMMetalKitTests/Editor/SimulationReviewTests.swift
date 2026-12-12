@@ -306,11 +306,37 @@ final class SimulationReviewTests: XCTestCase {
         XCTAssertEqual(finding.value, 0.25 / 0.15 - 1, accuracy: 1e-3)
     }
 
+    func testMissingAndRepeatedJointsKeepSolverSlots() throws {
+        let model = try EditorFixture.makeAvatar(device: device)
+        let hair = try XCTUnwrap(model.springBone?.springs.first)
+        var broken = VRMSpring(name: "Missing")
+        broken.joints = [VRMSpringJoint(node: 999)]
+        var repeated = VRMSpring(name: "Repeated")
+        repeated.joints = [hair.joints[0], hair.joints[0]]
+        model.springBone?.springs = [broken, hair, repeated]
+        var analysis = analysis(model)
+        let solver: [SIMD3<Float>] = [[.nan, 0, 0], [0, 1.5, 0.1], [0, 1.35, 0.1], [0, 1.1, 0.1], .zero, .zero]
+        for frame in 0...1 {
+            XCTAssertEqual(analysis.observe(frame: frame, solver: solver).count, 5)
+        }
+        let findings = analysis.finish()
+        XCTAssertEqual(findings.map(\.kind), [.segmentStretch])
+        XCTAssertEqual(findings.first?.jointName, "Hair_2")
+        XCTAssertEqual(analysis.jointDescriptions(override: .passthrough).map(\.spring),
+                       ["Hair", "Hair", "Hair", "Repeated", "Repeated"])
+    }
+
     func testComparisonRunsBothSetupsAndRestoresTheModel() throws {
-        let review = try makeReview(swing)
+        let review = try makeReview(swing) { model in
+            var springs = try XCTUnwrap(model.springBone)
+            springs.colliders = [VRMCollider(node: EditorFixture.NodeIndex.head, shape: .sphere(offset: .zero, radius: 0.03))]
+            try model.edit { try $0.replaceSpringBone(springs, augmentColliders: true) }
+        }
         review.renderer.springBoneOverride = VRMSpringBoneOverride(maxStiffness: 0.2)
         let before = review.renderer.model!.springBone!.syntheticColliders.count
+        XCTAssertGreaterThan(before, 0)
         let comparison = try review.compare()
+        XCTAssertEqual(comparison.runtimeFixes.synthesizedColliders, before)
         XCTAssertNil(comparison.authored.jointOverride)
         XCTAssertEqual(comparison.authored.synthesizedColliders, 0)
         XCTAssertEqual(comparison.authored.joints[0].stiffness, 1)

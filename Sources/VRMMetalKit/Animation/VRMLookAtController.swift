@@ -118,6 +118,17 @@ public final class VRMLookAtController {
     /// Creates an unconfigured controller. Call ``setup(model:expressionController:)`` before the first ``update(deltaTime:)``.
     public init() {}
 
+    func detach() {
+        enabled = false
+        model = nil
+        expressionController = nil
+        lookAtData = nil
+        headBoneIndex = nil
+        leftEyeBoneIndex = nil
+        rightEyeBoneIndex = nil
+        reset()
+    }
+
     /// Binds the controller to `model`, locates the head and eye bones, and auto-selects ``mode``.
     ///
     /// Picks expression mode when working `LookLeft`/`LookRight`/`LookUp`/`LookDown`

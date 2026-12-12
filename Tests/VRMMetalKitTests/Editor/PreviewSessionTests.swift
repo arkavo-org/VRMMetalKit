@@ -56,6 +56,90 @@ final class PreviewSessionTests: XCTestCase {
         }
     }
 
+    func testPublicationIsVisibleBeforeModelUnlock() throws {
+        let viewport = try EditorFixture.viewport(device: device)
+        let session = try makeSession(viewport: viewport)
+        let model = session.model
+        var observed: [UInt64] = []
+        func check(_ revision: VRMModelRevision) {
+            if model.lock.try() {
+                model.lock.unlock()
+                XCTFail("the edited model is already drawable")
+                return
+            }
+            XCTAssertEqual(revision, model.revisionLocked)
+            let frame = VRMDrawnFrame(model: ObjectIdentifier(model), revision: revision, frameIndex: 1,
+                                      viewMatrix: matrix_identity_float4x4, projectionMatrix: matrix_identity_float4x4)
+            if let host = session.hostRevision(of: frame) { observed.append(host) }
+        }
+        _ = try session.update(revision: 2, Self.tintHair, didCommit: check)
+        let candidate = try EditorFixture.makeAvatar(device: device)
+        let map = VRMSurfaceSourceMap(entries: [.init(mesh: 0, primitive: 0, source: "body")])
+        viewport.setSourceMap(map, for: candidate)
+        let outcome = try session.stage(candidate, revision: 3) { revision in
+            check(revision)
+            XCTAssertEqual(viewport.sourceMap(for: model), map)
+        }
+        XCTAssertEqual(outcome, .patched)
+        XCTAssertEqual(observed, [2, 3])
+    }
+
+    func testCancellationWhileStagingIsOccupied() async throws {
+        let session = try makeSession()
+        let candidate = try await build(Self.tintHair)()
+        let attempting = DispatchSemaphore(value: 0)
+        var pending: Task<VRMPreviewOutcome, Error>?
+        try session.update(revision: 2) { _ in
+            let task = Task.detached {
+                attempting.signal()
+                return try session.stage(candidate, revision: 3)
+            }
+            XCTAssertEqual(attempting.wait(timeout: .now() + 10), .success)
+            task.cancel()
+            pending = task
+        }
+        let task = try XCTUnwrap(pending)
+        do {
+            _ = try await task.value
+            XCTFail("cancelled build was staged")
+        } catch is CancellationError {}
+        XCTAssertEqual(session.statistics.patched, 1)
+        XCTAssertEqual(try session.update(revision: 3, Self.tintHair), .patched)
+    }
+
+    func testReplacementWithoutGazeReleasesPreviousEyes() async throws {
+        let old = try EditorFixture.makeAvatar(device: device, spring: false)
+        let eye = old.nodes[EditorFixture.NodeIndex.hair0]
+        old.humanoid?.humanBones[.leftEye] = .init(node: eye.index)
+        old.lookAt = VRMLookAt()
+        let renderer = EditorFixture.makeRenderer(old, device: device)
+        let gaze = try XCTUnwrap(renderer.lookAtController)
+        gaze.enabled = true
+        gaze.target = .point([2, 1.4, 2])
+        gaze.applyImmediately()
+        XCTAssertGreaterThan(eye.rotation.angle, 0.001)
+        let session = VRMPreviewSession(renderer: renderer, model: old)
+        try await session.submit(revision: 1, build: build(rows: 6))
+        XCTAssertTrue(session.prepareFrame())
+        XCTAssertFalse(gaze.enabled)
+        let held = eye.rotation.vector
+        gaze.target = .point([-2, 1.4, 2])
+        gaze.applyImmediately()
+        XCTAssertEqual(eye.rotation.vector, held)
+    }
+
+    func testConcurrentPreviewSettings() throws {
+        let viewport = try EditorFixture.viewport(device: device)
+        let session = try makeSession(viewport: viewport)
+        DispatchQueue.concurrentPerform(iterations: 1000) { index in
+            let policy = VRMBlendedSelectionPolicy.frontmost(minimumAlpha: 0.5)
+            session.replacementWarmupSteps = index % 2
+            viewport.blendedSelectionPolicy = index.isMultiple(of: 2) ? policy : .dominantContribution
+            XCTAssertTrue((0...1).contains(session.replacementWarmupSteps))
+            XCTAssertTrue([policy, .dominantContribution].contains(viewport.blendedSelectionPolicy))
+        }
+    }
+
     func testTintDragKeepsModelGeometryPoseAndStrands() throws {
         let session = try makeSession()
         let model = session.model
@@ -383,8 +467,17 @@ final class PreviewSessionTests: XCTestCase {
         for round in 0..<60 {
             if round % 10 == 9 { rows = rows == 2 ? 6 : 2 }
             let offset = Float(round % 3) * 0.02
+            let short = rows == 6
             let outcome = try await session.submit(revision: UInt64(round * 2 + 1), build: build(rows: rows) { editor in
                 editor.updateNodeBindPose(at: EditorFixture.NodeIndex.hair1, translation: [offset, -0.15, 0])
+                if short {
+                    var springs = try XCTUnwrap(editor.model.springBone)
+                    springs.springs[0].joints.removeLast()
+                    springs.colliders = [VRMCollider(node: EditorFixture.NodeIndex.hips, shape: .sphere(offset: .zero, radius: 0.05))]
+                    springs.colliderGroups = [VRMColliderGroup(name: "hips", colliders: [0])]
+                    springs.springs[0].colliderGroups = [0]
+                    try editor.replaceSpringBone(springs, augmentColliders: false)
+                }
             })
             XCTAssertNotEqual(outcome, .superseded)
             let tinted = expectation(description: "tinted")
@@ -402,6 +495,9 @@ final class PreviewSessionTests: XCTestCase {
                 commandBuffer.commit()
             }
             await fulfillment(of: [tinted], timeout: 20)
+            session.prepareFrame()
+            XCTAssertEqual(session.model.springBoneBuffers?.numBones, short ? 2 : 3)
+            XCTAssertEqual(session.model.springBone?.colliders.count, short ? 1 : 0)
         }
         await fulfillment(of: [drawn], timeout: 20)
         XCTAssertEqual(session.statistics.replaced, 6)
@@ -458,7 +554,12 @@ final class PreviewSessionTests: XCTestCase {
     }
 
     func testComparisonSeesEveryKindOfMaterialAndSpringField() throws {
-        let reference = try EditorFixture.makeAvatar(device: device)
+        func checkApply(_ reference: VRMModel, _ candidate: VRMModel, _ name: String) throws {
+            try reference.editAtomically { editor in
+                VRMModelDifference(from: editor.model, to: candidate).apply(candidate, to: editor)
+            }
+            XCTAssertTrue(VRMModelDifference(from: reference, to: candidate).isEmpty, "after applying \(name)")
+        }
         let hair = EditorFixture.hairMaterial
         let changes: [(String, (VRMMaterial) -> Void)] = [
             ("SIMD4", { $0.baseColorFactor.w = 0.5 }), ("SIMD3", { $0.emissiveFactor.y = 0.25 }),
@@ -469,14 +570,18 @@ final class PreviewSessionTests: XCTestCase {
             ("nested enum", { $0.mtoon?.outlineWidthMode = .screenCoordinates }), ("texture", { $0.emissiveTexture = $0.baseColorTexture }),
         ]
         for (name, change) in changes {
+            let reference = try EditorFixture.makeAvatar(device: device)
             let candidate = try EditorFixture.makeAvatar(device: device)
             XCTAssertTrue(VRMModelDifference(from: reference, to: candidate).isEmpty, name)
             change(candidate.materials[hair])
             XCTAssertEqual(VRMModelDifference(from: reference, to: candidate).materials, [hair], name)
+            try checkApply(reference, candidate, name)
         }
+        let reference = try EditorFixture.makeAvatar(device: device)
         let candidate = try EditorFixture.makeAvatar(device: device)
         candidate.springBone?.springs[0].joints[1].gravityDir = [0, -1, 0.01]
         XCTAssertTrue(VRMModelDifference(from: reference, to: candidate).springBone)
+        try checkApply(reference, candidate, "gravityDir")
         let description = ContentDescription.describe(
             [reference.materials as Any, reference.springBone as Any, reference.expressions as Any], textures: [:])
         XCTAssertFalse(description.contains("Opaque"))
@@ -578,12 +683,51 @@ final class PreviewSessionTests: XCTestCase {
         XCTAssertEqual(outcome, .unchanged)
     }
 
-    /// Two loads of one real file must compare equal, or every full build would look changed.
+    func testSharedColourAndOcclusionReloadKeepsLiveTexture() async throws {
+        let avatar = try ParityAvatar(.init(sharedOcclusion: true))
+        let model = try await avatar.reload(device)
+        let material = model.materials[ParityAvatar.material("Skin")]
+        let linear = try XCTUnwrap(material.occlusionTexture)
+        XCTAssertFalse(model.textures.contains { $0 === linear })
+        let session = VRMPreviewSession(renderer: EditorFixture.makeRenderer(model, device: device), model: model)
+        let box = UncheckedBox(value: (avatar, device!))
+        var outcome = try await session.submit(revision: 1) { try await box.value.0.reload(box.value.1) }
+        XCTAssertEqual(outcome, .unchanged)
+        outcome = try await session.submit(revision: 2) {
+            let build = try await box.value.0.reload(box.value.1)
+            build.materials[0].occlusionStrength = 0.25
+            return build
+        }
+        XCTAssertEqual(outcome, .patched)
+        XCTAssertEqual(material.occlusionStrength, 0.25)
+        XCTAssertTrue(material.occlusionTexture === linear)
+        let candidate = try await avatar.reload(device)
+        candidate.materials[0].occlusionStrength = 0.25
+        let other = try XCTUnwrap(candidate.materials[0].occlusionTexture)
+        other.sampler = nil
+        XCTAssertEqual(VRMModelDifference(from: model, to: candidate).materials, [0])
+        other.sampler = linear.sampler
+        other.mtlTexture = try EditorFixture.texture([1, 2, 3, 4], name: "other", device: device).mtlTexture
+        XCTAssertEqual(VRMModelDifference(from: model, to: candidate).materials, [0])
+    }
+
     func testReloadingARealAvatarIsUnchanged() async throws {
+        try await checkReload("vroid_default_F_1_0.vrm")
+    }
+
+    func testReloadingAvatarSampleAIsUnchanged() async throws {
+        try await checkReload("AvatarSample_A_1.0.vrm.glb")
+    }
+
+    func testReloadingAvatarSampleUIsUnchanged() async throws {
+        try await checkReload("AvatarSample_U_1.0.vrm.glb")
+    }
+
+    private func checkReload(_ name: String) async throws {
         let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent()
-        let url = root.appendingPathComponent("vroid_default_F_1_0.vrm")
-        try XCTSkipUnless(FileManager.default.fileExists(atPath: url.path), "vroid_default_F_1_0.vrm not at the repo root")
+        let url = root.appendingPathComponent(name)
+        try XCTSkipUnless(FileManager.default.fileExists(atPath: url.path), "\(name) not at the repo root")
         let box = UncheckedBox(value: device!)
         let model = try await VRMModel.load(from: url, device: device)
         let session = VRMPreviewSession(

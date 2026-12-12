@@ -62,7 +62,12 @@ public final class VRMPreviewSession: @unchecked Sendable {
     /// Silent spring steps run after a replacement, or a patch that moves the rig, so strands
     /// start settled. They run inside ``prepareFrame()``, so fewer steps shorten that call
     /// and leave soft strands swinging for longer.
-    public var replacementWarmupSteps = 60
+    public var replacementWarmupSteps: Int {
+        get { stateLock.withLock { warmupSteps } }
+        set { stateLock.withLock { warmupSteps = newValue } }
+    }
+
+    private var warmupSteps = 60
 
     private struct Publication {
         let model: ObjectIdentifier
@@ -115,16 +120,25 @@ public final class VRMPreviewSession: @unchecked Sendable {
     /// - Throws: Whatever `body` throws, or ``VRMStagedEditError``. Nothing changes.
     @discardableResult
     public func update(revision: UInt64, _ body: (VRMModelEditor) throws -> Void) throws -> VRMPreviewOutcome {
+        try update(revision: revision, body, didCommit: { _ in })
+    }
+
+    /// Observes the publication before a renderer can acquire the model lock.
+    func update(
+        revision: UInt64, _ body: (VRMModelEditor) throws -> Void, didCommit: (VRMModelRevision) -> Void
+    ) throws -> VRMPreviewOutcome {
         try stagingLock.withLock {
             guard let head = claim(revision) else { return .superseded }
             do {
                 var movesRig = false
-                let modelRevision = try head.editAtomically { editor in
+                try head.editAtomically { editor in
                     let chains = Self.chains(editor.model)
                     try body(editor)
                     movesRig = !editor.touchedBindNodes.isEmpty || Self.chains(editor.model) != chains
+                } publish: { modelRevision in
+                    publish(head, modelRevision, revision, movesRig: movesRig)
+                    didCommit(modelRevision)
                 }
-                publish(head, modelRevision, revision, movesRig: movesRig)
                 return .patched
             } catch {
                 countFailure()
@@ -161,26 +175,30 @@ public final class VRMPreviewSession: @unchecked Sendable {
         }
     }
 
-    private func stage(_ candidate: VRMModel, revision: UInt64) throws -> VRMPreviewOutcome {
+    func stage(
+        _ candidate: VRMModel, revision: UInt64, didCommit: (VRMModelRevision) -> Void = { _ in }
+    ) throws -> VRMPreviewOutcome {
         try stagingLock.withLock {
+            try Task.checkCancellation()
             guard let head = claim(revision) else { return .superseded }
             // Compared inside the edit, against a private copy: the live model's lock is
             // held by every frame being encoded.
             var difference: VRMModelDifference?
             var movesRig = false
             do {
-                let modelRevision = try head.editAtomically { editor in
+                try head.editAtomically { editor in
                     let found = VRMModelDifference(from: editor.model, to: candidate)
                     difference = found
                     guard found.incompatibility == nil else { throw CandidateIncompatible() }
                     let chains = Self.chains(editor.model)
                     found.apply(candidate, to: editor)
                     movesRig = !editor.touchedBindNodes.isEmpty || Self.chains(editor.model) != chains
+                } publish: { modelRevision in
+                    viewport?.moveSourceMap(from: candidate, to: head)
+                    publish(head, modelRevision, revision, unchanged: difference?.isEmpty == true, movesRig: movesRig)
+                    didCommit(modelRevision)
                 }
-                let unchanged = difference?.isEmpty ?? false
-                viewport?.moveSourceMap(from: candidate, to: head)
-                publish(head, modelRevision, revision, unchanged: unchanged, movesRig: movesRig)
-                return unchanged ? .unchanged : .patched
+                return difference?.isEmpty == true ? .unchanged : .patched
             } catch is CandidateIncompatible {
                 stateLock.withLock {
                     replacement = (candidate, revision)
@@ -273,19 +291,26 @@ public final class VRMPreviewSession: @unchecked Sendable {
         next.model.withLock { pose.apply(to: next.model) }
         if let expressions { renderer.expressionController?.assign(expressions) }
         if let gaze {
-            renderer.lookAtController?.enabled = gaze.0
-            renderer.lookAtController?.target = gaze.1
+            let bones = next.model.humanoid?.humanBones
+            if next.model.lookAt != nil || bones?[.leftEye] != nil || bones?[.rightEye] != nil {
+                renderer.lookAtController?.enabled = gaze.0
+                renderer.lookAtController?.target = gaze.1
+            } else {
+                renderer.lookAtController?.detach()
+            }
         }
         renderer.settleSpringBones(steps: replacementWarmupSteps)
         if let selection = viewport?.overlay.selection, selection.model == ObjectIdentifier(old) {
             viewport?.overlay.selection = Self.carry(selection, from: old, to: next.model)
         }
-        stateLock.withLock {
-            liveModel = next.model
-            replacement = nil
-            rigMoved = false
-            counts.replaced += 1
-            remember(next.model, next.model.revision, next.revision)
+        next.model.withLock {
+            stateLock.withLock {
+                liveModel = next.model
+                replacement = nil
+                rigMoved = false
+                counts.replaced += 1
+                remember(next.model, next.model.revisionLocked, next.revision)
+            }
         }
         return true
     }

@@ -381,6 +381,7 @@ public final class VRMSimulationReview {
 /// Judges a simulation as it plays. Reads node transforms, never changes them.
 struct VRMSimulationAnalysis {
     private struct Strand {
+        let firstBone: Int
         let name: String
         let joints: [VRMSpringJoint]
         let nodes: [VRMNode]
@@ -452,18 +453,20 @@ struct VRMSimulationAnalysis {
         var strands: [Strand] = []
         var firstBone = 0
         for (index, spring) in springBone.springs.enumerated() {
+            // The solver reserves every joint slot, even for unresolved nodes.
+            defer { firstBone += spring.joints.count }
             let nodes = spring.joints.compactMap { model.nodes[safe: $0.node] }
             guard nodes.count == spring.joints.count, !nodes.isEmpty else { continue }
             let positions = nodes.map { (bind[ObjectIdentifier($0)] ?? matrix_identity_float4x4).point(.zero) }
             let rest = zip(positions, positions.dropFirst()).map { simd_distance($0, $1) }
             strands.append(Strand(
+                firstBone: firstBone,
                 name: spring.name ?? "spring \(index)", joints: spring.joints, nodes: nodes, anchor: nodes[0].parent,
                 length: max(rest.reduce(0, +), 1e-3), restLengths: rest,
                 colliders: reachable[index] ?? [],
                 scalp: Self.scalpPoints(
                     model: model, nodes: nodes, bind: bind, length: rest.reduce(0, +), band: tolerances.scalpBand),
                 syntheticRadii: Array(syntheticRadii.dropFirst(firstBone).prefix(nodes.count))))
-            firstBone += nodes.count
         }
         self.strands = strands
 
@@ -531,7 +534,7 @@ struct VRMSimulationAnalysis {
               let rootBind = bind[ObjectIdentifier(nodes[0])] else { return [] }
         let root = rootBind.point(.zero), toAnchor = anchorBind.inverse, toRoot = rootBind.inverse
         let radius = max(length * band, 0.005)
-        let members = Dictionary(uniqueKeysWithValues: nodes.enumerated().map { (ObjectIdentifier($1), $0) })
+        let members = Dictionary(nodes.enumerated().map { (ObjectIdentifier($1), $0) }, uniquingKeysWith: min)
         var result: [ScalpPoint] = []
         for node in model.nodes {
             guard let meshIndex = node.mesh, let mesh = model.meshes[safe: meshIndex],
@@ -543,7 +546,10 @@ struct VRMSimulationAnalysis {
             }
             for primitive in mesh.primitives {
                 guard let positions = primitive.vertexBuffer, positions.storageMode != .private,
-                      let attributes = primitive.attributeBuffer, attributes.storageMode != .private else { continue }
+                      let attributes = primitive.attributeBuffer, attributes.storageMode != .private,
+                      primitive.vertexCount >= 0,
+                      primitive.vertexCount <= positions.length / MemoryLayout<VRMPositionVertex>.stride,
+                      primitive.vertexCount <= attributes.length / MemoryLayout<VRMAttributeVertex>.stride else { continue }
                 let p = positions.contents().bindMemory(to: VRMPositionVertex.self, capacity: primitive.vertexCount)
                 let a = attributes.contents().bindMemory(to: VRMAttributeVertex.self, capacity: primitive.vertexCount)
                 for index in 0..<primitive.vertexCount {
@@ -629,10 +635,10 @@ struct VRMSimulationAnalysis {
     mutating func observe(frame: Int, solver: [SIMD3<Float>]) -> [SIMD3<Float>] {
         var positions: [SIMD3<Float>] = []
         var relative: [SIMD3<Float>] = []
-        let total = strands.reduce(0) { $0 + $1.nodes.count }
-        let solverMatches = solver.count >= total
         for (strandIndex, strand) in strands.enumerated() {
-            let first = positions.count
+            let first = strand.firstBone
+            let solverMatches = solver.count >= first + strand.nodes.count
+            let motionStart = relative.count
             let anchor = strand.anchor?.worldMatrix ?? matrix_identity_float4x4
             let toAnchor = anchor.inverse
             let anchorScale = max(simd_length(anchor.direction([1, 0, 0])), 1e-6)
@@ -649,7 +655,7 @@ struct VRMSimulationAnalysis {
                            detail: "world position \(position)")
                     continue
                 }
-                observeMotion(strandIndex, jointIndex, index: first + jointIndex, relative: relative, frame: frame)
+                observeMotion(strandIndex, jointIndex, index: motionStart + jointIndex, relative: relative, frame: frame)
                 if jointIndex > 0 {
                     observeContacts(
                         strandIndex, jointIndex, position: position,

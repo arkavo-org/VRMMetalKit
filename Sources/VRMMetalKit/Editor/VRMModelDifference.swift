@@ -46,7 +46,20 @@ struct VRMModelDifference {
             !Self.sameContent(live.textures[$0], candidate.textures[$0])
         }
         textures = changedTextures
-        let liveTextures = Self.indices(of: live.textures), newTextures = Self.indices(of: candidate.textures)
+        // A staging copy appends material-only textures after the glTF texture list.
+        let count = candidate.textures.count
+        let pool = Self.texturePool(live)
+        func match(_ texture: VRMTexture) -> Int? {
+            pool.indices.first { !changedTextures.contains($0) && Self.sameContent(pool[$0], texture) }
+        }
+        var liveTextures = Self.indices(of: live.textures)
+        var newTextures = Self.indices(of: candidate.textures)
+        for texture in pool.dropFirst(count) {
+            liveTextures[ObjectIdentifier(texture)] = match(texture)
+        }
+        for texture in Self.texturePool(candidate).dropFirst(count) {
+            newTextures[ObjectIdentifier(texture)] = match(texture)
+        }
         for index in live.materials.indices
         where ContentDescription.describe(live.materials[index], textures: liveTextures)
             != ContentDescription.describe(candidate.materials[index], textures: newTextures) {
@@ -86,11 +99,15 @@ struct VRMModelDifference {
             editor.touchedTextures.insert(index)
             editor.materialsDirty = true
         }
-        let candidateTextures = Self.indices(of: candidate.textures)
+        let pool = Self.texturePool(model)
+        var matches = Self.indices(of: candidate.textures)
         for index in materials {
             editor.mutateMaterial(at: index) { material in
                 material.copyValues(from: candidate.materials[index]) { texture in
-                    texture.map { texture in candidateTextures[ObjectIdentifier(texture)].map { model.textures[$0] } ?? texture }
+                    guard let texture else { return nil }
+                    let id = ObjectIdentifier(texture)
+                    if matches[id] == nil { matches[id] = pool.firstIndex { Self.sameContent($0, texture) } }
+                    return matches[id].map { pool[$0] } ?? texture
                 }
             }
         }
@@ -124,6 +141,24 @@ struct VRMModelDifference {
             editor.springBoneReplaced = true
             editor.physicsDirty = true
         }
+    }
+
+    private static func texturePool(_ model: VRMModel) -> [VRMTexture] {
+        var pool = model.textures
+        var seen = Set(pool.map(ObjectIdentifier.init))
+        for material in model.materials {
+            let toon = material.mtoon
+            let references = [
+                material.baseColorTexture, material.normalTexture, material.emissiveTexture,
+                material.occlusionTexture, material.metallicRoughnessTexture, toon?.shadeMultiplyTexture,
+                toon?.shadingShiftTexture?.texture, toon?.matcapTexture, toon?.rimMultiplyTexture,
+                toon?.outlineWidthMultiplyTexture, toon?.uvAnimationMaskTexture,
+            ]
+            for case let texture? in references where seen.insert(ObjectIdentifier(texture)).inserted {
+                pool.append(texture)
+            }
+        }
+        return pool
     }
 
     private static func indices(of textures: [VRMTexture]) -> [ObjectIdentifier: Int] {
@@ -189,9 +224,12 @@ struct VRMModelDifference {
                     return "triangle indices"
                 }
                 if left === right && a.indexBufferOffset == b.indexBufferOffset { continue }
-                let length = a.indexCount * (a.indexType == .uint16 ? 2 : 4)
-                guard left.length >= a.indexBufferOffset + length, right.length >= b.indexBufferOffset + length,
-                      memcmp(left.contents() + a.indexBufferOffset, right.contents() + b.indexBufferOffset, length) == 0
+                let stride = a.indexType == .uint16 ? 2 : 4
+                guard left.storageMode != .private, right.storageMode != .private, a.indexCount >= 0,
+                      (0...left.length).contains(a.indexBufferOffset), (0...right.length).contains(b.indexBufferOffset),
+                      a.indexCount <= (left.length - a.indexBufferOffset) / stride,
+                      a.indexCount <= (right.length - b.indexBufferOffset) / stride,
+                      memcmp(left.contents() + a.indexBufferOffset, right.contents() + b.indexBufferOffset, a.indexCount * stride) == 0
                 else { return "triangle indices" }
             }
         }
@@ -202,7 +240,7 @@ struct VRMModelDifference {
 
     private static func sameBytes(_ a: MTLBuffer?, _ b: MTLBuffer?) -> Bool {
         if a === b { return true }
-        guard let a, let b, a.length == b.length else { return false }
+        guard let a, let b, a.storageMode != .private, b.storageMode != .private, a.length == b.length else { return false }
         return memcmp(a.contents(), b.contents(), a.length) == 0
     }
 
@@ -214,6 +252,11 @@ struct VRMModelDifference {
         else { return false }
         // Compared by value: SIMD3 padding bytes are unspecified.
         let count = a.vertexCount
+        guard count >= 0, [pa, pb].allSatisfy({
+            $0.storageMode != .private && count <= $0.length / MemoryLayout<VRMPositionVertex>.stride
+        }), [va, vb].allSatisfy({
+            $0.storageMode != .private && count <= $0.length / MemoryLayout<VRMAttributeVertex>.stride
+        }) else { return false }
         let positionsA = pa.contents().bindMemory(to: VRMPositionVertex.self, capacity: count)
         let positionsB = pb.contents().bindMemory(to: VRMPositionVertex.self, capacity: count)
         let attributesA = va.contents().bindMemory(to: VRMAttributeVertex.self, capacity: count)
@@ -228,10 +271,11 @@ struct VRMModelDifference {
     }
 
     private static func sameContent(_ a: VRMTexture, _ b: VRMTexture) -> Bool {
+        guard a.sampler === b.sampler else { return false }
         guard let x = a.mtlTexture, let y = b.mtlTexture else { return a.mtlTexture == nil && b.mtlTexture == nil }
-        if x === y { return a.sampler === b.sampler }
+        if x === y { return true }
         guard x.pixelFormat == y.pixelFormat, x.width == y.width, x.height == y.height,
-              x.mipmapLevelCount == y.mipmapLevelCount, a.sampler === b.sampler,
+              x.mipmapLevelCount == y.mipmapLevelCount,
               x.storageMode != .private, y.storageMode != .private, let layout = blockLayout(x.pixelFormat) else { return false }
         let rowBytes = (x.width + layout.side - 1) / layout.side * layout.bytes
         let bandRows = 64 * layout.side

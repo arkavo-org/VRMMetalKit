@@ -157,14 +157,21 @@ extension VRMModel {
     /// of the model while `body` ran, it runs again against the newer state.
     @discardableResult
     public func editAtomically(_ body: (VRMModelEditor) throws -> Void) throws -> VRMModelRevision {
+        try editAtomically(body, publish: { _ in })
+    }
+
+    @discardableResult
+    func editAtomically(
+        _ body: (VRMModelEditor) throws -> Void, publish: (VRMModelRevision) -> Void
+    ) throws -> VRMModelRevision {
         for _ in 0..<3 {
             do {
-                return try stageEdit(body).commit()
+                return try stageEdit(body).commit(publish: publish)
             } catch VRMStagedEditError.stale {
                 continue
             }
         }
-        return try stageEdit(body).commit()
+        return try stageEdit(body).commit(publish: publish)
     }
 }
 
@@ -180,7 +187,6 @@ public final class VRMStagedEdit: @unchecked Sendable {
     private let target: VRMModel
     private let editor: VRMModelEditor
     private let textureOrigins: [ObjectIdentifier: VRMTexture]
-    private let stateLock = NSLock()
     private var committed = false
 
     internal init(
@@ -208,17 +214,21 @@ public final class VRMStagedEdit: @unchecked Sendable {
     ///   ``VRMStagedEditError/alreadyCommitted``. The model is unchanged in both cases.
     @discardableResult
     public func commit() throws -> VRMModelRevision {
-        stateLock.lock()
-        defer { stateLock.unlock() }
-        guard !committed else { throw VRMStagedEditError.alreadyCommitted }
-        return try target.withLock {
+        try commit(publish: { _ in })
+    }
+
+    fileprivate func commit(publish: (VRMModelRevision) -> Void) throws -> VRMModelRevision {
+        try target.withLock {
+            guard !committed else { throw VRMStagedEditError.alreadyCommitted }
             let current = target.revisionLocked
             guard !conflicts(with: current) else {
                 throw VRMStagedEditError.stale(base: baseRevision, current: current)
             }
             transferLocked()
             committed = true
-            return target.revisionLocked
+            let revision = target.revisionLocked
+            publish(revision)
+            return revision
         }
     }
 
