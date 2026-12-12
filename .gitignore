@@ -15,6 +15,7 @@ VRMA_Locomotion_Pack/
 .netrc
 *.log
 *.vrm
+!AvatarSample_M_1.0.vrm
 *.vrma
 *.glb
 # Bundled VRM test fixtures (licenses permit redistribution; see LICENSE-MODELS.md)
