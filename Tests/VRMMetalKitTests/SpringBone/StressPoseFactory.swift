@@ -26,8 +26,8 @@ enum StressPoseFactory {
         case .lookUp:
             clip.addJointTrack(JointTrack(bone: .head, rotationSampler: fixed(rot(-35, [1, 0, 0]))))
         case .armsRaised:
-            clip.addJointTrack(JointTrack(bone: .leftUpperArm,  rotationSampler: fixed(rot(-90, [0, 0, 1]))))
-            clip.addJointTrack(JointTrack(bone: .rightUpperArm, rotationSampler: fixed(rot(90, [0, 0, 1]))))
+            clip.addJointTrack(JointTrack(bone: .leftUpperArm,  rotationSampler: fixed(rot(90, [0, 0, 1]))))
+            clip.addJointTrack(JointTrack(bone: .rightUpperArm, rotationSampler: fixed(rot(-90, [0, 0, 1]))))
         case .armsCrossed:
             clip.addJointTrack(JointTrack(bone: .leftUpperArm,  rotationSampler: fixed(rot(75, [0, 1, 0]))))
             clip.addJointTrack(JointTrack(bone: .rightUpperArm, rotationSampler: fixed(rot(-75, [0, 1, 0]))))
@@ -35,9 +35,6 @@ enum StressPoseFactory {
             clip.addJointTrack(JointTrack(bone: .leftUpperLeg,  rotationSampler: fixed(rot(90, [1, 0, 0]))))
             clip.addJointTrack(JointTrack(bone: .rightUpperLeg, rotationSampler: fixed(rot(90, [1, 0, 0]))))
         case .armsAtSides:
-            // Measured against AvatarSample_U_1.0: -90°/+90° about Z brings
-            // the wrists down beside the hips (verified via a node-position
-            // probe, not assumed from the T-pose geometry).
             clip.addJointTrack(JointTrack(bone: .leftUpperArm,  rotationSampler: fixed(rot(-90, [0, 0, 1]))))
             clip.addJointTrack(JointTrack(bone: .rightUpperArm, rotationSampler: fixed(rot(90, [0, 0, 1]))))
             clip.addJointTrack(JointTrack(bone: .leftLowerArm,  rotationSampler: fixed(rot(8, [0, 0, 1]))))

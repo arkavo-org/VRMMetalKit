@@ -246,9 +246,7 @@ final class SkinMeshOracleMathTests: XCTestCase {
 
     // MARK: - No proximity cutoff
 
-    /// The prototype dropped candidates beyond 50mm. Inherited as a search
-    /// bound, a joint buried deeper than the cutoff finds nothing and reads
-    /// CLEAN — the deepest defects become invisible.
+    /// A deeply buried joint still needs a nearest surface to measure penetration.
     func testDeepInteriorQueryIsNotLostToASearchCutoff() {
         let oracle = SkinMeshOracle(triangles: box(min: [-2, -2, -2], max: [2, 2, 2]))
         let pen = oracle.penetration(of: .zero, radius: 0)
@@ -279,26 +277,12 @@ final class SkinMeshOracleMathTests: XCTestCase {
 
 extension SkinMeshOracleMathTests {
 
-    /// Brute force is the reference. A bounded search agrees with it everywhere
-    /// EXCEPT where it breaks, so the equivalence set must include a deeply
-    /// interior query, not only near-surface points.
-    ///
-    /// Only depth and the nil/non-nil verdict are compared, not `region` or
-    /// `surfacePoint`. `SpatialGrid.nearest` breaks ties by first-encountered
-    /// triangle index, but a uniform grid iterates in CELL order, not global
-    /// index order, so among exact ties (shared edges and vertices — e.g. a
-    /// box corner) the grid can legitimately pick a different triangle than
-    /// brute force. Sign and depth stay stable because welded pseudonormals
-    /// are shared between the tied triangles; provenance of which triangle
-    /// won is not.
+    /// Ties can select different triangles in grid and input order. Compare
+    /// depth and sign, which share the same welded edge and vertex normals.
     func testGridAgreesWithBruteForceIncludingDeepInterior() {
         var tris = box(min: [-2, -2, -2], max: [2, 2, 2])
-        // Finely tessellated relative to the box: the grid sizes its cell to
-        // the MEAN edge length across every triangle in the mesh, so a coarse
-        // box mixed with a coarsely-tessellated sphere inflates that mean
-        // enough to mask a bounded search's danger by accident. The higher
-        // density keeps the cell small enough that the sphere interior query
-        // below is genuinely a multi-ring search, not a one-ring one.
+        // Fine tessellation keeps the mean edge length small enough to
+        // exercise multiple rings on the sphere interior query.
         tris += sphere(center: [0.5, 0.5, 0.5], radius: 0.3, rings: 36, segments: 72)
         let oracle = SkinMeshOracle(triangles: tris)
 
@@ -314,17 +298,7 @@ extension SkinMeshOracleMathTests {
             SIMD3<Float>(2.02, 0, 0),           // just outside
             SIMD3<Float>(0.5, 0.5, 0.5),        // inside the inner sphere
             SIMD3<Float>(-1.999, -1.999, -1.999), // interior corner
-            // Far outside, but along a single axis (y = z = 0, inside the
-            // box's own y/z range) rather than the 3-way diagonal (9,9,9).
-            // On the diagonal, the ring search's per-axis (Chebyshev) first-
-            // touch distance is only a lower bound on the true Euclidean
-            // nearest distance, leaving a real sqrt(3) gap between "first
-            // candidate found" and "provably the nearest" that costs several
-            // hundred large, mostly-empty rings to close purely because of
-            // this fixture's own fine tessellation. Off-axis, first touch IS
-            // the true nearest distance, so the search terminates at once —
-            // still exercises the identical "far outside, both agree" path
-            // without that fixture-specific cost.
+            // Beyond the grid's 32-ring threshold, both paths use a linear scan.
             SIMD3<Float>(9, 0, 0)
         ]
         for q in queries {
@@ -343,41 +317,32 @@ extension SkinMeshOracleMathTests {
         }
     }
 
-    func testGridCompletesLargeMeshQuicklyEnough() {
+    func testNearbyQueriesStayOnGridForLargeMesh() {
         var tris: [SkinMeshOracle.Triangle] = []
         for i in 0..<40 {
             let o = Float(i) * 0.05
             tris += sphere(center: [o, 0, 0], radius: 0.2, rings: 12, segments: 24)
         }
         let oracle = SkinMeshOracle(triangles: tris)
-        XCTAssertGreaterThan(oracle.triangleCount, 20_000, "enough triangles for the budget to mean something")
-        let start = Date()
+        XCTAssertGreaterThan(oracle.triangleCount, 20_000)
+        var scans = 0
         for i in 0..<2_000 {
-            _ = oracle.penetration(of: SIMD3<Float>(Float(i) * 0.001, 0, 0), radius: 0.01)
+            let point = SIMD3<Float>(Float(i) * 0.001, 0, 0)
+            _ = oracle.penetration(of: point, radius: 0.01) { _ in scans += 1 }
         }
-        XCTAssertLessThan(Date().timeIntervalSince(start), 5.0,
-                          "2k queries over 20k triangles must be seconds, not minutes")
+        XCTAssertEqual(scans, 0, "near-surface queries should use the spatial grid")
     }
 
-    /// Models the surface of a skinned avatar: a finely
-    /// tessellated mesh (cell ≈0.0105 here, matching the ≈0.011 measured on
-    /// AvatarSample_U's body+face mesh) queried far outside its bounds. The
-    /// Chebyshev first-touch ring for this query is ≈4743 — comfortably past
-    /// the `SpatialGrid.nearest` ring backstop (4096) that would previously
-    /// have made this query crash the test process via `preconditionFailure`
-    /// rather than return an answer. It must instead fall back to a linear
-    /// scan and complete in a bounded, small amount of time with the correct
-    /// answer, not merely "some" answer.
+    /// With a cell size of about 0.0105 m, the first occupied ring is
+    /// about 4,743 cells away. A single linear scan bounds the search.
     func testGridFallsBackToLinearScanForFarOutsideQuery() {
         let tris = sphere(center: .zero, radius: 0.2, rings: 60, segments: 120)
         let oracle = SkinMeshOracle(triangles: tris)
         let farQuery = SIMD3<Float>(50, 0, 0)
-        let start = Date()
-        let pen = oracle.penetration(of: farQuery, radius: 50.0)
-        let elapsed = Date().timeIntervalSince(start)
+        var shellsBeforeScan: [Int32] = []
+        let pen = oracle.penetration(of: farQuery, radius: 50.0) { shellsBeforeScan.append($0) }
+        XCTAssertEqual(shellsBeforeScan, [0], "scan once without visiting any empty shells")
         XCTAssertEqual(pen?.depth ?? -1, 0.2, accuracy: 0.01,
                        "50m away, a 50m-radius joint buries the sphere's near surface by ~0.2m")
-        XCTAssertLessThan(elapsed, 0.05,
-                          "must be a bounded linear scan, not a ring search needing thousands of empty shells")
     }
 }

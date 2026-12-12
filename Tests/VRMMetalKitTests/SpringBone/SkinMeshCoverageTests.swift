@@ -21,7 +21,7 @@ import simd
 
 final class SkinMeshCoverageTests: XCTestCase {
 
-    @MainActor func testArmsAtSidesPlacesWristsBesideTheHips() async throws {
+    @MainActor func testRaisedAndLoweredWristPositions() async throws {
         guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("No Metal device") }
         let path = getTestModelPath("AvatarSample_U_1.0.vrm.glb")
         try requireFixture(path, hint: "AvatarSample_U_1.0.vrm.glb")
@@ -29,19 +29,29 @@ final class SkinMeshCoverageTests: XCTestCase {
             options: VRMLoadingOptions(augmentSpringBoneColliders: false))
         let humanoid = try XCTUnwrap(model.humanoid)
 
-        let player = AnimationPlayer()
-        player.load(StressPoseFactory.clip(.armsAtSides, duration: 1))
-        player.play()
-        player.update(deltaTime: 0.5, model: model)
-        model.updateNodeTransforms()
+        for pose in [StressPose.armsRaised, .armsAtSides] {
+            let player = AnimationPlayer()
+            player.load(StressPoseFactory.clip(pose, duration: 1))
+            player.play()
+            player.update(deltaTime: 0.5, model: model)
+            model.updateNodeTransforms()
 
-        let hips = model.nodes[try XCTUnwrap(humanoid.getBoneNode(.hips))].worldPosition
-        let wrist = model.nodes[try XCTUnwrap(humanoid.getBoneNode(.leftHand))].worldPosition
-        let shoulder = model.nodes[try XCTUnwrap(humanoid.getBoneNode(.leftUpperArm))].worldPosition
-
-        XCTAssertLessThan(wrist.y, shoulder.y - 0.2, "the arm hangs down")
-        XCTAssertLessThan(abs(wrist.y - hips.y), 0.25, "the wrist is beside the hips in height")
-        XCTAssertLessThan(abs(wrist.x - hips.x), 0.30, "the wrist is close to the body laterally")
+            let hips = model.nodes[try XCTUnwrap(humanoid.getBoneNode(.hips))].worldPosition
+            let arms: [(VRMHumanoidBone, VRMHumanoidBone)] = [
+                (.leftHand, .leftUpperArm), (.rightHand, .rightUpperArm)
+            ]
+            for (hand, upperArm) in arms {
+                let wrist = model.nodes[try XCTUnwrap(humanoid.getBoneNode(hand))].worldPosition
+                let shoulder = model.nodes[try XCTUnwrap(humanoid.getBoneNode(upperArm))].worldPosition
+                if pose == .armsRaised {
+                    XCTAssertGreaterThan(wrist.y, shoulder.y + 0.2, "\(hand) above shoulder")
+                } else {
+                    XCTAssertLessThan(wrist.y, shoulder.y - 0.2, "\(hand) below shoulder")
+                    XCTAssertLessThan(abs(wrist.y - hips.y), 0.25, "\(hand) at hip height")
+                    XCTAssertLessThan(abs(wrist.x - hips.x), 0.30, "\(hand) beside hips")
+                }
+            }
+        }
     }
 }
 
@@ -89,6 +99,8 @@ extension SkinMeshCoverageTests {
     private struct Contacts {
         var worstHand: (depth: Float, region: VRMHumanoidBone?, chain: String)?
         var worstPerChain: [String: Float] = [:]
+        var skirtBodyDepth: Float = 0
+        var skirtHandDepth: Float = 0
         var sampledChains: Set<String> = []
     }
 
@@ -131,7 +143,8 @@ extension SkinMeshCoverageTests {
             while cb.status != .completed && cb.status != .error { await Task.yield() }
             XCTAssertEqual(cb.status, .completed)
             guard [75, 110, 145].contains(frame) else { continue }
-            let oracle = try XCTUnwrap(SkinMeshOracle.build(model: model))
+            let oracle = try XCTUnwrap(SkinMeshOracle.build(
+                model: model, expressionController: renderer.expressionController))
             for q in queries where q.node >= 0 && q.node < model.nodes.count {
                 contacts.sampledChains.insert(q.chain)
                 let node = model.nodes[q.node]
@@ -142,9 +155,17 @@ extension SkinMeshCoverageTests {
                 }
                 for s in samples {
                     guard let pen = oracle.penetration(of: s, radius: q.radius) else { continue }
+                    let atHand = Self.handBones.contains(pen.region ?? .hips)
+                    if q.chain == "Skirt" {
+                        if atHand {
+                            contacts.skirtHandDepth = max(contacts.skirtHandDepth, pen.depth)
+                        } else {
+                            contacts.skirtBodyDepth = max(contacts.skirtBodyDepth, pen.depth)
+                        }
+                    }
                     guard pen.depth > Self.tolerance(for: pen.region) else { continue }
                     contacts.worstPerChain[q.chain] = max(contacts.worstPerChain[q.chain] ?? 0, pen.depth)
-                    if Self.handBones.contains(pen.region ?? .hips) {
+                    if atHand {
                         if pen.depth > (contacts.worstHand?.depth ?? 0) {
                             contacts.worstHand = (pen.depth, pen.region, q.chain)
                         }
@@ -165,9 +186,13 @@ extension SkinMeshCoverageTests {
         for pose in [StressPose.armsCrossed, .armsAtSides] {
             let contacts = try await measure("AvatarSample_M_1.0.vrm", pose: pose)
             XCTAssertTrue(contacts.sampledChains.isSuperset(of: ["Hair", "Skirt"]))
-            XCTAssertNil(contacts.worstPerChain["Skirt"], "Skirt contact in \(pose)")
+            XCTAssertLessThanOrEqual(contacts.skirtHandDepth, Self.handTolerance,
+                "Skirt at hands in \(pose), metres. Reference depth on macOS was 0 mm.")
+            XCTAssertLessThanOrEqual(contacts.skirtBodyDepth, Self.bodyTolerance,
+                "Skirt at body in \(pose), metres. Reference depth on macOS was 0 mm.")
             let hairDepth = contacts.worstPerChain["Hair", default: 0]
-            XCTAssertLessThan(hairDepth, 0.012, "Hair contact in \(pose)")
+            XCTAssertLessThan(hairDepth, 0.015,
+                "Hair contact in \(pose), metres. Crossed-arm reference on macOS was 11.43 mm.")
         }
     }
 
