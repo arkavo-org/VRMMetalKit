@@ -21,11 +21,11 @@ import simd
 /// avatar, on the same executor as animation playback. Rebind after rig edits.
 public final class VRMAppendageController {
     public enum State: String, CaseIterable, Sendable, Codable {
-        case idle, curious, happy, angry, sad, surprised, listening, thinking
+        case idle, curious, happy, angry, sad, surprised, listening, thinking, mischievous, flirtatious, cute
     }
 
     public enum Part: String, CaseIterable, Sendable, Codable {
-        case leftEar, rightEar, tail, tailTip
+        case leftEar, rightEar, tail, tailLift, tailRoll, tailBend, tailTip
     }
 
     /// A named control, its maximum angular excursion and the orientation
@@ -44,10 +44,11 @@ public final class VRMAppendageController {
     }
 
     public enum BindingError: LocalizedError, Equatable {
-        case empty, invalidControl(String), missing(String), ambiguous(String), reserved(String)
+        case empty, incompleteTail, invalidControl(String), missing(String), ambiguous(String), reserved(String)
 
         public var errorDescription: String? {
             switch self {
+            case .incompleteTail: return "Map all five controls in order along the tail, or omit the three intermediate controls."
             case .empty: return "No appendages mapped. Supply at least one named control."
             case .invalidControl(let name): return "Invalid appendage control '\(name)'. Check the name, orientation and angle limit (0–180°)."
             case .missing(let name): return "Missing appendage node '\(name)'. Use its exact glTF name."
@@ -59,6 +60,7 @@ public final class VRMAppendageController {
 
     private struct Binding {
         let part: Part
+        let segment: VRMTailGesture.Segment?
         let node: VRMNode
         let rest: simd_quatf
         let basis: simd_quatf
@@ -68,13 +70,26 @@ public final class VRMAppendageController {
     }
 
     private var bindings: [Binding] = []
+    private let seed: UInt64
+    private var gesture: VRMTailGesture
     private var current: State?
     private var elapsed: Double = 0
     private var direction: Float = 0
 
     /// Resolve the mapping once. Partial rigs are supported. Never take
     /// ownership of humanoid, constraint target or SpringBone joint rotations.
-    public init(model: VRMModel, controls: [Part: Control]) throws {
+    /// Supply a seed to reproduce the timing and amplitude variations across runs.
+    /// The five-control mapping uses a proximal-to-distal sequence starting
+    /// at the base of the flexible section. A base/tip pair also works.
+    public init(model: VRMModel, controls: [Part: Control],
+                seed: UInt64 = UInt64.random(in: .min ... .max)) throws {
+        self.seed = seed
+        gesture = VRMTailGesture(seed: seed)
+        let segments: [Part] = [.tail, .tailLift, .tailRoll, .tailBend, .tailTip]
+        let articulated = segments[1...3].contains { controls[$0] != nil }
+        if articulated && !segments.allSatisfy({ controls[$0] != nil }) {
+            throw BindingError.incompleteTail
+        }
         guard !controls.isEmpty else { throw BindingError.empty }
         var reserved = Set(model.humanoid?.humanBones.values.map(\.node) ?? [])
         reserved.formUnion(model.nodeConstraints.map(\.targetNode))
@@ -93,7 +108,10 @@ public final class VRMAppendageController {
             guard matches.count == 1, used.insert(name).inserted else { throw BindingError.ambiguous(name) }
             guard !reserved.contains(index) else { throw BindingError.reserved(name) }
             let node = model.nodes[index]
-            bindings.append(Binding(part: part, node: node, rest: node.initialRotation,
+            let segment = segments.firstIndex(of: part).map { index in
+                articulated ? VRMTailGesture.Segment.chain[index] : (part == .tail ? .base : .tip)
+            }
+            bindings.append(Binding(part: part, segment: segment, node: node, rest: node.initialRotation,
                                     basis: control.basis.normalized, limit: control.limitDegrees))
         }
     }
@@ -107,10 +125,12 @@ public final class VRMAppendageController {
         guard deltaTime.isFinite, deltaTime >= 0, intensity.isFinite, speakerDirection.isFinite else { return }
         if state != current {
             for i in bindings.indices { bindings[i].start = bindings[i].angles }
+            gesture.begin()
             current = state
             elapsed = 0
         }
         elapsed += min(deltaTime, 1)
+        gesture.advance(state, by: min(deltaTime, 1))
         let duration: Double = state == .surprised ? 0.09 : 0.28
         let x = min(1, Float(elapsed / duration))
         let blend = x * x * (3 - 2 * x)
@@ -120,7 +140,19 @@ public final class VRMAppendageController {
         direction += (requested - direction) * Float(1 - exp(-deltaTime * 14))
         for i in bindings.indices {
             let binding = bindings[i]
-            let target = Self.sample(state, binding.part, Float(elapsed), direction) * strength
+            let target: SIMD3<Float>
+            if let segment = binding.segment {
+                switch state {
+                case .idle, .flirtatious, .cute:
+                    target = gesture.sample(state, segment: segment) * strength
+                default:
+                    let sweep = Self.sample(state, .tail, Float(elapsed), direction)
+                    let hook = Self.sample(state, .tailTip, Float(elapsed), direction)
+                    target = (sweep * segment.sweep + hook * segment.curl) * strength
+                }
+            } else {
+                target = Self.sample(state, binding.part, Float(elapsed), direction) * strength
+            }
             let angles = binding.start + (target - binding.start) * blend
             let magnitude = simd_length(angles)
             let limited = angles * min(1, binding.limit / max(magnitude, 1e-6))
@@ -137,6 +169,7 @@ public final class VRMAppendageController {
 
     /// Restore captured bind rotations and restart the next gesture from rest.
     public func reset() {
+        gesture = VRMTailGesture(seed: seed)
         current = nil
         direction = 0
         elapsed = 0
@@ -152,13 +185,14 @@ public final class VRMAppendageController {
         let ear = part == .leftEar || part == .rightEar
         let tip = part == .tailTip
         switch state {
-        case .idle:
-            if ear {
-                let phase = t.truncatingRemainder(dividingBy: 5.8) - (side > 0 ? 0.54 : 1.49)
-                let twitch = max(0, 1 - abs(phase) / 0.14)
-                return [9 * twitch, 0, -12 * side * twitch]
-            }
-            return tip ? [0, 0, 12 * sin(2.5 * t - 0.8)] : [0, 6 * sin(2.5 * t), 9 * sin(2.5 * t)]
+        case .idle, .flirtatious, .cute:
+            let phase = t.truncatingRemainder(dividingBy: 5.8) - (side > 0 ? 0.54 : 1.49)
+            let twitch = max(0, 1 - abs(phase) / 0.14)
+            let lift: Float = state == .cute ? 11 : 0
+            return [9 * twitch, 0, (lift - 12 * twitch) * side]
+        case .mischievous:
+            if ear { return side > 0 ? [5, 0, -24] : [5, 0, -14] }
+            return tip ? [0, 0, 28] : [5, 3, -9]
         case .curious:
             if ear { return [19, 7 * side, 6 * side] }
             return tip ? [0, 0, 28] : [9, 0, -14]
@@ -166,7 +200,7 @@ public final class VRMAppendageController {
             if ear { return [3, 0, side * (13 + 5 * sin(9 * t))] }
             return tip ? [0, 0, 16 * sin(5 * t - 0.8)] : [6, 8 * sin(5 * t), -7 + 10 * sin(5 * t)]
         case .angry:
-            if ear { return [-32, 0, -20 * side] }
+            if ear { return [-31, 0, -32 * side] }
             return tip ? [0, 0, 25 * sin(14 * t)] : [0, 13 * sin(14 * t), 4 * sin(14 * t)]
         case .sad:
             if ear { return [-8, 0, -32 * side] }
@@ -175,7 +209,10 @@ public final class VRMAppendageController {
             if ear { return [0, 0, 18 * side] }
             return tip ? [0, 0, -28] : [10, 0, -20]
         case .listening:
-            if ear { return [14 + 6 * side * direction, 20 * direction, -16 * direction] }
+            if ear {
+                let toward = max(0, side * direction)
+                return [7 + 18 * toward, direction * (4 + 20 * toward), -18 * direction]
+            }
             return .zero
         case .thinking:
             if ear { return side > 0 ? [12, 0, 8] : [-4, 0, 19] }

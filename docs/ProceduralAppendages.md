@@ -45,3 +45,32 @@ For differently oriented controls, supply a unit quaternion as `basis` on each c
 | surprised | Snap upright | Lift and uncurl |
 | listening | Follow speaker | Return to rest |
 | thinking | Tilt asymmetrically | Small movement at the base, flick at the tip |
+
+## Articulated upper tail
+
+For a flexible hook, map five successive controls along the upper half of the tail. Keep the lower tail under the hips or an inertial chain. Place a short SpringBone chain **after** the curl control for secondary follow-through. Blend the skin across adjacent controls. Give the last ring some direct influence from the curl control so physics cannot completely cancel a short flick.
+
+```swift
+let gestures = try VRMAppendageController(model: model, controls: [
+    .leftEar: .init("EarLeftControl"),
+    .rightEar: .init("EarRightControl"),
+    .tail: .init("TailBaseControl", limitDegrees: 10),
+    .tailLift: .init("TailLiftControl", limitDegrees: 16),
+    .tailRoll: .init("TailRollControl", limitDegrees: 20),
+    .tailBend: .init("TailBendControl", limitDegrees: 28),
+    .tailTip: .init("TailCurlControl", limitDegrees: 50)
+], seed: 725)
+```
+
+The three middle controls are optional as a group. Including any one requires mapping all five tail controls. The caller supplies controls in anatomical order. Bindings validate names and joint ownership. They do not infer anatomy or verify ancestry.
+
+Sweep is distributed in local increments of 10%, 15%, 25%, 25% and 25%. These sum to 10%, 25%, 50%, 75% and 100% down the chain. Flexion is concentrated toward the hook. Each segment samples the same gesture clock at a different delay. The shape varies in depth as the bend axis rotates along the hook.
+
+| State | First cycle | Per-segment delay | Action |
+| --- | --- | --- | --- |
+| idle | 10 s | 80 ms | Sweep, lift, hold, flick, reverse, double flick, shallow loop, release |
+| flirtatious | 6.2 s | 80 ms | Delayed lift, inward curl, hold, slow outward sweep and double flick with an occasional figure eight |
+| cute | 2.6 s | 48 ms | Perk, two quick unequal flicks, bounce, straighten, elastic return |
+| mischievous | Sustained | Blended entry | Asymmetric ears and a raised question mark |
+
+The first cycle is a fixed cue for synchronizing a glance or head tilt. Keep calling update with the same state as long as it is active. Subsequent cycles vary in length by up to 9% and in amplitude from 86% to 100%. A seed makes variations reproducible for capture. Omit it for a random seed per controller. Reset rewinds the seeded sequence. The host owns gaze, facial expressions, props and body motion.

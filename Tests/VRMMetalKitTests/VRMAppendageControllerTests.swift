@@ -128,3 +128,65 @@ final class VRMAppendageControllerTests: XCTestCase {
         }
     }
 }
+
+extension VRMAppendageControllerTests {
+    private func tail(seed: UInt64) throws -> (VRMModel, Controller) {
+        let model = rig()
+        model.nodes += [VRMNode(index: 6, name: "Lift"), VRMNode(index: 7, name: "Roll"),
+                        VRMNode(index: 8, name: "Bend")]
+        let indices = [3, 6, 7, 8, 5, 4]
+        for (parent, child) in zip(indices, indices.dropFirst()) {
+            model.nodes[parent].children = [model.nodes[child]]
+            model.nodes[child].parent = model.nodes[parent]
+        }
+        let controller = try Controller(model: model, controls: [
+            .tail: .init("Base"), .tailLift: .init("Lift"), .tailRoll: .init("Roll"),
+            .tailBend: .init("Bend"), .tailTip: .init("Tip")
+        ], seed: seed)
+        return (model, controller)
+    }
+
+    func testUpperChainDelayAndCrestHold() throws {
+        let (model, controller) = try tail(seed: 725)
+        XCTAssertThrowsError(try Controller(model: model, controls: [.tailLift: .init("Lift")])) {
+            XCTAssertEqual($0 as? Controller.BindingError, .incompleteTail)
+        }
+        controller.update(state: .idle, deltaTime: 0.22)
+        XCTAssertGreaterThan(model.nodes[3].rotation.imag.z, 0)
+        XCTAssertEqual(model.nodes[5].rotation.angle, 0)
+        for _ in 0..<3 { controller.update(state: .idle, deltaTime: 0.96) }
+        let crest = model.nodes.map { $0.rotation.vector }
+        controller.update(state: .idle, deltaTime: 0.4)
+        XCTAssertEqual(crest, model.nodes.map { $0.rotation.vector })
+        controller.update(state: .idle, deltaTime: 0.25)
+        XCTAssertNotEqual(crest[5], model.nodes[5].rotation.vector)
+        XCTAssertEqual(crest[3], model.nodes[3].rotation.vector)
+        XCTAssertEqual(crest[4], model.nodes[4].rotation.vector)
+    }
+
+    func testVariationIsReproducibleAcrossRatesAndReset() throws {
+        for state in [Controller.State.idle, .cute, .flirtatious] {
+            let (a, first) = try tail(seed: 1)
+            let (b, second) = try tail(seed: 1)
+            let (c, another) = try tail(seed: 9)
+            var diverged = false
+            var initial = [SIMD4<Float>]()
+            for i in 0..<480 {
+                first.update(state: state, deltaTime: 1.0 / 30)
+                another.update(state: state, deltaTime: 1.0 / 30)
+                for _ in 0..<4 { second.update(state: state, deltaTime: 1.0 / 120) }
+                if i == 29 { initial = a.nodes.map { $0.rotation.vector } }
+                for index in [3, 5, 6, 7, 8] {
+                    let q = a.nodes[index].rotation
+                    XCTAssertLessThanOrEqual(q.angle, 40 * .pi / 180 + 0.0001)
+                    XCTAssertLessThan(simd_distance(q.vector, b.nodes[index].rotation.vector), 0.0001)
+                    if simd_distance(q.vector, c.nodes[index].rotation.vector) > 0.02 { diverged = true }
+                }
+            }
+            XCTAssertTrue(diverged)
+            first.reset()
+            first.update(state: state, deltaTime: 1)
+            XCTAssertEqual(initial, a.nodes.map { $0.rotation.vector })
+        }
+    }
+}
