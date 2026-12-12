@@ -315,6 +315,8 @@ public final class VRMModel: VRMSceneContent, @unchecked Sendable {
     /// (or `extras.vrmFaceLandmarks`), if authored on this avatar.
     public var faceLandmarks: VRMFaceLandmarks?
 
+    private(set) var enableSpringBoneSegmentCollision = false
+
     /// Spring bone physics configuration for hair, clothing, and accessories.
     ///
     /// Defines physics chains, stiffness, gravity, and colliders. Physics simulation
@@ -1087,6 +1089,8 @@ public final class VRMModel: VRMSceneContent, @unchecked Sendable {
             }
         }
 
+        model.enableSpringBoneSegmentCollision = context?.options.enableSpringBoneSegmentCollision ?? false
+
         // Initialize SpringBone GPU system if device and spring bone data present
         if let device = device, model.springBone != nil {
             await context?.updatePhase(.initializingPhysics, progress: 0.5)
@@ -1664,6 +1668,7 @@ public final class VRMModel: VRMSceneContent, @unchecked Sendable {
             clonedSkins.append(copySkin)
         }
 
+        clone.enableSpringBoneSegmentCollision = enableSpringBoneSegmentCollision
         clone.textures = clonedTextures
         clone.materials = clonedMaterials
         clone.meshes = clonedMeshes

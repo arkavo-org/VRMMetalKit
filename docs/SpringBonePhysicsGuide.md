@@ -69,6 +69,20 @@ Using collision groups improves performance by reducing unnecessary collision ch
 
 ---
 
+## Contact between spring joints
+
+A thin collider can sit between two joint tips and miss both. Set
+`VRMLoadingOptions(enableSpringBoneSegmentCollision: true)` to check the
+interior of each host spring segment against outside spheres and capsules.
+The option defaults to `false`. It adds a pass over the colliders in each
+active kernel and snapshots joint positions before contact resolution.
+
+Each segment uses its head joint’s radius and collision groups. The solver
+pushes the child and leaves the parent to its own thread. This can reduce
+clipping without guaranteeing clearance when a chain is pinned. Attached
+cosmetic chains, containment volumes and planes retain their existing
+behavior. Swept collision remains limited to synthetic colliders.
+
 ## Plane Colliders
 
 ### What They Do

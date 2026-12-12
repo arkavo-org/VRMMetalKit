@@ -67,7 +67,8 @@ final class SpringBoneSweptCollisionTests: XCTestCase {
         curr: [SIMD3<Float>],
         boneRadius: Float,
         sphere: SphereCollider,
-        sweptGroupMask: UInt32? = nil
+        sweptGroupMask: UInt32? = nil,
+        segments: Bool = false
     ) throws -> SphereCollisionResult {
         let numBones = prev.count
         precondition(curr.count == numBones)
@@ -118,7 +119,9 @@ final class SpringBoneSweptCollisionTests: XCTestCase {
         var sweptGroup = sweptGroupMask ?? sphere.groupMask
         var chainIndex = [UInt32](repeating: 0, count: numBones)
         var chainSleep = [UInt32](repeating: 0, count: 1)
-        var collisionAux = [SpringBoneCollisionAux](repeating: SpringBoneCollisionAux(), count: numBones)
+        let flags: UInt32 = segments ? SpringBoneCollisionAux.segmentContact : 0
+        var collisionAux = [SpringBoneCollisionAux](repeating: SpringBoneCollisionAux(flags: flags), count: numBones)
+        let snapshot = try XCTUnwrap(device.makeBuffer(bytes: curr, length: currBuf.length, options: .storageModeShared))
         let chainIndexBuf = device.makeBuffer(bytes: &chainIndex,
                                               length: MemoryLayout<UInt32>.stride * numBones,
                                               options: .storageModeShared)!
@@ -142,6 +145,7 @@ final class SpringBoneSweptCollisionTests: XCTestCase {
         enc.setBytes(&sweptGroup, length: MemoryLayout<UInt32>.size, index: 15)
         enc.setBuffer(chainIndexBuf, offset: 0, index: 16)
         enc.setBuffer(chainSleepBuf, offset: 0, index: 17)
+        enc.setBuffer(snapshot, offset: 0, index: 19)
         enc.setBuffer(collisionAuxBuf, offset: 0, index: 20)
         SpringBoneComputeSystem.dispatchCompute(
             enc,
@@ -152,6 +156,7 @@ final class SpringBoneSweptCollisionTests: XCTestCase {
         enc.endEncoding()
         cb.commit()
         cb.waitUntilCompleted()
+        XCTAssertEqual(cb.status, .completed)
 
         let currPtr = currBuf.contents().bindMemory(to: SIMD3<Float>.self, capacity: numBones)
         let prevPtr = prevBuf.contents().bindMemory(to: SIMD3<Float>.self, capacity: numBones)
@@ -167,7 +172,8 @@ final class SpringBoneSweptCollisionTests: XCTestCase {
         curr: [SIMD3<Float>],
         boneRadius: Float,
         capsule: CapsuleCollider,
-        sweptGroupMask: UInt32? = nil
+        sweptGroupMask: UInt32? = nil,
+        segments: Bool = false
     ) throws -> [SIMD3<Float>] {
         let numBones = prev.count
         precondition(curr.count == numBones)
@@ -207,7 +213,9 @@ final class SpringBoneSweptCollisionTests: XCTestCase {
         var sweptGroup = sweptGroupMask ?? capsule.groupMask
         var chainIndex = [UInt32](repeating: 0, count: numBones)
         var chainSleep = [UInt32](repeating: 0, count: 1)
-        var collisionAux = [SpringBoneCollisionAux](repeating: SpringBoneCollisionAux(), count: numBones)
+        let flags: UInt32 = segments ? SpringBoneCollisionAux.segmentContact : 0
+        var collisionAux = [SpringBoneCollisionAux](repeating: SpringBoneCollisionAux(flags: flags), count: numBones)
+        let snapshot = try XCTUnwrap(device.makeBuffer(bytes: curr, length: currBuf.length, options: .storageModeShared))
         let chainIndexBuf = device.makeBuffer(bytes: &chainIndex,
                                               length: MemoryLayout<UInt32>.stride * numBones,
                                               options: .storageModeShared)!
@@ -231,7 +239,7 @@ final class SpringBoneSweptCollisionTests: XCTestCase {
         enc.setBytes(&sweptGroup, length: MemoryLayout<UInt32>.size, index: 15)
         enc.setBuffer(chainIndexBuf, offset: 0, index: 16)
         enc.setBuffer(chainSleepBuf, offset: 0, index: 17)
-        enc.setBuffer(currBuf, offset: 0, index: 19)
+        enc.setBuffer(snapshot, offset: 0, index: 19)
         enc.setBuffer(collisionAuxBuf, offset: 0, index: 20)
         SpringBoneComputeSystem.dispatchCompute(
             enc,
@@ -242,9 +250,56 @@ final class SpringBoneSweptCollisionTests: XCTestCase {
         enc.endEncoding()
         cb.commit()
         cb.waitUntilCompleted()
+        XCTAssertEqual(cb.status, .completed)
 
         let ptr = currBuf.contents().bindMemory(to: SIMD3<Float>.self, capacity: numBones)
         return Array(UnsafeBufferPointer(start: ptr, count: numBones))
+    }
+
+    // MARK: - Discrete spring segment contacts
+
+    func testSpanCatchesSphereBetweenStationaryJointsWithoutAddingVelocity() throws {
+        let points: [SIMD3<Float>] = [[-0.2, 0.03, 0], [0.2, 0.03, 0]]
+        var sphere = SphereCollider(center: .zero, radius: 0.05)
+        func collide(_ segments: Bool) throws -> SphereCollisionResult {
+            try runSphereCollision(prev: points, curr: points, boneRadius: 0.01, sphere: sphere,
+                                   sweptGroupMask: 0, segments: segments)
+        }
+        XCTAssertEqual(try collide(false).curr, points)
+        let hit = try collide(true)
+        XCTAssertEqual(hit.curr[0], points[0])
+        XCTAssertEqual(hit.curr[1].y, 0.06, accuracy: 1e-5)
+        XCTAssertEqual(hit.prev[1].y, hit.curr[1].y, accuracy: 1e-5)
+        sphere.responseScale = 0
+        XCTAssertEqual(try collide(true).curr, points)
+        sphere.responseScale = 1
+        sphere.groupMask = 0
+        XCTAssertEqual(try collide(true).curr, points)
+    }
+
+    func testSpanSkipsContainmentAndHandlesExactCenterline() throws {
+        let points: [SIMD3<Float>] = [[-0.2, 0, 0], [0.2, 0, 0]]
+        let inside = SphereCollider(center: .zero, radius: 0.3, inside: true)
+        let contained = try runSphereCollision(prev: points, curr: points, boneRadius: 0.01,
+                                               sphere: inside, segments: true)
+        XCTAssertEqual(contained.curr, points)
+        let sphere = SphereCollider(center: .zero, radius: 0.05)
+        let hit = try runSphereCollision(prev: points, curr: points, boneRadius: 0.01,
+                                         sphere: sphere, segments: true)
+        XCTAssertEqual(simd_distance(hit.curr[1], points[1]), 0.06, accuracy: 1e-5)
+    }
+
+    func testSpanCatchesCapsuleAndWeightsFreeParent() throws {
+        let points: [SIMD3<Float>] = [[-0.4, 0.03, 0], [-0.2, 0.03, 0], [0.2, 0.03, 0]]
+        let capsule = CapsuleCollider(p0: [0, 0, -0.2], p1: [0, 0, 0.2], radius: 0.05)
+        func collide(_ segments: Bool) throws -> [SIMD3<Float>] {
+            try runCapsuleCollision(prev: points, curr: points, boneRadius: 0.01,
+                                    capsule: capsule, sweptGroupMask: 0, segments: segments)
+        }
+        XCTAssertEqual(try collide(false), points)
+        let hit = try collide(true)
+        XCTAssertEqual(hit[1], points[1])
+        XCTAssertEqual(hit[2].y, 0.045, accuracy: 1e-5)
     }
 
     // MARK: - Capsule swept collision

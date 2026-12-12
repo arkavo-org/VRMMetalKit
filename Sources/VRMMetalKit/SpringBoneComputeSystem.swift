@@ -86,9 +86,8 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
     /// collision never engages.
     private var sweptColliderGroupMask: UInt32 = 0
     /// True when at least one bone participates in a skirt ring chord (#478).
-    /// Gates the pre-capsule `copyParentPositions()` snapshot so non-skirted
-    /// models pay zero extra dispatch overhead.
     private var hasRingNeighbors: Bool = false
+    private var hasSegmentContacts = false
     /// Connected components of non-empty chain indices coupled by skirt ring chords.
     /// Keeps ring neighbors waking and sleeping in lockstep on the async sleep path.
     private var ringChainComponents: [[Int]] = []
@@ -1354,6 +1353,7 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
         // VRM spec: collision runs AFTER distance constraint and is the FINAL step
         // This prevents distance constraint from pulling hair back into colliders
         if globalParams.numSpheres > 0 {
+            if hasSegmentContacts { copyParentPositions() }
             computeEncoder.setComputePipelineState(collideSpheresPipeline)
             // Scope swept (continuous) collision to the synthetic group (#313).
             var sweptGroup = sweptColliderGroupMask
@@ -1362,9 +1362,8 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
         }
 
         if globalParams.numCapsules > 0 {
-            if hasRingNeighbors {
-                // Freeze post-sphere positions into parentPosCurr so skirt ring
-                // chord checks read an immutable snapshot with zero SIMD-group races (#452, #478).
+            if hasRingNeighbors || hasSegmentContacts {
+                // Ring chords and spring segments share the same immutable post-sphere snapshot.
                 copyParentPositions()
             }
             computeEncoder.setComputePipelineState(collideCapsulesPipeline)
@@ -2439,7 +2438,13 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
         } else if combinedAux.count > boneIndex {
             combinedAux = Array(combinedAux.prefix(boneIndex))
         }
+        let useSegments = model.enableSpringBoneSegmentCollision && hostChainCount > 0
+        if useSegments {
+            let hostBones = layout.chains.prefix(hostChainCount).reduce(0) { $0 + $1.jointNodes.count }
+            for i in 0..<hostBones { combinedAux[i].flags |= SpringBoneCollisionAux.segmentContact }
+        }
         let auxUploaded = buffers.updateCollisionAux(combinedAux)
+        hasSegmentContacts = auxUploaded && useSegments
         hasRingNeighbors = auxUploaded && ringDetection.hasRingNeighbors
         ringChainComponents = hasRingNeighbors ? ringDetection.ringChainComponents : []
 
