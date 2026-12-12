@@ -185,6 +185,11 @@ public final class AnimationPlayer: @unchecked Sendable {
     ///     advance is `deltaTime * speed`.
     ///   - model: The avatar model whose nodes and constraints are updated.
     public func update(deltaTime: Float, model: VRMModel) {
+        update(deltaTime: deltaTime, model: model, deferConstraints: false)
+    }
+
+    /// Crowd motion changes constraint sources after clip sampling.
+    func update(deltaTime: Float, model: VRMModel, deferConstraints: Bool) {
         // 1. Capture player state (thread-safe)
         let (currentClip, currentSpeed, shouldUpdate) = playerLock.withLock {
             (clip, _speed, isPlaying && clip != nil)
@@ -287,18 +292,20 @@ public final class AnimationPlayer: @unchecked Sendable {
             //    frame's animated source-node poses, not last frame's stale world matrices.
             model.updateNodeTransforms()
 
-            // 5. Solve node constraints (twist bones, aim, rotation).
-            if !model.nodeConstraints.isEmpty {
-                constraintSolver.solve(constraints: model.nodeConstraints, nodes: model.nodes)
-                // Re-propagate so descendants of constrained nodes see the constraint output.
-                model.updateNodeTransforms()
-            }
+            if !deferConstraints { solveConstraintsLocked(on: model) }
 
             if debugFirstFrame {
                 vrmLogAnimation("[AnimationPlayer] Updated \(updatedCount) node matrices")
                 hasLoggedFirstFrame = true
             }
         }
+    }
+
+    /// The caller holds the model lock and has propagated all source transforms.
+    func solveConstraintsLocked(on model: VRMModel) {
+        guard !model.nodeConstraints.isEmpty else { return }
+        constraintSolver.solve(constraints: model.nodeConstraints, nodes: model.nodes)
+        model.updateNodeTransforms()
     }
 
     /// Pushes the morph weights cached by the most recent ``update(deltaTime:model:)`` to `expressionController`.
