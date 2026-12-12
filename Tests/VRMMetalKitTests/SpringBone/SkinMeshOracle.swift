@@ -552,9 +552,7 @@ extension SkinMeshOracle {
         }
     }
 
-    /// Built once per `build(model:)` call rather than resolved per vertex:
-    /// the old per-vertex lookup was `O(nodes × bones)`, called three times
-    /// per triangle, and dominated `build`'s runtime.
+    /// Index humanoid bones once for constant-time lookup at each triangle corner.
     private static func humanoidBoneByNode(model: VRMModel) -> [ObjectIdentifier: VRMHumanoidBone] {
         guard let humanoid = model.humanoid else { return [:] }
         var map: [ObjectIdentifier: VRMHumanoidBone] = [:]
