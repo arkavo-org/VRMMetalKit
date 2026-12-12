@@ -16,6 +16,7 @@ A high-performance Swift Package for loading and rendering 3D assets on Apple's 
 ### VRMMetalKit
 - **VRM 1.0 Specification Support** — full VRMC_vrm with VRM 0.0 fallback, MToon shader, 55 humanoid bones, 18 facial expressions, and complete metadata.
 - **Animation System** — VRMA loader with rest-pose retargeting, humanoid bone mapping, non-humanoid node animation, and an AnimationPlayer with looping and speed control.
+- [Procedural ears and tails](docs/ProceduralAppendages.md) with eight gesture states, speaker tracking and per-control rotation limits.
 - **GPU-Accelerated Physics** — SpringBone XPBD simulation in Metal compute shaders at fixed 120Hz substeps, with sphere/capsule colliders.
 - **Advanced Rendering** — MToon NPR with matcap, rim, and outline passes; block-sparse GPU morph targets; skinning up to 1024 joints; triple-buffered uniforms; async pipeline warm-up (`VRMRenderer.createAsync`, `warmUpPipelines`); step-only `advanceSimulation(commandBuffer:)`.
 - **Multi-Avatar Instancing & Crowds** — `VRMAsset` / `VRMInstance` shared-asset instancing, single-pass `VRMRenderEngine` / `VRMRenderer.drawComposite`, and `VRMCrowdRenderer` with offscreen culling and full-quality budgets.
