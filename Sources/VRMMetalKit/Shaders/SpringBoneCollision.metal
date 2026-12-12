@@ -446,6 +446,29 @@ static void applyVelocityCorrection(thread float3& prevPos,
     }
 }
 
+constant uint springSpanContact = 1u << 1;
+
+// Discrete contact along a spring span. The parent is frozen for this
+// dispatch. A kinematic anchor cannot absorb any of the correction.
+static void resolveSpringSpan(thread float3& child, float3 parent, bool anchored,
+                              float3 a, float3 b, float radius, float response) {
+    SegmentClosestPoints cp = segmentSegmentClosest(parent, child, a, b);
+    if (cp.distSq >= radius * radius || cp.s <= 0.0f || cp.s >= 1.0f) return;
+    float dist = sqrt(cp.distSq);
+    float3 normal;
+    if (dist > 1e-6f) {
+        normal = (cp.c1 - cp.c2) / dist;
+    } else {
+        float3 axis = child - parent;
+        float3 side = cross(axis, b - a);
+        if (dot(side, side) < 1e-12f) {
+            side = cross(axis, abs(axis.x) > abs(axis.y) ? float3(0, 1, 0) : float3(1, 0, 0));
+        }
+        normal = normalize(side);
+    }
+    child += normal * ((radius - dist) * response * (anchored ? 1.0f : cp.s));
+}
+
 kernel void springBoneCollideSpheres(
     device float3* bonePosCurr [[buffer(1)]],
     constant BoneParams* boneParams [[buffer(2)]],
@@ -455,6 +478,7 @@ kernel void springBoneCollideSpheres(
     constant uint& sweptGroupMask [[buffer(15)]],
     constant uint* boneChainIndex [[buffer(16)]],
     constant uint* chainSleep [[buffer(17)]],
+    device const float3* parentPosCurr [[buffer(19)]],
     constant SpringBoneCollisionAux* collisionAux [[buffer(20)]],
     uint id [[thread_position_in_grid]]
 ) {
@@ -473,6 +497,17 @@ kernel void springBoneCollideSpheres(
     float3 newPos = collideWithSphereFiltered(prevForSweep, oldPos, boneRadius, syntheticBoneRadius,
                                               boneMask, sweptGroupMask,
                                               sphereColliders, globalParams.numSpheres);
+    if ((collisionAux[id].flags & springSpanContact) != 0u) {
+        uint parent = boneParams[id].parentIndex;
+        bool anchored = boneParams[parent].parentIndex == 0xFFFFFFFFu;
+        for (uint i = 0; i < globalParams.numSpheres; ++i) {
+            SphereCollider c = sphereColliders[i];
+            if (c.inside != 0u || (c.groupMask & boneMask) == 0u) continue;
+            float radius = (c.groupMask & sweptGroupMask) != 0u ? syntheticBoneRadius : boneRadius;
+            resolveSpringSpan(newPos, parentPosCurr[parent], anchored, c.center, c.center,
+                              c.radius + radius, c.responseScale);
+        }
+    }
     bonePosCurr[id] = newPos;
     float3 prevPos = bonePosPrev[id];
     applyVelocityCorrection(prevPos, newPos, oldPos);
@@ -507,6 +542,17 @@ kernel void springBoneCollideCapsules(
                                                aux.ringLeft, aux.ringRight, globalParams.numBones,
                                                parentPosCurr,
                                                capsuleColliders, globalParams.numCapsules);
+    if ((collisionAux[id].flags & springSpanContact) != 0u) {
+        uint parent = boneParams[id].parentIndex;
+        bool anchored = boneParams[parent].parentIndex == 0xFFFFFFFFu;
+        for (uint i = 0; i < globalParams.numCapsules; ++i) {
+            CapsuleCollider c = capsuleColliders[i];
+            if (c.inside != 0u || (c.groupMask & boneMask) == 0u) continue;
+            float radius = (c.groupMask & sweptGroupMask) != 0u ? syntheticBoneRadius : boneRadius;
+            resolveSpringSpan(newPos, parentPosCurr[parent], anchored, c.p0, c.p1,
+                              c.radius + radius, c.responseScale);
+        }
+    }
     bonePosCurr[id] = newPos;
     float3 prevPos = bonePosPrev[id];
     applyVelocityCorrection(prevPos, newPos, oldPos);

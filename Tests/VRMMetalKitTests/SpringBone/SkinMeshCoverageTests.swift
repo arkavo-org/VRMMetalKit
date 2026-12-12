@@ -92,12 +92,12 @@ extension SkinMeshCoverageTests {
         var sampledChains: Set<String> = []
     }
 
-    @MainActor private func measure(_ fixture: String, pose: StressPose) async throws -> Contacts {
+    @MainActor private func measure(_ fixture: String, pose: StressPose, segments: Bool = false) async throws -> Contacts {
         guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("No Metal device") }
         let path = getTestModelPath(fixture)
         try requireFixture(path, hint: fixture)
         let model = try await VRMModel.load(from: URL(fileURLWithPath: path), device: device,
-            options: VRMLoadingOptions(augmentSpringBoneColliders: true))
+            options: VRMLoadingOptions(enableSpringBoneSegmentCollision: segments, augmentSpringBoneColliders: true))
 
         var config = RendererConfig()
         config.sampleCount = 1
@@ -168,6 +168,15 @@ extension SkinMeshCoverageTests {
             XCTAssertNil(contacts.worstPerChain["Skirt"], "Skirt contact in \(pose)")
             let hairDepth = contacts.worstPerChain["Hair", default: 0]
             XCTAssertLessThan(hairDepth, 0.012, "Hair contact in \(pose)")
+        }
+    }
+
+    @MainActor func testSegmentContactsKeepHairAndSkirtWithinTolerance() async throws {
+        for pose in [StressPose.armsCrossed, .armsAtSides] {
+            let contacts = try await measure("AvatarSample_M_1.0.vrm", pose: pose, segments: true)
+            XCTAssertTrue(contacts.sampledChains.isSuperset(of: ["Hair", "Skirt"]))
+            XCTAssertNil(contacts.worstPerChain["Skirt"], "Skirt contact in \(pose)")
+            XCTAssertNil(contacts.worstPerChain["Hair"], "Hair contact in \(pose)")
         }
     }
 }

@@ -320,6 +320,9 @@ public struct VRMLoadingOptions: Sendable {
     /// positions differ from pre-#309 versions on affected models.
     public let augmentSpringBoneColliders: Bool
 
+    /// Test the spans between host spring joints against outside spheres and capsules.
+    public let enableSpringBoneSegmentCollision: Bool
+
     /// Memory and structural quotas enforced during model loading.
     public let limits: VRMLoaderLimits
 
@@ -350,6 +353,7 @@ public struct VRMLoadingOptions: Sendable {
     ///     boundaries (default: true). Primitive decodes throw
     ///     `CancellationError` regardless of this flag.
     ///   - optimizations: Performance optimizations to apply (default: .default).
+    ///   - enableSpringBoneSegmentCollision: Add discrete contacts along host spring segments (default: false).
     ///   - augmentSpringBoneColliders: Synthesize bone-derived colliders additive to authored ones (default: true).
     ///   - limits: Configurable memory and structural quotas enforced during load (default: `.default`).
     ///   - preloadedTextures: Optional in-memory texture overrides keyed by glTF texture index (default: empty).
@@ -360,6 +364,7 @@ public struct VRMLoadingOptions: Sendable {
         progressUpdateInterval: TimeInterval = 0.1,
         enableCancellation: Bool = true,
         optimizations: VRMLoadingOptimization = .default,
+        enableSpringBoneSegmentCollision: Bool = false,
         augmentSpringBoneColliders: Bool = true,
         limits: VRMLoaderLimits = .default,
         preloadedTextures: [Int: VRMPreloadedTexture] = [:],
@@ -370,6 +375,7 @@ public struct VRMLoadingOptions: Sendable {
         self.progressUpdateInterval = progressUpdateInterval
         self.enableCancellation = enableCancellation
         self.optimizations = optimizations
+        self.enableSpringBoneSegmentCollision = enableSpringBoneSegmentCollision
         self.augmentSpringBoneColliders = augmentSpringBoneColliders
         self.limits = limits
         self.preloadedTextures = preloadedTextures
