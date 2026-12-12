@@ -70,6 +70,40 @@ public struct VRMSurfaceHit: Sendable, Equatable {
     public internal(set) var source: VRMSurfaceSourceMap.Entry?
 }
 
+/// A spring chain that moves a picked surface.
+public struct VRMSurfaceSpring: Sendable, Equatable {
+    /// Index into `VRMSpringBone.springs`.
+    public let spring: Int
+    public let name: String?
+    /// The chain's nodes from root to tip.
+    public let joints: [Int]
+    public let jointNames: [String]
+    /// Share of the hit's skin influence on the chain's joints.
+    public let weight: Float
+}
+
+extension VRMModel {
+    /// The spring chains whose joints influence `hit`, largest share first.
+    ///
+    /// Empty for attachments, and for a hit taken before the node list changed.
+    public func springs(moving hit: VRMSurfaceHit) -> [VRMSurfaceSpring] {
+        guard hit.attachment == nil, hit.frame.model == ObjectIdentifier(self) else { return [] }
+        return withLock {
+            guard hit.frame.revision.topology == topologyRevision else { return [] }
+            let influences = Dictionary(hit.influences.map { ($0.node, $0.weight) }, uniquingKeysWith: +)
+            return (springBone?.springs ?? []).enumerated().compactMap { index, spring -> VRMSurfaceSpring? in
+                let joints = spring.joints.map(\.node)
+                let weight = Set(joints).reduce(Float(0)) { $0 + (influences[$1] ?? 0) }
+                guard weight > 0 else { return nil }
+                return VRMSurfaceSpring(
+                    spring: index, name: spring.name, joints: joints,
+                    jointNames: joints.map { nodes[safe: $0]?.name ?? "node \($0)" }, weight: weight)
+            }
+            .sorted { ($0.weight, $1.spring) > ($1.weight, $0.spring) }
+        }
+    }
+}
+
 /// A host-supplied sidecar that maps drawn triangles back to whatever authored them.
 ///
 /// VRMMetalKit only stores and returns the host's identifiers.
@@ -119,6 +153,7 @@ public enum VRMBlendedSelectionPolicy: Sendable, Equatable {
 public enum VRMEditorViewportError: Error, Equatable {
     case unsupportedDevice(String)
     case allocationFailed(String)
+    case unsupportedCapture(String)
 }
 
 extension VRMEditorViewportError: LocalizedError {
@@ -139,6 +174,14 @@ extension VRMEditorViewportError: LocalizedError {
             Metal could not create: \(what)
 
             Suggestion: Reduce the viewport size or release other Metal resources.
+            """
+        case .unsupportedCapture(let reason):
+            return """
+            ❌ Frame capture cannot be set up
+
+            \(reason)
+
+            Suggestion: Use a size of at least 1x1 and an 8-bit RGBA or BGRA colour format in RendererConfig.colorPixelFormat.
             """
         }
     }

@@ -144,7 +144,16 @@ public final class VRMFrameCapture {
 
     /// - Parameter config: The configuration of the renderers that will be captured; pixel
     ///   format and sample count are taken from it.
+    /// - Throws: ``VRMEditorViewportError/unsupportedCapture(_:)`` unless the colour format is
+    ///   8-bit RGBA or BGRA.
     public init(device: MTLDevice, width: Int, height: Int, config: RendererConfig) throws {
+        guard width > 0, height > 0 else {
+            throw VRMEditorViewportError.unsupportedCapture("The requested size is \(width)x\(height).")
+        }
+        guard [.rgba8Unorm, .rgba8Unorm_srgb, .bgra8Unorm, .bgra8Unorm_srgb].contains(config.colorPixelFormat) else {
+            throw VRMEditorViewportError.unsupportedCapture(
+                "The renderer draws to pixel format \(config.colorPixelFormat.rawValue), which does not store four 8-bit channels.")
+        }
         guard let queue = MetalQueueFactory.makeCommandQueue(device: device) else {
             throw VRMEditorViewportError.allocationFailed("capture command queue")
         }

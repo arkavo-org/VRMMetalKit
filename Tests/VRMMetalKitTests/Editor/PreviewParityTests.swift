@@ -81,6 +81,15 @@ final class PreviewParityTests: XCTestCase {
         }
     }
 
+    func testCaptureRejectsTargetsItCannotRead() {
+        var config = RendererConfig()
+        config.colorPixelFormat = .rgba16Float
+        XCTAssertThrowsError(try VRMFrameCapture(device: device, width: 8, height: 8, config: config))
+        config.colorPixelFormat = .bgra8Unorm
+        XCTAssertThrowsError(try VRMFrameCapture(device: device, width: 0, height: 8, config: config))
+        XCTAssertNoThrow(try VRMFrameCapture(device: device, width: 8, height: 8, config: config))
+    }
+
     func testDirectPreviewMatchesTheReloadedFile() async throws {
         let avatar = try ParityAvatar()
         for (samples, format) in [(1, MTLPixelFormat.bgra8Unorm), (4, .bgra8Unorm), (4, .bgra8Unorm_srgb)] {

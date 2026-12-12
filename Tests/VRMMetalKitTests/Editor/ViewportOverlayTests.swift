@@ -32,8 +32,10 @@ final class ViewportOverlayTests: XCTestCase {
     private func draw(_ viewport: VRMEditorViewport, _ renderer: VRMRenderer) throws -> [UInt8] {
         let target = try EditorRenderTarget(device: device, size: size)
         let commandBuffer = try XCTUnwrap(queue.makeCommandBuffer())
+        let pass = target.passDescriptor
+        pass.depthAttachment.clearDepth = renderer.useReverseZ ? 0 : 1
         viewport.draw([renderer], to: target.color, depth: target.depth,
-                      commandBuffer: commandBuffer, renderPassDescriptor: target.passDescriptor)
+                      commandBuffer: commandBuffer, renderPassDescriptor: pass)
         commandBuffer.commit()
         commandBuffer.waitUntilCompleted()
         XCTAssertNil(commandBuffer.error)
@@ -116,6 +118,36 @@ final class ViewportOverlayTests: XCTestCase {
         XCTAssertEqual(EditorFixture.pixel(outlined, 71, 40), [255, 255, 255, 255])
         XCTAssertEqual(EditorFixture.pixel(outlined, 64, 30), [255, 255, 255, 255])
         XCTAssertEqual(EditorFixture.pixel(outlined, 80, 40), EditorFixture.pixel(plain, 80, 40))
+    }
+
+    /// A UV or weight map shows the surface that is visible, not parts behind others.
+    func testFillsAreHiddenBehindNearerSurfaces() throws {
+        for reverseZ in [false, true] {
+            let model = try EditorFixture.makeAvatar(device: device, spring: false)
+            let renderer = EditorFixture.makeRenderer(model, device: device)
+            if reverseZ {
+                renderer.useReverseZ = true
+                var projection = renderer.projectionMatrix
+                // z' = w - z flips near and far.
+                for column in 0..<4 { projection[column].z = projection[column].w - projection[column].z }
+                renderer.projectionMatrix = projection
+            }
+            let viewport = try VRMEditorViewport(device: device, colorPixelFormat: .rgba8Unorm)
+            let plain = try draw(viewport, renderer)
+            viewport.overlay.selection = VRMSurfaceSelection(
+                model: model, node: EditorFixture.NodeIndex.bodyMesh, mesh: EditorFixture.bodyMesh, primitive: 0)
+            viewport.overlay.options = .uvs
+            let body = try draw(viewport, renderer)
+            XCTAssertNotEqual(EditorFixture.pixel(body, 45, 60), EditorFixture.pixel(plain, 45, 60), "reverse Z \(reverseZ)")
+            XCTAssertEqual(EditorFixture.pixel(body, 64, 40), EditorFixture.pixel(plain, 64, 40), "hair is in front, reverse Z \(reverseZ)")
+            viewport.overlay.selection = hairSelection(model)
+            let hair = try draw(viewport, renderer)
+            for y in 33...50 {
+                for x in 59...69 {
+                    XCTAssertNotEqual(EditorFixture.pixel(hair, x, y), EditorFixture.pixel(plain, x, y), "\(x),\(y) reverse Z \(reverseZ)")
+                }
+            }
+        }
     }
 
     func testEveryGeometryLayerDrawsWhereItsDataIs() throws {

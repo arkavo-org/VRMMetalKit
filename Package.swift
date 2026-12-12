@@ -125,6 +125,10 @@ let package = Package(
             dependencies: ["VRMMetalKit"]
         ),
         .executableTarget(
+            name: "VRMEditorReview",
+            dependencies: ["VRMMetalKit"]
+        ),
+        .executableTarget(
             name: "GLTFRender",
             dependencies: ["GLTFMetalKit"]
         ),

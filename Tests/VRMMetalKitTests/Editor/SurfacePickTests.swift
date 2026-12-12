@@ -121,6 +121,19 @@ final class SurfacePickTests: XCTestCase {
         XCTAssertNil(viewport.latestHit)
     }
 
+    func testHitNamesTheSpringThatMovesIt() throws {
+        let model = try EditorFixture.makeAvatar(device: device)
+        let renderer = EditorFixture.makeRenderer(model, device: device)
+        let hair = try XCTUnwrap(try pick([renderer], at: pixel(0, 1.3)))
+        let springs = model.springs(moving: hair)
+        XCTAssertEqual(springs.map(\.name), ["Hair"])
+        XCTAssertEqual(springs[0].jointNames, ["Hair_0", "Hair_1", "Hair_2"])
+        XCTAssertEqual(springs[0].weight, 1, accuracy: 1e-5)
+        XCTAssertEqual(model.springs(moving: try XCTUnwrap(try pick([renderer], at: pixel(0, 0.6)))), [])
+        try model.edit { $0.markTopologyModified() }
+        XCTAssertEqual(model.springs(moving: hair), [], "a hit from before a topology change is stale")
+    }
+
     func testOverlappingLayersReturnTheNearest() throws {
         let (_, renderer) = try makeStill()
         XCTAssertEqual(try pick([renderer], at: pixel(0.05, 1.35))?.materialName, "Hair")

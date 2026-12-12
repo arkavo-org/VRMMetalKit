@@ -177,7 +177,8 @@ struct VRMReplayPipelines {
             }
             descriptor.depthAttachmentPixelFormat = depthFormat
             return try VRMPipelineCache.shared.getPipelineState(
-                device: device, descriptor: descriptor, key: "editor|\(fragment)|\(vertex)")
+                device: device, descriptor: descriptor,
+                key: "editor|\(fragment)|\(vertex)|\(colorFormats.map(\.rawValue))|\(depthFormat.rawValue)")
         }
         surface = try pipeline(vertex: "mtoon_vertex", skinned: false)
         skinnedSurface = try pipeline(vertex: "skinned_mtoon_vertex", skinned: true)

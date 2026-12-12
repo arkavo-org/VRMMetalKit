@@ -53,8 +53,10 @@ public struct VRMInspectionOptions: OptionSet, Sendable {
     /// Deformed vertex normals of the selected primitive.
     public static let normals = VRMInspectionOptions(rawValue: 1 << 1)
     /// Selected primitive coloured by `TEXCOORD_0` (red = U, green = V, per glTF, fractional part).
+    /// Surfaces in front of it hide it.
     public static let uvs = VRMInspectionOptions(rawValue: 1 << 2)
     /// Selected primitive coloured by its weight on ``VRMViewportOverlay/weightNode``, blue 0 to red 1.
+    /// Surfaces in front of it hide it.
     public static let weights = VRMInspectionOptions(rawValue: 1 << 3)
     /// X/Y/Z axes of every joint of the selected primitive's skin, or of the humanoid bones
     /// when nothing is selected.
@@ -73,6 +75,7 @@ public struct VRMInspectionOptions: OptionSet, Sendable {
     static let geometry: VRMInspectionOptions = [
         .normals, .uvs, .weights, .boneAxes, .pivots, .morphDeltas, .colliders, .springPaths, .floor,
     ]
+    static let fills: VRMInspectionOptions = [.uvs, .weights]
 }
 
 /// World-space lines and triangles, metres.
@@ -300,19 +303,27 @@ public final class VRMViewportOverlay {
 
     private let device: MTLDevice
     private let maskPipelines: VRMReplayPipelines
+    private let depthPipelines: VRMReplayPipelines
     private let outlinePipeline: MTLRenderPipelineState
     private let segmentPipeline: MTLRenderPipelineState
     private let trianglePipeline: MTLRenderPipelineState
     private let noDepth: MTLDepthStencilState
+    private let fillDepth: (forward: MTLDepthStencilState, reverse: MTLDepthStencilState)
     private var mask: MTLTexture?
+    private var depth: MTLTexture?
 
     public init(device: MTLDevice, colorPixelFormat: MTLPixelFormat) throws {
         self.device = device
         maskPipelines = try VRMReplayPipelines(
             device: device, fragment: "editor_mask_fragment", colorFormats: [.r8Unorm], depthFormat: .invalid)
+        depthPipelines = try VRMReplayPipelines(
+            device: device, fragment: "editor_mask_fragment", colorFormats: [], depthFormat: .depth32Float)
         let library = try VRMPipelineCache.shared.getLibrary(device: device)
-        func pipeline(_ vertex: String, _ fragment: String) throws -> MTLRenderPipelineState {
+        func pipeline(
+            _ vertex: String, _ fragment: String, depthFormat: MTLPixelFormat = .invalid
+        ) throws -> MTLRenderPipelineState {
             let descriptor = MTLRenderPipelineDescriptor()
+            descriptor.depthAttachmentPixelFormat = depthFormat
             descriptor.label = "\(fragment) + \(vertex)"
             descriptor.vertexFunction = library.makeFunction(name: vertex)
             descriptor.fragmentFunction = library.makeFunction(name: fragment)
@@ -325,21 +336,25 @@ public final class VRMViewportOverlay {
             color.destinationAlphaBlendFactor = .oneMinusSourceAlpha
             return try VRMPipelineCache.shared.getPipelineState(
                 device: device, descriptor: descriptor,
-                key: "editor|\(fragment)|\(vertex)|\(colorPixelFormat.rawValue)")
+                key: "editor|\(fragment)|\(vertex)|\(colorPixelFormat.rawValue)|\(depthFormat.rawValue)")
         }
         outlinePipeline = try pipeline("editor_fullscreen_vertex", "editor_selection_fragment")
         segmentPipeline = try pipeline("editor_segment_vertex", "editor_color_fragment")
-        trianglePipeline = try pipeline("editor_triangle_vertex", "editor_color_fragment")
-        let depth = MTLDepthStencilDescriptor()
-        depth.depthCompareFunction = .always
-        depth.isDepthWriteEnabled = false
-        guard let state = device.makeDepthStencilState(descriptor: depth) else {
-            throw VRMEditorViewportError.allocationFailed("overlay depth state")
+        trianglePipeline = try pipeline("editor_triangle_vertex", "editor_color_fragment", depthFormat: .depth32Float)
+        func depthState(_ compare: MTLCompareFunction, write: Bool) throws -> MTLDepthStencilState {
+            let descriptor = MTLDepthStencilDescriptor()
+            descriptor.depthCompareFunction = compare
+            descriptor.isDepthWriteEnabled = write
+            guard let state = device.makeDepthStencilState(descriptor: descriptor) else {
+                throw VRMEditorViewportError.allocationFailed("overlay depth state")
+            }
+            return state
         }
-        noDepth = state
+        noDepth = try depthState(.always, write: false)
+        fillDepth = (try depthState(.lessEqual, write: true), try depthState(.greaterEqual, write: true))
     }
 
-    var needsDrawRecords: Bool { options.contains(.selectionOutline) && selection != nil }
+    var needsDrawRecords: Bool { selection != nil && !options.isDisjoint(with: [.selectionOutline, .fills]) }
     var isActive: Bool { needsDrawRecords || !options.isDisjoint(with: .geometry) }
 
     /// World-space geometry for the enabled layers of `renderer`'s current pose.
@@ -497,6 +512,17 @@ public final class VRMViewportOverlay {
             }
         }
 
+        var geometries: [(geometry: VRMOverlayGeometry, frame: VRMDrawnFrame)] = []
+        for renderer in renderers where !options.isDisjoint(with: .geometry) {
+            let geometry = makeGeometry(for: renderer)
+            guard !geometry.isEmpty, let frame = renderer.lastDrawnFrame else { continue }
+            geometries.append((geometry, frame))
+            if !geometry.triangles.isEmpty {
+                try encodeFill(geometry, frame: frame, reverseZ: renderer.useReverseZ, draws: draws,
+                               over: color, commandBuffer: commandBuffer)
+            }
+        }
+
         let pass = MTLRenderPassDescriptor()
         pass.colorAttachments[0].texture = color
         pass.colorAttachments[0].loadAction = .load
@@ -506,28 +532,17 @@ public final class VRMViewportOverlay {
         }
         defer { encoder.endEncoding() }
         encoder.label = "VRM Editor Overlay"
-        for renderer in renderers where !options.isDisjoint(with: .geometry) {
-            let geometry = makeGeometry(for: renderer)
-            guard !geometry.isEmpty, let frame = renderer.lastDrawnFrame else { continue }
+        for (geometry, frame) in geometries where !geometry.segments.isEmpty {
+            guard let buffer = geometry.segments.withUnsafeBytes({
+                device.makeBuffer(bytes: $0.baseAddress!, length: $0.count, options: .storageModeShared)
+            }) else { throw VRMEditorViewportError.allocationFailed("overlay lines") }
             var uniforms = OverlayUniforms(
                 viewProjection: frame.viewProjection,
                 viewport: [Float(color.width), Float(color.height), 0, 0])
             encoder.setVertexBytes(&uniforms, length: MemoryLayout<OverlayUniforms>.stride, index: 0)
-            if !geometry.triangles.isEmpty, let buffer = geometry.triangles.withUnsafeBytes({
-                device.makeBuffer(bytes: $0.baseAddress!, length: $0.count, options: .storageModeShared)
-            }) {
-                encoder.setRenderPipelineState(trianglePipeline)
-                encoder.setVertexBuffer(buffer, offset: 0, index: 1)
-                encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: geometry.triangles.count)
-            }
-            if !geometry.segments.isEmpty, let buffer = geometry.segments.withUnsafeBytes({
-                device.makeBuffer(bytes: $0.baseAddress!, length: $0.count, options: .storageModeShared)
-            }) {
-                encoder.setRenderPipelineState(segmentPipeline)
-                encoder.setVertexBuffer(buffer, offset: 0, index: 1)
-                encoder.drawPrimitives(
-                    type: .triangle, vertexStart: 0, vertexCount: 6, instanceCount: geometry.segments.count)
-            }
+            encoder.setRenderPipelineState(segmentPipeline)
+            encoder.setVertexBuffer(buffer, offset: 0, index: 1)
+            encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6, instanceCount: geometry.segments.count)
         }
         if outline, let mask {
             encoder.setRenderPipelineState(outlinePipeline)
@@ -536,6 +551,70 @@ public final class VRMViewportOverlay {
             encoder.setFragmentBytes(&uniforms, length: MemoryLayout<OutlineUniforms>.stride, index: 0)
             encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
         }
+    }
+
+    /// Paints `geometry`'s triangles where they are the nearest surface of the drawn frame.
+    /// The frame's own depth may be memoryless or multisampled, so its draws are replayed
+    /// into a depth buffer first.
+    private func encodeFill(
+        _ geometry: VRMOverlayGeometry, frame: VRMDrawnFrame, reverseZ: Bool, draws: [VRMDrawRecorder.Draw],
+        over color: MTLTexture, commandBuffer: MTLCommandBuffer
+    ) throws {
+        if depth?.width != color.width || depth?.height != color.height {
+            let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+                pixelFormat: .depth32Float, width: color.width, height: color.height, mipmapped: false)
+            descriptor.usage = .renderTarget
+            descriptor.storageMode = .private
+            depth = device.makeTexture(descriptor: descriptor)
+            depth?.label = "VRM Overlay Depth"
+        }
+        let depthPass = MTLRenderPassDescriptor()
+        depthPass.depthAttachment.texture = depth
+        depthPass.depthAttachment.loadAction = .clear
+        depthPass.depthAttachment.storeAction = .store
+        depthPass.depthAttachment.clearDepth = reverseZ ? 0 : 1
+        guard let vertices = geometry.triangles.withUnsafeBytes({
+            device.makeBuffer(bytes: $0.baseAddress!, length: $0.count, options: .storageModeShared)
+        }), depth != nil, let replay = commandBuffer.makeRenderCommandEncoder(descriptor: depthPass) else {
+            throw VRMEditorViewportError.allocationFailed("overlay depth (\(color.width)x\(color.height))")
+        }
+        replay.label = "VRM Overlay Depth"
+        var constants = EditorDrawConstants()
+        constants.minimumAlpha = 0.5
+        for draw in draws { depthPipelines.encode(draw, constants: constants, into: replay) }
+        replay.endEncoding()
+
+        let pass = MTLRenderPassDescriptor()
+        pass.colorAttachments[0].texture = color
+        pass.colorAttachments[0].loadAction = .load
+        pass.colorAttachments[0].storeAction = .store
+        pass.depthAttachment.texture = depth
+        pass.depthAttachment.loadAction = .load
+        pass.depthAttachment.storeAction = .dontCare
+        guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: pass) else {
+            throw VRMEditorViewportError.allocationFailed("overlay fill encoder")
+        }
+        encoder.label = "VRM Overlay Fill"
+        var uniforms = OverlayUniforms(
+            viewProjection: frame.viewProjection,
+            viewport: [Float(color.width), Float(color.height),
+                       Self.depthOffset(frame, at: geometry.triangles[0].position, metres: 0.001), 0])
+        encoder.setVertexBytes(&uniforms, length: MemoryLayout<OverlayUniforms>.stride, index: 0)
+        encoder.setVertexBuffer(vertices, offset: 0, index: 1)
+        encoder.setRenderPipelineState(trianglePipeline)
+        encoder.setDepthStencilState(reverseZ ? fillDepth.reverse : fillDepth.forward)
+        encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: geometry.triangles.count)
+        encoder.endEncoding()
+    }
+
+    /// Change in normalised depth when the world point `position` moves `metres` toward the viewer.
+    /// It keeps a fill in front of the surface it lies on.
+    private static func depthOffset(_ frame: VRMDrawnFrame, at position: SIMD4<Float>, metres: Float) -> Float {
+        let view = frame.viewMatrix * SIMD4(position.x, position.y, position.z, 1)
+        let here = frame.projectionMatrix * view, nearer = frame.projectionMatrix * (view + [0, 0, metres, 0])
+        guard abs(here.w) > 1e-6, abs(nearer.w) > 1e-6 else { return 0 }
+        let offset = nearer.z / nearer.w - here.z / here.w
+        return offset.isFinite ? offset : 0
     }
 
     private func encodeMask(
