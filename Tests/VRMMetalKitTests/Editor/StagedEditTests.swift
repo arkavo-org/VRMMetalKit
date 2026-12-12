@@ -373,6 +373,49 @@ final class StagedEditTests: XCTestCase {
             pending.last?.waitUntilCompleted()
         }
     }
+
+    @MainActor
+    func testMarkedSpringMutationKeepsSolverSettingsAndMotion() throws {
+        @MainActor func swinging() throws -> (VRMModel, VRMRenderer) {
+            let model = try EditorFixture.makeAvatar(device: device)
+            model.springBoneGlobalParams?.gravity = [0.5, -3, 0]
+            let renderer = EditorFixture.makeRenderer(model, device: device)
+            for _ in 0..<30 { _ = try EditorFixture.render(renderer, device: device) }
+            model.nodes[EditorFixture.NodeIndex.head].rotation = simd_quatf(angle: 0.9, axis: [0, 0, 1])
+            model.updateNodeTransforms()
+            for _ in 0..<3 { _ = try EditorFixture.render(renderer, device: device) }
+            return (model, renderer)
+        }
+        let (edited, editedRenderer) = try swinging()
+        let (control, controlRenderer) = try swinging()
+        let before = control.nodes[EditorFixture.NodeIndex.hair2].worldPosition
+
+        try edited.editAtomically { editor in
+            editor.model.springBone?.springs[0].joints[0].dragForce += 0.01
+            editor.markPhysicsModified()
+        }
+        XCTAssertNotNil(edited.springBoneBuffers)
+        XCTAssertEqual(edited.springBoneGlobalParams?.gravity, [0.5, -3, 0])
+
+        _ = try EditorFixture.render(editedRenderer, device: device)
+        _ = try EditorFixture.render(controlRenderer, device: device)
+        let expected = control.nodes[EditorFixture.NodeIndex.hair2].worldPosition
+        XCTAssertGreaterThan(simd_distance(expected, before), 0.01, "the strand is in motion")
+        XCTAssertLessThan(simd_distance(edited.nodes[EditorFixture.NodeIndex.hair2].worldPosition, expected), 0.002)
+        XCTAssertEqual(edited.springBoneGlobalParams?.gravity, [0.5, -3, 0])
+    }
+
+    func testRemovingTheSpringsReleasesTheirBuffers() throws {
+        let model = try EditorFixture.makeAvatar(device: device)
+        XCTAssertNotNil(model.springBoneBuffers)
+        try model.editAtomically { editor in
+            editor.model.springBone = nil
+            editor.markPhysicsModified()
+        }
+        XCTAssertNil(model.springBone)
+        XCTAssertNil(model.springBoneBuffers)
+        XCTAssertNil(model.springBoneGlobalParams)
+    }
 }
 
 /// Colour and depth targets with CPU readback.

@@ -123,16 +123,22 @@ public final class VRMModel: VRMSceneContent, @unchecked Sendable {
     ) {
         let before = springBoneRevisionsLocked
         if let (newSpringBone, newBuffers, newParams) = replacement {
-            let previousParams = springBoneGlobalParams
             springBone = newSpringBone
-            springBoneBuffers = newBuffers
-            springBoneGlobalParams = newParams.map { params in
-                guard var kept = previousParams else { return params }
-                kept.numBones = params.numBones
-                kept.numSpheres = params.numSpheres
-                kept.numCapsules = params.numCapsules
-                kept.numPlanes = params.numPlanes
-                return kept
+            if newSpringBone == nil {
+                springBoneBuffers = nil
+                springBoneGlobalParams = nil
+            } else {
+                // A staging copy has no solver state unless the edit built some. The next
+                // rebuild needs the live state to carry motion over.
+                springBoneBuffers = newBuffers ?? springBoneBuffers
+                if let newParams {
+                    var kept = springBoneGlobalParams ?? newParams
+                    kept.numBones = newParams.numBones
+                    kept.numSpheres = newParams.numSpheres
+                    kept.numCapsules = newParams.numCapsules
+                    kept.numPlanes = newParams.numPlanes
+                    springBoneGlobalParams = kept
+                }
             }
         }
         springBoneRevisionsLocked = editor.physicsDirty
