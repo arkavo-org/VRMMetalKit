@@ -322,6 +322,51 @@ final class PreviewSessionTests: XCTestCase {
         XCTAssertEqual(session.hostRevision(of: try XCTUnwrap(session.renderer.lastDrawnFrame)), 3)
     }
 
+    /// A change made on another thread while a replacement goes on screen is in the new model.
+    func testChangeMadeDuringTheSwapIsNotLost() async throws {
+        let session = try makeSession()
+        for round in 0..<40 {
+            let base = UInt64(round * 2 + 2)
+            try await session.submit(revision: base, build: build(rows: round % 2 == 0 ? 6 : 2))
+            let red = Float(round + 1) / 64
+            let started = expectation(description: "thread running"), finished = expectation(description: "updated")
+            let outcome = UncheckedBox(value: NSMutableArray())
+            Thread.detachNewThread {
+                started.fulfill()
+                let result = try? session.update(revision: base + 1) { editor in
+                    editor.mutateMaterial(at: EditorFixture.hairMaterial) { $0.baseColorFactor = [red, 0, 0, 1] }
+                }
+                outcome.value.add(result == .patched)
+                finished.fulfill()
+            }
+            await fulfillment(of: [started], timeout: 10)
+            session.prepareFrame()
+            await fulfillment(of: [finished], timeout: 10)
+            try draw(session)
+            XCTAssertEqual(outcome.value.firstObject as? Bool, true)
+            XCTAssertEqual(session.model.materials[EditorFixture.hairMaterial].baseColorFactor.x, red, "round \(round)")
+            XCTAssertEqual(session.hostRevision(of: try XCTUnwrap(session.renderer.lastDrawnFrame)), base + 1, "round \(round)")
+        }
+    }
+
+    /// The solver leaves buffers alone that were made for a different set of joints.
+    func testWarmupIgnoresBuffersItHasNotPrepared() throws {
+        let session = try makeSession()
+        try draw(session)
+        let model = session.model
+        try model.edit { editor in
+            var springBone = try XCTUnwrap(editor.model.springBone)
+            springBone.springs[0].joints.removeLast()
+            try editor.replaceSpringBone(springBone, augmentColliders: false)
+        }
+        let directions = try XCTUnwrap(model.springBoneBuffers?.bindDirections)
+        let before = Data(bytes: directions.contents(), count: directions.length)
+        session.renderer.warmupPhysics(steps: 1)
+        XCTAssertEqual(Data(bytes: directions.contents(), count: directions.length), before)
+        try draw(session)
+        XCTAssertTrue(model.nodes[EditorFixture.NodeIndex.hair1].worldPosition.x.isFinite)
+    }
+
     func testComparisonSeesEveryKindOfMaterialAndSpringField() throws {
         let reference = try EditorFixture.makeAvatar(device: device)
         let hair = EditorFixture.hairMaterial

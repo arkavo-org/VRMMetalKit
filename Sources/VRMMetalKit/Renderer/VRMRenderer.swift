@@ -878,10 +878,14 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
         springBoneComputeSystem?.warmupPhysics(model: model, steps: steps)
     }
 
-    /// Uploads spring edits the solver has not seen. Drawing does this by itself.
-    func synchronizeSpringBoneData() {
+    /// Uploads spring edits the solver has not seen, then runs ``warmupPhysics(steps:)``,
+    /// with no edit from another thread in between.
+    func settleSpringBones(steps: Int) {
         guard let model else { return }
-        model.withLock { synchronizeSpringBoneDataLocked(model) }
+        model.withLock {
+            synchronizeSpringBoneDataLocked(model)
+            springBoneComputeSystem?.warmupPhysics(model: model, steps: steps)
+        }
     }
 
     private func synchronizeSpringBoneDataLocked(_ model: VRMModel) {

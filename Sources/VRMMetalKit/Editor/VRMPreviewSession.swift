@@ -242,18 +242,23 @@ public final class VRMPreviewSession: @unchecked Sendable {
     /// viewport's selection. The renderer's camera and lights are untouched. Spring strands
     /// restart settled in the carried pose.
     ///
+    /// While another thread is inside ``update(revision:_:)`` or finishing a
+    /// ``submit(revision:build:)``, the replacement waits for the next frame.
+    ///
     /// - Returns: `true` when the model on screen changed. An animation player keeps
     ///   working; pass it ``model`` from now on.
     @discardableResult
     public func prepareFrame() -> Bool {
         let (waiting, settles) = stateLock.withLock {
-            defer { (replacement, rigMoved) = (nil, false) }
-            return (replacement, rigMoved)
+            defer { rigMoved = false }
+            return (replacement != nil, rigMoved)
         }
-        guard let next = waiting else {
-            if settles { settleStrands() }
-            return false
-        }
+        if settles, renderer.enableSpringBone { renderer.settleSpringBones(steps: replacementWarmupSteps) }
+        // A change being applied right now may be meant for the waiting model, so the swap
+        // leaves it to the next frame instead of making this one wait.
+        guard waiting, stagingLock.try() else { return false }
+        defer { stagingLock.unlock() }
+        guard let next = stateLock.withLock({ replacement }) else { return false }
         let old = model
         let pose = CarriedPose(old)
         let expressions = renderer.expressionController?.assignedWeights
@@ -267,22 +272,18 @@ public final class VRMPreviewSession: @unchecked Sendable {
             renderer.lookAtController?.enabled = gaze.0
             renderer.lookAtController?.target = gaze.1
         }
-        renderer.warmupPhysics(steps: replacementWarmupSteps)
+        renderer.settleSpringBones(steps: replacementWarmupSteps)
         if let selection = viewport?.overlay.selection, selection.model == ObjectIdentifier(old) {
             viewport?.overlay.selection = Self.carry(selection, from: old, to: next.model)
         }
         stateLock.withLock {
             liveModel = next.model
+            replacement = nil
+            rigMoved = false
             counts.replaced += 1
             remember(next.model, next.model.revision, next.revision)
         }
         return true
-    }
-
-    private func settleStrands() {
-        guard renderer.enableSpringBone, model.springBone != nil else { return }
-        renderer.synchronizeSpringBoneData()
-        renderer.warmupPhysics(steps: replacementWarmupSteps)
     }
 
     /// The primitive in `new` drawn by a node and mesh of the same names with the same

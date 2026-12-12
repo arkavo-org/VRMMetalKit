@@ -4057,7 +4057,9 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
 
         guard let buffers = model.springBoneBuffers,
               var globalParams = model.springBoneGlobalParams,
-              buffers.numBones > 0 else {
+              buffers.numBones > 0,
+              // An edit can install buffers for other joints before the next rebuild fills them.
+              buffers.numBones == cpuRestLengths.count else {
             return
         }
 

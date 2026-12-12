@@ -240,7 +240,7 @@ public final class VRMSimulationReview {
         // One zero-length step lets the renderer pick up pending spring edits before settling.
         simulate(step: 0)
         motion.pose(0).apply(to: model, expressions: renderer.expressionController)
-        renderer.warmupPhysics(steps: warmupSteps)
+        renderer.settleSpringBones(steps: warmupSteps)
         simulate(step: 0)
         renderer.uvAnimationTime = 0
         frame = 0
