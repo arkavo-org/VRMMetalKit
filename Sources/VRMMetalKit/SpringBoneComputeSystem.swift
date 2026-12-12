@@ -4096,6 +4096,19 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
             }
         }
 
+        // The seed, the stiffness target and the next frame's interpolation all start from
+        // these captures, which otherwise still describe the pose before this one.
+        // Directions are captured with the strands unbent, so they settle at rest.
+        for chain in layout.chains {
+            for case let node? in chain.jointNodes {
+                node.rotation = node.initialRotation
+                node.updateLocalMatrix()
+            }
+            if let root = chain.jointNodes.first ?? nil { root.updateWorldTransform() }
+        }
+        captureTargetTransforms(model: model)
+        interpolateWorldBindDirections(t: 1, buffers: buffers, substepIndex: 0)
+
         // Step 2: Reset physics state to current animated positions (zeros velocity)
         resetPhysicsState(model: model, buffers: buffers, animatedPositions: animatedPositions)
 
@@ -4124,6 +4137,12 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
         if steps > 0 {
             let warmupDeltaTime: TimeInterval = 1.0 / 60.0  // Simulate at 60fps
             updateAnimatedPositions(model: model, buffers: buffers, substepIndex: 0)
+            // A still pose has no root velocity; the slot still holds the last frame's roots.
+            if let current = animatedRootPositionsBuffer, let previous = animatedRootPositionsPrevBuffer {
+                previous.contents().copyMemory(
+                    from: current.contents(),
+                    byteCount: MemoryLayout<SIMD3<Float>>.stride * rootBoneIndices.count)
+            }
 
             var params = globalParams
             params.windPhase += Float(warmupDeltaTime)
@@ -4207,6 +4226,10 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
 
         // Reset time accumulator
         timeAccumulator = 0
+        // The next frame measures root velocity from the slot warmup wrote, not from the
+        // last substep of the frame before it.
+        lastUsedFrameBufferSlot = 0
+        lastFrameSubstepCount = 1
 
         vrmLog("[SpringBone] Physics warmup complete (\(steps) steps)")
     }
