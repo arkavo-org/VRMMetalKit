@@ -4492,6 +4492,7 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
                         reusedOffset: item.frameColorMatOffset
                     )
                 }
+                bindOutlineWidthVertexTexture(encoder: encoder, material: drawMaterial, model: model)
                 encoderStateCache.setFragmentBuffer(encoder, uniformsBuffer, offset: uniformOffset, index: 1)
 
                 encoder.drawPrimitives(
@@ -5365,8 +5366,10 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
     ) {
         guard let drawRecorder else { return }
         var bindings = encoderStateCache.snapshot()
-        // The prepass already laid down this surface's depth; a replay has not.
-        if let state = bindings.depthStencilState, state === opaqueEqualDepthState {
+        // The prepass already laid down this surface's depth; a replay has not. Metal shares one
+        // object between equal states, so a blend or outline draw can carry this one too.
+        if item.effectiveAlphaMode == .opaque, item.faceCategory == nil, !pass.isOutline,
+           let state = bindings.depthStencilState, state === opaqueEqualDepthState {
             bindings.depthStencilState = opaqueDepthState
         }
         drawRecorder.append(VRMDrawRecorder.Draw(

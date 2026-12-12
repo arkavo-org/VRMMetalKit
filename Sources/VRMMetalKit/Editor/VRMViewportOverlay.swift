@@ -204,6 +204,9 @@ public struct VRMDeformedSurface: Sendable {
               let positionBuffer = primitive.vertexBuffer, positionBuffer.storageMode != .private,
               let attributeBuffer = primitive.attributeBuffer, attributeBuffer.storageMode != .private else { return nil }
         let count = primitive.vertexCount
+        guard count >= 0, count <= positionBuffer.length / MemoryLayout<VRMPositionVertex>.stride,
+              count <= attributeBuffer.length / MemoryLayout<VRMAttributeVertex>.stride,
+              primitive.indexBuffer?.storageMode != .private else { return nil }
         let basePositions = positionBuffer.contents().bindMemory(to: VRMPositionVertex.self, capacity: count)
         let attributes = attributeBuffer.contents().bindMemory(to: VRMAttributeVertex.self, capacity: count)
 
@@ -297,7 +300,8 @@ public final class VRMViewportOverlay {
     }
 
     private struct OverlayUniforms {
-        var viewProjection: float4x4
+        var view: float4x4
+        var projection: float4x4
         var viewport: SIMD4<Float>
     }
 
@@ -309,8 +313,6 @@ public final class VRMViewportOverlay {
     private let trianglePipeline: MTLRenderPipelineState
     private let noDepth: MTLDepthStencilState
     private let fillDepth: (forward: MTLDepthStencilState, reverse: MTLDepthStencilState)
-    private var mask: MTLTexture?
-    private var depth: MTLTexture?
 
     public init(device: MTLDevice, colorPixelFormat: MTLPixelFormat) throws {
         self.device = device
@@ -499,7 +501,7 @@ public final class VRMViewportOverlay {
         over color: MTLTexture,
         commandBuffer: MTLCommandBuffer
     ) throws {
-        var outline = false
+        var mask: MTLTexture?
         if let selection, options.contains(.selectionOutline) {
             let selected = draws.filter {
                 !$0.pass.isOutline && $0.attachment == nil && $0.node.index == selection.node
@@ -507,8 +509,7 @@ public final class VRMViewportOverlay {
                     && $0.renderer.model.map(ObjectIdentifier.init) == selection.model
             }
             if !selected.isEmpty {
-                try encodeMask(selected, width: color.width, height: color.height, commandBuffer: commandBuffer)
-                outline = true
+                mask = try encodeMask(selected, width: color.width, height: color.height, commandBuffer: commandBuffer)
             }
         }
 
@@ -537,14 +538,14 @@ public final class VRMViewportOverlay {
                 device.makeBuffer(bytes: $0.baseAddress!, length: $0.count, options: .storageModeShared)
             }) else { throw VRMEditorViewportError.allocationFailed("overlay lines") }
             var uniforms = OverlayUniforms(
-                viewProjection: frame.viewProjection,
+                view: frame.viewMatrix, projection: frame.projectionMatrix,
                 viewport: [Float(color.width), Float(color.height), 0, 0])
             encoder.setVertexBytes(&uniforms, length: MemoryLayout<OverlayUniforms>.stride, index: 0)
             encoder.setRenderPipelineState(segmentPipeline)
             encoder.setVertexBuffer(buffer, offset: 0, index: 1)
             encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6, instanceCount: geometry.segments.count)
         }
-        if outline, let mask {
+        if let mask {
             encoder.setRenderPipelineState(outlinePipeline)
             encoder.setFragmentTexture(mask, index: 0)
             var uniforms = OutlineUniforms(color: outlineColor, width: outlineWidth)
@@ -560,14 +561,12 @@ public final class VRMViewportOverlay {
         _ geometry: VRMOverlayGeometry, frame: VRMDrawnFrame, reverseZ: Bool, draws: [VRMDrawRecorder.Draw],
         over color: MTLTexture, commandBuffer: MTLCommandBuffer
     ) throws {
-        if depth?.width != color.width || depth?.height != color.height {
-            let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-                pixelFormat: .depth32Float, width: color.width, height: color.height, mipmapped: false)
-            descriptor.usage = .renderTarget
-            descriptor.storageMode = .private
-            depth = device.makeTexture(descriptor: descriptor)
-            depth?.label = "VRM Overlay Depth"
-        }
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .depth32Float, width: color.width, height: color.height, mipmapped: false)
+        descriptor.usage = .renderTarget
+        descriptor.storageMode = .private
+        let depth = device.makeTexture(descriptor: descriptor)
+        depth?.label = "VRM Overlay Depth"
         let depthPass = MTLRenderPassDescriptor()
         depthPass.depthAttachment.texture = depth
         depthPass.depthAttachment.loadAction = .clear
@@ -596,9 +595,8 @@ public final class VRMViewportOverlay {
         }
         encoder.label = "VRM Overlay Fill"
         var uniforms = OverlayUniforms(
-            viewProjection: frame.viewProjection,
-            viewport: [Float(color.width), Float(color.height),
-                       Self.depthOffset(frame, at: geometry.triangles[0].position, metres: 0.001), 0])
+            view: frame.viewMatrix, projection: frame.projectionMatrix,
+            viewport: [Float(color.width), Float(color.height), 0.001, 0])
         encoder.setVertexBytes(&uniforms, length: MemoryLayout<OverlayUniforms>.stride, index: 0)
         encoder.setVertexBuffer(vertices, offset: 0, index: 1)
         encoder.setRenderPipelineState(trianglePipeline)
@@ -607,32 +605,20 @@ public final class VRMViewportOverlay {
         encoder.endEncoding()
     }
 
-    /// Change in normalised depth when the world point `position` moves `metres` toward the viewer.
-    /// It keeps a fill in front of the surface it lies on.
-    private static func depthOffset(_ frame: VRMDrawnFrame, at position: SIMD4<Float>, metres: Float) -> Float {
-        let view = frame.viewMatrix * SIMD4(position.x, position.y, position.z, 1)
-        let here = frame.projectionMatrix * view, nearer = frame.projectionMatrix * (view + [0, 0, metres, 0])
-        guard abs(here.w) > 1e-6, abs(nearer.w) > 1e-6 else { return 0 }
-        let offset = nearer.z / nearer.w - here.z / here.w
-        return offset.isFinite ? offset : 0
-    }
-
     private func encodeMask(
         _ draws: [VRMDrawRecorder.Draw], width: Int, height: Int, commandBuffer: MTLCommandBuffer
-    ) throws {
-        if mask?.width != width || mask?.height != height {
-            let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-                pixelFormat: .r8Unorm, width: width, height: height, mipmapped: false)
-            descriptor.usage = [.renderTarget, .shaderRead]
-            descriptor.storageMode = .private
-            mask = device.makeTexture(descriptor: descriptor)
-            mask?.label = "VRM Selection Mask"
-        }
+    ) throws -> MTLTexture {
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .r8Unorm, width: width, height: height, mipmapped: false)
+        descriptor.usage = [.renderTarget, .shaderRead]
+        descriptor.storageMode = .private
+        let mask = device.makeTexture(descriptor: descriptor)
+        mask?.label = "VRM Selection Mask"
         let pass = MTLRenderPassDescriptor()
         pass.colorAttachments[0].texture = mask
         pass.colorAttachments[0].loadAction = .clear
         pass.colorAttachments[0].storeAction = .store
-        guard mask != nil, let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: pass) else {
+        guard let mask, let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: pass) else {
             throw VRMEditorViewportError.allocationFailed("selection mask (\(width)x\(height))")
         }
         encoder.label = "VRM Selection Mask"
@@ -642,5 +628,6 @@ public final class VRMViewportOverlay {
             maskPipelines.encode(draw, constants: constants, depthState: noDepth, into: encoder)
         }
         encoder.endEncoding()
+        return mask
     }
 }

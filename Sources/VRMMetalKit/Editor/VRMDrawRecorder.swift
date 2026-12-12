@@ -92,26 +92,30 @@ final class VRMDrawRecorder {
 
         /// Vertex indices of `triangle`, or `nil` when the primitive has no such triangle.
         func vertices(ofTriangle triangle: Int) -> SIMD3<UInt32>? {
+            guard triangle >= 0, triangle <= (Int(UInt32.max) - 2) else { return nil }
             let first: Int
             switch type {
             case .triangle: first = triangle * 3
             case .triangleStrip: first = triangle
             default: return nil
             }
-            guard triangle >= 0 else { return nil }
+            let odd = type == .triangleStrip && !triangle.isMultiple(of: 2)
+            let second = first + (odd ? 2 : 1), third = first + (odd ? 1 : 2)
             guard let indices else {
-                return first + 2 < vertexCount
-                    ? SIMD3(UInt32(first), UInt32(first + 1), UInt32(first + 2)) : nil
+                guard first + 2 < vertexCount, first + 2 <= Int(UInt32.max) else { return nil }
+                return SIMD3(UInt32(first), UInt32(second), UInt32(third))
             }
-            guard first + 2 < indexCount else { return nil }
+            let stride = indexType == .uint16 ? 2 : 4
+            guard indices.storageMode != .private, indexOffset >= 0, indexOffset <= indices.length,
+                  first + 2 < indexCount, first + 2 < (indices.length - indexOffset) / stride else { return nil }
             let base = indices.contents().advanced(by: indexOffset)
             func index(_ position: Int) -> UInt32 {
                 indexType == .uint16
-                    ? UInt32(base.load(fromByteOffset: position * 2, as: UInt16.self))
-                    : base.load(fromByteOffset: position * 4, as: UInt32.self)
+                    ? UInt32(base.loadUnaligned(fromByteOffset: position * 2, as: UInt16.self))
+                    : base.loadUnaligned(fromByteOffset: position * 4, as: UInt32.self)
             }
-            let result = SIMD3(index(first), index(first + 1), index(first + 2))
-            return result.max() < UInt32(vertexCount) ? result : nil
+            let result = SIMD3(index(first), index(second), index(third))
+            return Int(result.max()) < vertexCount ? result : nil
         }
     }
 
@@ -132,11 +136,27 @@ final class VRMDrawRecorder {
         let morphFlag: UInt32
         let rigidUniforms: Uniforms?
         let bindings: EncoderBindings
+
+        var writesDepth: Bool {
+            guard let state = bindings.depthStencilState else { return false }
+            return state === renderer.opaqueDepthState || state === renderer.faceDepthState
+                || state === renderer.blendZWriteDepthState
+        }
     }
 
     private(set) var draws: [Draw] = []
 
-    func append(_ draw: Draw) { draws.append(draw) }
+    var sourceMap: ((VRMModel) -> VRMSurfaceSourceMap?)?
+    private(set) var maps: [ObjectIdentifier: VRMSurfaceSourceMap] = [:]
+    private var recorded = Set<ObjectIdentifier>()
+
+    func append(_ draw: Draw) {
+        // The renderer holds the model lock here, so the map belongs to this revision.
+        if let sourceMap, let model = draw.renderer.model, recorded.insert(ObjectIdentifier(model)).inserted {
+            maps[ObjectIdentifier(model)] = sourceMap(model)
+        }
+        draws.append(draw)
+    }
 }
 
 /// Mirrors `EditorDrawConstants` in EditorShaders.metal.
@@ -144,13 +164,15 @@ struct EditorDrawConstants {
     var drawID: UInt32 = 0
     var alphaMode: UInt32 = 0
     var isOutline: UInt32 = 0
-    var frontmostPolicy: UInt32 = 0
+    var texel: UInt32 = 0
     var minimumAlpha: Float = 0
-    var padding: (Float, Float, Float) = (0, 0, 0)
+    var capacity: UInt32 = 0
 }
 
 /// Pipelines that run one editor fragment function behind each beauty vertex function.
 struct VRMReplayPipelines {
+    private let white: MTLTexture
+    private let sampler: MTLSamplerState
     private let surface: MTLRenderPipelineState
     private let skinnedSurface: MTLRenderPipelineState
     private let outline: MTLRenderPipelineState
@@ -162,6 +184,17 @@ struct VRMReplayPipelines {
         colorFormats: [MTLPixelFormat],
         depthFormat: MTLPixelFormat
     ) throws {
+        let texture = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .rgba8Unorm, width: 1, height: 1, mipmapped: false)
+        texture.storageMode = .shared
+        guard let white = device.makeTexture(descriptor: texture),
+              let sampler = device.makeSamplerState(descriptor: MTLSamplerDescriptor()) else {
+            throw VRMEditorViewportError.allocationFailed("replay fallback texture and sampler")
+        }
+        var pixel = UInt32.max
+        white.replace(region: MTLRegionMake2D(0, 0, 1, 1), mipmapLevel: 0, withBytes: &pixel, bytesPerRow: 4)
+        self.white = white
+        self.sampler = sampler
         let library = try VRMPipelineCache.shared.getLibrary(device: device)
         let constants = MToonFunctionConstantKey.fallback.makeFunctionConstantValues()
         func pipeline(vertex: String, skinned: Bool) throws -> MTLRenderPipelineState {
@@ -218,19 +251,18 @@ struct VRMReplayPipelines {
         }
         var morphFlag = draw.morphFlag
         encoder.setVertexBytes(&morphFlag, length: MemoryLayout<UInt32>.size, index: ResourceIndices.hasMorphedPositionsFlag)
-        encoder.setVertexTexture(draw.bindings.vertexTextures.0, index: 0)
-        encoder.setVertexTexture(draw.bindings.vertexTextures.1, index: 1)
-        encoder.setVertexSamplerState(draw.bindings.vertexSampler, index: 0)
+        encoder.setVertexTexture(draw.bindings.vertexTextures.0 ?? white, index: 0)
+        encoder.setVertexTexture(draw.bindings.vertexTextures.1 ?? white, index: 1)
+        encoder.setVertexSamplerState(draw.bindings.vertexSampler ?? sampler, index: 0)
 
         encoder.setFragmentBuffer(material.buffer, offset: material.offset, index: 8)
         var constants = constants
         constants.alphaMode = draw.alphaMode.uniformRawValue
         constants.isOutline = draw.pass.isOutline ? 1 : 0
         encoder.setFragmentBytes(&constants, length: MemoryLayout<EditorDrawConstants>.stride, index: 9)
-        let fallback = draw.bindings.vertexTextures.0
-        encoder.setFragmentTexture(draw.bindings.baseColorTexture ?? fallback, index: 0)
-        encoder.setFragmentTexture(draw.bindings.uvAnimationMaskTexture ?? fallback, index: 7)
-        encoder.setFragmentSamplerState(draw.bindings.fragmentSampler ?? draw.bindings.vertexSampler, index: 0)
+        encoder.setFragmentTexture(draw.bindings.baseColorTexture ?? white, index: 0)
+        encoder.setFragmentTexture(draw.bindings.uvAnimationMaskTexture ?? white, index: 7)
+        encoder.setFragmentSamplerState(draw.bindings.fragmentSampler ?? sampler, index: 0)
 
         guard let indices = draw.geometry.indices else {
             encoder.drawPrimitives(type: draw.geometry.type, vertexStart: 0, vertexCount: draw.geometry.vertexCount)

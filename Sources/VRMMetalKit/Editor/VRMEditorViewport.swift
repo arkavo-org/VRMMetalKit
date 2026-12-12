@@ -33,7 +33,12 @@ public final class VRMEditorViewport: @unchecked Sendable {
     /// Inspection layers. Set from the thread that calls ``draw(_:to:depth:commandBuffer:renderPassDescriptor:)``.
     public let overlay: VRMViewportOverlay
     /// How queries choose among stacked translucent layers.
-    public var blendedSelectionPolicy: VRMBlendedSelectionPolicy = .dominantContribution
+    public var blendedSelectionPolicy: VRMBlendedSelectionPolicy {
+        get { lock.withLock { policy } }
+        set { lock.withLock { policy = newValue } }
+    }
+
+    private var policy: VRMBlendedSelectionPolicy = .dominantContribution
 
     private struct Request {
         let id: UInt64
@@ -83,6 +88,13 @@ public final class VRMEditorViewport: @unchecked Sendable {
         }
     }
 
+    func sourceMap(for model: VRMModel) -> VRMSurfaceSourceMap? {
+        lock.withLock {
+            guard let entry = sourceMaps[ObjectIdentifier(model)], entry.model === model else { return nil }
+            return entry.map
+        }
+    }
+
     var sourceMapCount: Int { lock.withLock { sourceMaps.count } }
 
     /// Asks for the surface under `pixel` (origin top-left, in drawable pixels) in the next
@@ -111,11 +123,12 @@ public final class VRMEditorViewport: @unchecked Sendable {
         commandBuffer: MTLCommandBuffer,
         renderPassDescriptor: MTLRenderPassDescriptor
     ) {
-        let (request, maps) = lock.withLock { () -> (Request?, [ObjectIdentifier: VRMSurfaceSourceMap]) in
+        let request = lock.withLock {
             defer { pending = nil }
-            return (pending, pending == nil ? [:] : sourceMaps.compactMapValues { $0.model == nil ? nil : $0.map })
+            return pending
         }
         let recorder = request != nil || overlay.needsDrawRecords ? VRMDrawRecorder() : nil
+        if request != nil { recorder?.sourceMap = sourceMap(for:) }
         for renderer in renderers { renderer.drawRecorder = recorder }
         defer { for renderer in renderers { renderer.drawRecorder = nil } }
         if renderers.count == 1 {
@@ -128,7 +141,7 @@ public final class VRMEditorViewport: @unchecked Sendable {
         }
 
         if let request {
-            answer(request, renderers: renderers, draws: recorder?.draws ?? [], maps: maps,
+            answer(request, renderers: renderers, draws: recorder?.draws ?? [], maps: recorder?.maps ?? [:],
                    size: [color.width, color.height], commandBuffer: commandBuffer)
         }
         if overlay.isActive {
@@ -169,7 +182,7 @@ public final class VRMEditorViewport: @unchecked Sendable {
             at: request.pixel, viewport: size, draws: draws, frames: frames,
             reverseZ: renderers.contains(where: \.useReverseZ), policy: blendedSelectionPolicy,
             commandBuffer: commandBuffer, completion: finish) else {
-            finish(nil)
+            commandBuffer.addCompletedHandler { _ in finish(nil) }
             return
         }
     }

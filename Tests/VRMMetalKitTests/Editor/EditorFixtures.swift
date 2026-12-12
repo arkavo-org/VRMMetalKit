@@ -37,10 +37,12 @@ enum EditorFixture {
         return device
     }
 
-    /// Skips where the GPU cannot pick, such as the iOS simulator's.
+    /// Skips where the GPU cannot pick.
     @MainActor
     static func viewport(device: MTLDevice) throws -> VRMEditorViewport {
-        guard device.supportsShaderBarycentricCoordinates else { throw XCTSkip("No barycentric coordinates") }
+        #if !targetEnvironment(simulator)
+        guard VRMSurfacePicker.isSupported(device) else { throw XCTSkip("No barycentric coordinates") }
+        #endif
         return try VRMEditorViewport(device: device, colorPixelFormat: .rgba8Unorm)
     }
 

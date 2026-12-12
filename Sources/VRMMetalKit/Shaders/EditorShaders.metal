@@ -65,11 +65,9 @@ struct EditorDrawConstants {
  uint drawID;          // 1-based; 0 means no surface
  uint alphaMode;       // 0 opaque, 1 mask, 2 blend
  uint isOutline;
- uint frontmostPolicy; // 0 = largest visible contribution, 1 = frontmost above minimumAlpha
+ uint texel;
  float minimumAlpha;
- float padding0;
- float padding1;
- float padding2;
+ uint capacity;
 };
 
 // Coverage of this fragment in the beauty image, or -1 when the beauty pass discards it.
@@ -89,44 +87,48 @@ static inline float editorCoverage(
 
 // MARK: - Picking
 
-struct PickTargets {
- uint4 surface [[color(0)]];   // x = drawID | front-facing bit 31, y = primitive, zw = barycentric yz bits
- float4 position [[color(1)]]; // xyz = world position, w = share of the final pixel this layer contributes
+struct PickRecord {
+ uint4 surface;   // drawID | front-facing bit, primitive, barycentric yz bits
+ float4 position; // world position and coverage
+ float depth;
 };
 
-// Source-over gives a layer drawn with coverage `a` the share a, and scales every layer
-// under it by (1 - a). Scaling preserves their order, so keeping the largest share seen so
-// far, scaled as each later layer lands, ends on the layer that contributes most.
-fragment PickTargets editor_pick_fragment(
+fragment void editor_pick_depth(
     VertexOut in [[stage_in]],
-    bool isFrontFace [[front_facing]],
-    uint primitiveID [[primitive_id]],
-    float3 barycentrics [[barycentric_coord]],
-    uint4 winner [[color(0)]],
-    float4 winnerPosition [[color(1)]],
     constant MToonMaterial& material [[buffer(8)]],
     constant EditorDrawConstants& draw [[buffer(9)]],
     texture2d<half> baseColorTexture [[texture(0)]],
     texture2d<half> uvAnimationMaskTexture [[texture(7)]],
     sampler textureSampler [[sampler(0)]]
 ) {
- PickTargets out;
- out.surface = winner;
- out.position = winnerPosition;
-
- float coverage = editorCoverage(in.texCoord, draw, material, baseColorTexture, uvAnimationMaskTexture, textureSampler);
- if (coverage < 0.0) { discard_fragment(); return out; }
-
- out.position.w *= 1.0 - coverage;
- bool wins = draw.frontmostPolicy != 0u
-     ? coverage >= draw.minimumAlpha
-     : (coverage > 0.0 && coverage >= out.position.w);
- if (wins) {
-     out.surface = uint4(draw.drawID | (isFrontFace ? 0x80000000u : 0u), primitiveID,
-                         as_type<uint>(barycentrics.y), as_type<uint>(barycentrics.z));
-     out.position = float4(in.worldPosition, coverage);
+ if (editorCoverage(in.texCoord, draw, material, baseColorTexture, uvAnimationMaskTexture, textureSampler) < 0.0) {
+     discard_fragment();
  }
- return out;
+}
+
+[[early_fragment_tests]]
+fragment void editor_pick_fragment(
+    VertexOut in [[stage_in]],
+    bool isFrontFace [[front_facing]],
+    uint primitiveID [[primitive_id]],
+    float3 barycentrics [[barycentric_coord]],
+    device atomic_uint& count [[buffer(10)]],
+    device PickRecord* records [[buffer(11)]],
+    constant MToonMaterial& material [[buffer(8)]],
+    constant EditorDrawConstants& draw [[buffer(9)]],
+    texture2d<half> baseColorTexture [[texture(0)]],
+    texture2d<half> uvAnimationMaskTexture [[texture(7)]],
+    sampler textureSampler [[sampler(0)]]
+) {
+ // Sample the whole quad before selecting a lane so implicit derivatives are valid.
+ float coverage = editorCoverage(in.texCoord, draw, material, baseColorTexture, uvAnimationMaskTexture, textureSampler);
+ if (coverage < 0.0 || uint(in.position.y) * 2u + uint(in.position.x) != draw.texel) { return; }
+ uint index = atomic_fetch_add_explicit(&count, 1u, memory_order_relaxed);
+ if (index >= draw.capacity) { return; }
+ records[index].surface = uint4(draw.drawID | (isFrontFace ? 0x80000000u : 0u), primitiveID,
+                                as_type<uint>(barycentrics.y), as_type<uint>(barycentrics.z));
+ records[index].position = float4(in.worldPosition, coverage);
+ records[index].depth = in.position.z;
 }
 
 // MARK: - Selection outline
@@ -190,8 +192,9 @@ fragment float4 editor_selection_fragment(
 
 // Mirrors `EditorOverlayUniforms` in VRMViewportOverlay.swift.
 struct EditorOverlayUniforms {
- float4x4 viewProjection;
- float4 viewport;   // xy = size in pixels, z = clip-space depth offset toward the viewer, w = unused
+ float4x4 view;
+ float4x4 projection;
+ float4 viewport;   // xy = size in pixels, z = metres toward the viewer
 };
 
 // Mirrors `VRMOverlayGeometry.Segment`.
@@ -220,8 +223,8 @@ vertex EditorColorOut editor_segment_vertex(
 ) {
  constexpr float minimumW = 1e-3;
  EditorSegment segment = segments[instanceID];
- float4 a = uniforms.viewProjection * float4(segment.start.xyz, 1.0);
- float4 b = uniforms.viewProjection * float4(segment.end.xyz, 1.0);
+ float4 a = uniforms.projection * uniforms.view * float4(segment.start.xyz, 1.0);
+ float4 b = uniforms.projection * uniforms.view * float4(segment.end.xyz, 1.0);
  EditorColorOut out;
  out.color = segment.color;
  if (a.w < minimumW && b.w < minimumW) {
@@ -242,7 +245,6 @@ vertex EditorColorOut editor_segment_vertex(
  float halfWidth = segment.start.w * 0.5;
  float2 offset = normal * (positive ? halfWidth : -halfWidth) + direction * (atEnd ? halfWidth : -halfWidth);
  clip.xy += offset * 2.0 / uniforms.viewport.xy * clip.w;
- clip.z += uniforms.viewport.z * clip.w;
  out.position = clip;
  return out;
 }
@@ -253,8 +255,9 @@ vertex EditorColorOut editor_triangle_vertex(
     device const EditorColoredVertex* vertices [[buffer(1)]]
 ) {
  EditorColorOut out;
- out.position = uniforms.viewProjection * float4(vertices[vertexID].position.xyz, 1.0);
- out.position.z += uniforms.viewport.z * out.position.w;
+ float4 view = uniforms.view * float4(vertices[vertexID].position.xyz, 1.0);
+ view.z += uniforms.viewport.z;
+ out.position = uniforms.projection * view;
  out.color = vertices[vertexID].color;
  return out;
 }

@@ -165,7 +165,7 @@ extension VRMEditorViewportError: LocalizedError {
 
             GPU '\(name)' has no barycentric-coordinate support (Apple GPU family 7 or later is required).
 
-            Suggestion: Run the editor viewport on an Apple Silicon Mac or an A14-class or newer device, not in a simulator.
+            Suggestion: Run the editor viewport on an Apple Silicon Mac or an A14-class or newer device.
             """
         case .allocationFailed(let what):
             return """
@@ -195,37 +195,45 @@ extension VRMEditorViewportError: LocalizedError {
 /// read back when that buffer completes; nothing waits on the GPU. With MSAA, the surface at
 /// the pixel centre is returned.
 final class VRMSurfacePicker {
-    private static let surfaceStride = MemoryLayout<SIMD4<UInt32>>.stride
-    private static let resultLength = surfaceStride * 4 + MemoryLayout<SIMD4<Float>>.stride * 4
+    static let capacity = 4096
+
+    private struct Record {
+        let surface: SIMD4<UInt32>
+        let position: SIMD4<Float>
+        let depth: Float
+
+        var drawID: UInt32 { surface.x & 0x7FFF_FFFF }
+    }
 
     private let device: MTLDevice
     private let pipelines: VRMReplayPipelines
-    private let surface: MTLTexture
-    private let position: MTLTexture
-    private let depth: MTLTexture
+    private let maskDepth: VRMReplayPipelines
+    private let equal: MTLDepthStencilState
+
+    static func isSupported(_ device: MTLDevice) -> Bool {
+        #if targetEnvironment(simulator)
+        return true
+        #else
+        return device.supportsShaderBarycentricCoordinates
+        #endif
+    }
 
     init(device: MTLDevice) throws {
-        guard device.supportsShaderBarycentricCoordinates else {
+        guard Self.isSupported(device) else {
             throw VRMEditorViewportError.unsupportedDevice(device.name)
         }
         self.device = device
         pipelines = try VRMReplayPipelines(
-            device: device, fragment: "editor_pick_fragment",
-            colorFormats: [.rgba32Uint, .rgba32Float], depthFormat: .depth32Float)
-        func target(_ format: MTLPixelFormat, _ label: String) throws -> MTLTexture {
-            let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-                pixelFormat: format, width: 2, height: 2, mipmapped: false)
-            descriptor.usage = .renderTarget
-            descriptor.storageMode = .private
-            guard let texture = device.makeTexture(descriptor: descriptor) else {
-                throw VRMEditorViewportError.allocationFailed("\(label) (2x2)")
-            }
-            texture.label = label
-            return texture
+            device: device, fragment: "editor_pick_fragment", colorFormats: [], depthFormat: .depth32Float)
+        maskDepth = try VRMReplayPipelines(
+            device: device, fragment: "editor_pick_depth", colorFormats: [], depthFormat: .depth32Float)
+        let descriptor = MTLDepthStencilDescriptor()
+        descriptor.depthCompareFunction = .equal
+        descriptor.isDepthWriteEnabled = false
+        guard let equal = device.makeDepthStencilState(descriptor: descriptor) else {
+            throw VRMEditorViewportError.allocationFailed("pick depth comparison")
         }
-        surface = try target(.rgba32Uint, "VRM Pick Surface")
-        position = try target(.rgba32Float, "VRM Pick Position")
-        depth = try target(.depth32Float, "VRM Pick Depth")
+        self.equal = equal
     }
 
     /// Encodes the query and calls `completion` once from the command buffer's completion
@@ -241,54 +249,53 @@ final class VRMSurfacePicker {
         commandBuffer: MTLCommandBuffer,
         completion: @escaping @Sendable (VRMSurfaceHit?) -> Void
     ) -> Bool {
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .depth32Float, width: 2, height: 2, mipmapped: false)
+        descriptor.usage = .renderTarget
+        descriptor.storageMode = .private
+        guard let depth = device.makeTexture(descriptor: descriptor),
+              let count = device.makeBuffer(length: MemoryLayout<UInt32>.stride, options: .storageModeShared),
+              let records = device.makeBuffer(length: Self.capacity * MemoryLayout<Record>.stride,
+                                              options: .storageModeShared) else { return false }
+        depth.label = "VRM Pick Depth"
+        count.contents().storeBytes(of: UInt32(0), as: UInt32.self)
         let pass = MTLRenderPassDescriptor()
-        pass.colorAttachments[0].texture = surface
-        pass.colorAttachments[0].loadAction = .clear
-        pass.colorAttachments[0].storeAction = .store
-        pass.colorAttachments[1].texture = position
-        pass.colorAttachments[1].loadAction = .clear
-        pass.colorAttachments[1].storeAction = .store
-        pass.colorAttachments[1].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
         pass.depthAttachment.texture = depth
         pass.depthAttachment.loadAction = .clear
         pass.depthAttachment.storeAction = .dontCare
         pass.depthAttachment.clearDepth = reverseZ ? 0 : 1
 
-        guard let result = device.makeBuffer(length: Self.resultLength, options: .storageModeShared),
-              let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: pass) else { return false }
+        guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: pass) else { return false }
         encoder.label = "VRM Pick"
         let quad = SIMD2(pixel.x & ~1, pixel.y & ~1)
         encoder.setViewport(MTLViewport(
             originX: Double(-quad.x), originY: Double(-quad.y),
             width: Double(viewport.x), height: Double(viewport.y), znear: 0, zfar: 1))
 
+        encoder.setFragmentBuffer(count, offset: 0, index: 10)
+        encoder.setFragmentBuffer(records, offset: 0, index: 11)
         var constants = EditorDrawConstants()
-        if case .frontmost(let minimumAlpha) = policy {
-            constants.frontmostPolicy = 1
-            constants.minimumAlpha = max(minimumAlpha, 1e-4)
-        }
+        constants.texel = UInt32((pixel.y & 1) * 2 + (pixel.x & 1))
+        constants.capacity = UInt32(Self.capacity)
         for (index, draw) in draws.enumerated() {
             constants.drawID = UInt32(index + 1)
-            pipelines.encode(draw, constants: constants, into: encoder)
+            // A surviving cutout covers all earlier layers, including any lost in this prepass.
+            let masked = !draw.pass.isOutline && draw.alphaMode == .mask && draw.writesDepth
+            if masked { maskDepth.encode(draw, constants: constants, into: encoder) }
+            pipelines.encode(draw, constants: constants, depthState: masked ? equal : nil, into: encoder)
         }
         encoder.endEncoding()
 
-        guard let blit = commandBuffer.makeBlitCommandEncoder() else { return false }
-        blit.label = "VRM Pick Readback"
-        let size = MTLSize(width: 2, height: 2, depth: 1)
-        blit.copy(from: surface, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(), sourceSize: size,
-                  to: result, destinationOffset: 0, destinationBytesPerRow: Self.surfaceStride * 2,
-                  destinationBytesPerImage: Self.surfaceStride * 4)
-        blit.copy(from: position, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(), sourceSize: size,
-                  to: result, destinationOffset: Self.surfaceStride * 4, destinationBytesPerRow: Self.surfaceStride * 2,
-                  destinationBytesPerImage: Self.surfaceStride * 4)
-        blit.endEncoding()
-
         let candidates = draws.map { Candidate($0, frame: frames[ObjectIdentifier($0.renderer)]) }
-        let texel = (pixel.y & 1) * 2 + (pixel.x & 1)
-        let query = Query(result: result, texel: texel, pixel: pixel, candidates: candidates)
-        commandBuffer.addCompletedHandler { _ in completion(query.resolve()) }
+        let query = Query(count: count, records: records, policy: policy, pixel: pixel, candidates: candidates)
+        commandBuffer.addCompletedHandler { buffer in
+            completion(Self.result(for: buffer.status, resolve: query.resolve))
+        }
         return true
+    }
+
+    static func result(for status: MTLCommandBufferStatus, resolve: () -> VRMSurfaceHit?) -> VRMSurfaceHit? {
+        status == .completed ? resolve() : nil
     }
 
     /// What resolving needs from a draw, copied while the model is locked so nothing live is
@@ -304,6 +311,8 @@ final class VRMSurfacePicker {
         let materialName: String
         let attachment: String?
         let isOutline: Bool
+        let writesDepth: Bool
+        let strictMask: Bool
         let geometry: VRMDrawRecorder.Geometry
         let joints: [(index: Int, name: String?)]
 
@@ -318,23 +327,53 @@ final class VRMSurfacePicker {
             materialName = draw.materialName
             attachment = draw.attachment.map { $0.name ?? "attachment" }
             isOutline = draw.pass.isOutline
+            writesDepth = draw.writesDepth
+            strictMask = draw.alphaMode == .mask && !draw.pass.isOutline && writesDepth
+                && draw.bindings.depthStencilState === draw.renderer.opaqueDepthState
             geometry = draw.geometry
             joints = draw.skin?.joints.map { ($0.index, $0.name) } ?? []
         }
     }
 
     private struct Query: @unchecked Sendable {
-        let result: MTLBuffer
-        let texel: Int
+        let count: MTLBuffer
+        let records: MTLBuffer
+        let policy: VRMBlendedSelectionPolicy
         let pixel: SIMD2<Int>
         let candidates: [Candidate]
 
         func resolve() -> VRMSurfaceHit? {
-            let surface = result.contents().load(
-                fromByteOffset: texel * surfaceStride, as: SIMD4<UInt32>.self)
-            let position = result.contents().load(
-                fromByteOffset: surfaceStride * 4 + texel * surfaceStride, as: SIMD4<Float>.self)
-            let drawID = Int(surface.x & 0x7FFF_FFFF)
+            let length = Int(count.contents().load(as: UInt32.self))
+            guard length <= capacity else {
+                vrmLog("[VRMSurfacePicker] \(length) layers exceed the limit of \(capacity) at \(pixel)")
+                return nil
+            }
+            guard length > 0 else { return nil }
+            let layers = UnsafeBufferPointer(
+                start: records.contents().bindMemory(to: Record.self, capacity: length), count: length)
+            var depth: Float?
+            var winner: Record?
+            var contribution: Float = 0
+            for layer in layers.sorted(by: { ($0.drawID, $0.surface.y) < ($1.drawID, $1.surface.y) }) {
+                guard let draw = candidates[safe: Int(layer.drawID) - 1] else { return nil }
+                // The equal replay also sees coplanar fragments rejected by a strict prepass.
+                if draw.strictMask, layer.depth == depth { continue }
+                if draw.writesDepth { depth = layer.depth }
+                let coverage = layer.position.w
+                // Source-over attenuates every earlier share by the same factor.
+                contribution *= 1 - coverage
+                switch policy {
+                case .dominantContribution:
+                    guard coverage > 0, coverage >= contribution else { continue }
+                case .frontmost(let minimumAlpha):
+                    guard coverage >= max(minimumAlpha, 1e-4) else { continue }
+                }
+                winner = layer
+                contribution = coverage
+            }
+            guard let winner else { return nil }
+            let surface = winner.surface, position = winner.position
+            let drawID = Int(winner.drawID)
             guard drawID > 0, candidates.indices.contains(drawID - 1) else { return nil }
             let draw = candidates[drawID - 1]
             let triangle = Int(surface.y)
@@ -344,7 +383,8 @@ final class VRMSurfacePicker {
 
             var uv: SIMD2<Float>?
             var weights: [Int: Float] = [:]
-            if let buffer = draw.geometry.attributes {
+            if let buffer = draw.geometry.attributes, buffer.storageMode != .private,
+               draw.geometry.vertexCount <= buffer.length / MemoryLayout<VRMAttributeVertex>.stride {
                 let attributes = buffer.contents().bindMemory(
                     to: VRMAttributeVertex.self, capacity: draw.geometry.vertexCount)
                 var sum = SIMD2<Float>.zero
@@ -374,7 +414,7 @@ final class VRMSurfacePicker {
                 triangle: triangle, vertices: vertices, barycentrics: barycentrics, uv: uv,
                 worldPosition: SIMD3(position.x, position.y, position.z), influences: influences,
                 isOutline: draw.isOutline, isFrontFacing: surface.x & 0x8000_0000 != 0,
-                contribution: position.w, attachment: draw.attachment, source: nil)
+                contribution: contribution, attachment: draw.attachment, source: nil)
         }
     }
 }

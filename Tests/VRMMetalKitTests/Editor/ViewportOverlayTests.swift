@@ -150,6 +150,71 @@ final class ViewportOverlayTests: XCTestCase {
         }
     }
 
+    func testCaptureWhileInteractiveFrameIsInFlight() throws {
+        let model = try EditorFixture.makeAvatar(device: device, spring: false)
+        let renderer = EditorFixture.makeRenderer(model, device: device)
+        let viewport = try EditorFixture.viewport(device: device)
+        let capture = try VRMFrameCapture(device: device, width: size, height: size, config: renderer.config)
+        capture.background = MTLClearColor(red: 0, green: 0, blue: 1, alpha: 1)
+        let hair = hairSelection(model)
+        let body = VRMSurfaceSelection(model: model, node: EditorFixture.NodeIndex.bodyMesh, mesh: 0, primitive: 0)
+        viewport.overlay.options = [.selectionOutline, .uvs]
+        viewport.overlay.selection = hair
+        let interactive = try draw(viewport, renderer)
+        viewport.overlay.selection = body
+        let still = try capture.capture([renderer], viewport: viewport).rgba
+        XCTAssertTrue(still != interactive)
+        let target = try EditorRenderTarget(device: device, size: size)
+        for frame in 0..<8 {
+            viewport.overlay.selection = hair
+            viewport.requestHit(at: [64, 41])
+            let buffer = try XCTUnwrap(queue.makeCommandBuffer())
+            viewport.draw([renderer], to: target.color, depth: target.depth,
+                          commandBuffer: buffer, renderPassDescriptor: target.passDescriptor)
+            buffer.commit()
+            viewport.overlay.selection = body
+            viewport.requestHit(at: [64, 80])
+            let captured = try capture.capture([renderer], viewport: viewport)
+            buffer.waitUntilCompleted()
+            XCTAssertNil(buffer.error)
+            XCTAssertTrue(target.bytes() == interactive, "interactive frame \(frame)")
+            XCTAssertTrue(captured.rgba == still, "capture \(frame)")
+            XCTAssertEqual(viewport.latestHit?.materialName, "Body", "capture query \(frame)")
+        }
+    }
+
+    func testPerspectiveFillStaysBehindThinGarment() throws {
+        let model = try EditorFixture.makeAvatar(device: device, spring: false)
+        let near = EditorFixture.card(center: [-0.2, 1], size: [0.1, 0.1], z: 4)
+        let far = EditorFixture.card(center: [0, 1], size: [1.2, 0.6], z: 0.1)
+        let selection = try EditorFixture.add(
+            "Shirt", (near.vertices + far.vertices, near.indices + far.indices.map { $0 + 4 }),
+            material: EditorFixture.material("Shirt", color: [1, 1, 1, 1]), to: model, device: device)
+        try EditorFixture.add(
+            "Jacket", EditorFixture.card(center: [0.25, 1], size: [0.5, 0.6], z: 0.103),
+            material: EditorFixture.material("Jacket", color: [1, 0, 0, 1]), to: model, device: device)
+        let renderer = EditorFixture.makeRenderer(model, device: device)
+        renderer.useOrthographic = false
+        renderer.fovDegrees = 30
+        let viewport = try EditorFixture.viewport(device: device)
+        viewport.overlay.selection = selection
+        for reverse in [false, true] {
+            renderer.useReverseZ = reverse
+            var projection = renderer.makeProjectionMatrix(aspectRatio: 1)
+            if reverse {
+                for column in 0..<4 { projection[column].z = projection[column].w - projection[column].z }
+            }
+            renderer.projectionMatrix = projection
+            viewport.overlay.options = []
+            let plain = try draw(viewport, renderer)
+            viewport.overlay.options = .uvs
+            let filled = try draw(viewport, renderer)
+            XCTAssertNotEqual(EditorFixture.pixel(filled, 52, 64), EditorFixture.pixel(plain, 52, 64))
+            XCTAssertEqual(EditorFixture.pixel(filled, 76, 64), EditorFixture.pixel(plain, 76, 64),
+                           "3 mm in front of far surface, reverse Z = \(reverse)")
+        }
+    }
+
     func testEveryGeometryLayerDrawsWhereItsDataIs() throws {
         let model = try EditorFixture.makeAvatar(device: device)
         model.springBone?.colliders = [VRMCollider(node: EditorFixture.NodeIndex.hips, shape: .capsule(offset: [-0.6, 0, 0], radius: 0.1, tail: [-0.6, -0.3, 0]))]

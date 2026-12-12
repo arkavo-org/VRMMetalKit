@@ -217,6 +217,7 @@ final class MToonShaderGPUTests: XCTestCase {
         "editor_color_fragment",
         "editor_fullscreen_vertex",
         "editor_mask_fragment",
+        "editor_pick_depth",
         "editor_pick_fragment",
         "editor_segment_vertex",
         "editor_selection_fragment",

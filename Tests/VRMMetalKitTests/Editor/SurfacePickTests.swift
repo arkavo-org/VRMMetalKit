@@ -174,6 +174,116 @@ final class SurfacePickTests: XCTestCase {
         XCTAssertEqual(try pick([renderer], at: faint)?.materialName, "Body")
     }
 
+    func testOverlappingTrianglesInOneBlendDraw() throws {
+        let model = try EditorFixture.makeAvatar(device: device, spring: false)
+        let card = EditorFixture.card(center: [0, 1], size: [1, 1], z: 0.2)
+        let material = EditorFixture.material("Veil", color: [1, 1, 1, 0.2])
+        material.alphaMode = .blend
+        let layers = try EditorFixture.add(
+            "Veil", (card.vertices, Array(repeating: card.indices, count: 5).flatMap { $0 }),
+            material: material, to: model, device: device)
+        let renderer = EditorFixture.makeRenderer(model, device: device)
+        let point = pixel(-0.2, 1.1)
+        let hit = try XCTUnwrap(try pick([renderer], at: point))
+        XCTAssertEqual(hit.materialName, "Body")
+        XCTAssertEqual(hit.contribution, 0.32768, accuracy: 0.002, "five layers each transmit 80%")
+        viewport.blendedSelectionPolicy = .frontmost(minimumAlpha: 0.1)
+        XCTAssertEqual(try pick([renderer], at: point)?.triangle, 8)
+        let primitive = model.meshes[layers.mesh].primitives[0]
+        primitive.uploadIndices(Array(repeating: card.indices, count: VRMSurfacePicker.capacity + 1).flatMap { $0 },
+                                device: device)
+        try model.edit { $0.markTopologyModified() }
+        XCTAssertNil(try pick([renderer], at: point), "an incomplete layer list cannot identify a winner")
+    }
+
+    func testStrictMaskKeepsFirstCoplanarTriangle() throws {
+        let model = try EditorFixture.makeAvatar(device: device, spring: false)
+        let card = EditorFixture.card(center: [0, 1], size: [1, 1], z: 0.2)
+        let material = EditorFixture.material("Cutout", color: [1, 1, 1, 1])
+        material.alphaMode = .mask
+        try EditorFixture.add("Cutout", (card.vertices, card.indices + card.indices),
+                              material: material, to: model, device: device)
+        let renderer = EditorFixture.makeRenderer(model, device: device)
+        let hit = try XCTUnwrap(try pick([renderer], at: pixel(-0.2, 1.1)))
+        XCTAssertEqual(hit.materialName, "Cutout")
+        XCTAssertEqual(hit.triangle, 0)
+    }
+
+    func testStripBarycentricsWithAndWithoutIndices() throws {
+        for indexed in [false, true] {
+            let model = try EditorFixture.makeAvatar(device: device, spring: false)
+            let card = EditorFixture.card(center: [0, 1], size: [1, 1], z: 0)
+            let order = [0, 2, 1, 3]
+            let vertices = indexed ? card.vertices : order.map { card.vertices[$0] }
+            let strip = EditorFixture.primitive((vertices, order.map { UInt16($0) }), material: 0,
+                                                skinned: false, device: device)
+            strip.primitiveType = .triangleStrip
+            if !indexed {
+                strip.indexBuffer = nil
+                strip.indexCount = 0
+            }
+            model.materials[0].baseColorTexture = nil
+            model.nodes[EditorFixture.NodeIndex.bodyMesh].skin = nil
+            model.meshes[0].primitives = [strip]
+            model.meshes[1].primitives = []
+            try model.edit { $0.markTopologyModified() }
+            let renderer = EditorFixture.makeRenderer(model, device: device)
+            let hit = try XCTUnwrap(try pick([renderer], at: pixel(0.32, 0.82)), "indexed = \(indexed)")
+            XCTAssertEqual(hit.triangle, 1)
+            XCTAssertEqual(hit.vertices, indexed ? [2, 3, 1] : [1, 3, 2])
+            var position = SIMD3<Float>.zero, uv = SIMD2<Float>.zero
+            for corner in 0..<3 {
+                let vertex = vertices[Int(hit.vertices[corner])]
+                position += vertex.position * hit.barycentrics[corner]
+                uv += vertex.texCoord * hit.barycentrics[corner]
+            }
+            XCTAssertLessThan(simd_distance(position, hit.worldPosition), 0.001)
+            XCTAssertLessThan(simd_distance(uv, try XCTUnwrap(hit.uv)), 0.001)
+            XCTAssertLessThan(simd_distance(uv, [hit.worldPosition.x + 0.5, 1.5 - hit.worldPosition.y]), 0.001)
+        }
+    }
+
+    func testUnreadableGeometryIsRejected() throws {
+        let (model, renderer) = try makeStill()
+        let primitive = model.meshes[0].primitives[0]
+        let selection = VRMSurfaceSelection(model: model, node: EditorFixture.NodeIndex.bodyMesh, mesh: 0, primitive: 0)
+        let original = primitive.indexBuffer
+        for options: MTLResourceOptions in [.storageModeShared, .storageModePrivate] {
+            primitive.indexBuffer = try XCTUnwrap(device.makeBuffer(length: options == .storageModePrivate ? 128 : 2,
+                                                                      options: options))
+            let geometry = VRMDrawRecorder.Geometry(primitive)
+            XCTAssertNil(geometry.vertices(ofTriangle: 0))
+            XCTAssertNil(geometry.vertices(ofTriangle: Int.max))
+            primitive.indexBuffer = original
+            primitive.attributeBuffer = device.makeBuffer(length: 16, options: options)
+            XCTAssertNil(VRMDeformedSurface(selection, renderer: renderer))
+        }
+    }
+
+    func testFailedBufferDoesNotReadPickRecords() {
+        XCTAssertNil(VRMSurfacePicker.result(for: .error) {
+            XCTFail("failed command buffer has no valid pick records")
+            return nil
+        })
+    }
+
+    func testMissWaitsForCommandBufferCompletion() throws {
+        let (_, renderer) = try makeStill()
+        for outside in [true, false] {
+            let box = Box()
+            let target = try EditorRenderTarget(device: device, size: size)
+            let buffer = try XCTUnwrap(queue.makeCommandBuffer())
+            viewport.requestHit(at: outside ? [-1, 0] : [32, 32]) { box.hit = $0; box.calls += 1 }
+            viewport.draw(outside ? [renderer] : [], to: target.color, depth: target.depth,
+                          commandBuffer: buffer, renderPassDescriptor: target.passDescriptor)
+            XCTAssertEqual(box.calls, 0, "handler ran before commit")
+            buffer.commit()
+            buffer.waitUntilCompleted()
+            XCTAssertEqual(box.calls, 1)
+            XCTAssertNil(box.hit)
+        }
+    }
+
     func testOutlineHullIsReportedAsOutline() throws {
         let model = try EditorFixture.makeAvatar(device: device, spring: false)
         let mesh = model.meshes[EditorFixture.hairMesh]
