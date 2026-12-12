@@ -190,3 +190,37 @@ extension VRMAppendageControllerTests {
         }
     }
 }
+
+extension VRMAppendageControllerTests {
+    func testWavePreservesHookAndRollsThroughTheTurn() {
+        let chain = VRMTailGesture.Segment.chain
+        XCTAssertEqual(chain.reduce(Float.zero) { $0 + $1.wave }, 0, accuracy: 1e-6)
+        var gesture = VRMTailGesture(seed: 725)
+        gesture.advance(.idle, by: 1)
+        gesture.advance(.idle, by: 0.6)
+        let pose = chain.map { gesture.sample(.idle, segment: $0) }
+        // A rising shaft and downward tip need opposite axes for the same depth motion.
+        XCTAssertGreaterThan(pose[0].x, 0)
+        XCTAssertGreaterThan(pose[2].y, 1)
+        XCTAssertLessThan(pose[4].x, -1)
+        XCTAssertGreaterThan(pose[1].z, 0)
+        XCTAssertLessThan(pose[4].z, 0)
+    }
+
+    func testSeededCycleSeamsReturnSmoothlyToRest() {
+        for state in [Controller.State.idle, .flirtatious, .cute] {
+            var gesture = VRMTailGesture(seed: 3)
+            let chain = VRMTailGesture.Segment.chain
+            var previous = chain.map { gesture.sample(state, segment: $0) }
+            for _ in 0..<7200 {
+                gesture.advance(state, by: 1.0 / 240)
+                let current = chain.map { gesture.sample(state, segment: $0) }
+                for (a, b) in zip(previous, current) {
+                    // This also bounds the fastest cute tip flick at 240 Hz.
+                    XCTAssertLessThan(simd_distance(a, b), 3.0)
+                }
+                previous = current
+            }
+        }
+    }
+}

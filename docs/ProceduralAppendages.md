@@ -64,7 +64,7 @@ let gestures = try VRMAppendageController(model: model, controls: [
 
 The three middle controls are optional as a group. Including any one requires mapping all five tail controls. The caller supplies controls in anatomical order. Bindings validate names and joint ownership. They do not infer anatomy or verify ancestry.
 
-Sweep is distributed in local increments of 10%, 15%, 25%, 25% and 25%. These sum to 10%, 25%, 50%, 75% and 100% down the chain. Flexion is concentrated toward the hook. Each segment samples the same gesture clock at a different delay. The shape varies in depth as the bend axis rotates along the hook.
+Sweep is distributed in local increments of 10%, 15%, 25%, 25% and 25%. These sum to 10%, 25%, 50%, 75% and 100% down the chain. Flexion is concentrated toward the hook. Each segment samples the same gesture clock at a different delay. An additional bend travels up the shaft and back through the hook. Its five weights sum to zero so it can translate the hook without forcing the tip to rotate by the same amount. The depth axis follows the hook through 180 degrees. Adjust each control basis for a different rest shape.
 
 | State | First cycle | Per-segment delay | Action |
 | --- | --- | --- | --- |
@@ -73,4 +73,4 @@ Sweep is distributed in local increments of 10%, 15%, 25%, 25% and 25%. These su
 | cute | 2.6 s | 48 ms | Perk, two quick unequal flicks, bounce, straighten, elastic return |
 | mischievous | Sustained | Blended entry | Asymmetric ears and a raised question mark |
 
-The first cycle is a fixed cue for synchronizing a glance or head tilt. Keep calling update with the same state as long as it is active. Subsequent cycles vary in length by up to 9% and in amplitude from 86% to 100%. A seed makes variations reproducible for capture. Omit it for a random seed per controller. Reset rewinds the seeded sequence. The host owns gaze, facial expressions, props and body motion.
+The first cycle is a fixed cue for synchronizing a glance or head tilt. Keep calling update with the same state as long as it is active. Subsequent cycles vary in length by up to 9% and in amplitude from 86% to 100%. The spacing between gestures also varies within the cycle while the endpoints stay fixed. A seed makes variations reproducible for capture. Omit it for a random seed per controller. Reset rewinds the seeded sequence. The host owns gaze, facial expressions, props and body motion.
