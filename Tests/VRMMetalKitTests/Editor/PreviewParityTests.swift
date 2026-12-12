@@ -139,10 +139,20 @@ final class PreviewParityTests: XCTestCase {
 
     func testDirectPreviewMatchesTheReloadedFile() async throws {
         let avatar = try ParityAvatar()
+        let control = try ParityAvatar(.edited)
         for (samples, format) in [(1, MTLPixelFormat.bgra8Unorm), (4, .bgra8Unorm), (4, .bgra8Unorm_srgb)] {
-            try assertEqual(
-                captures(try await avatar.direct(device), samples: samples, format: format),
-                captures(try await avatar.reload(device), samples: samples, format: format), "\(samples)x \(format.rawValue)")
+            // Warm the shared MToon pipelines with a visibly different avatar.
+            // Both sides of the equality check still start with fresh models and renderers.
+            let reference = try captures(
+                try await control.reload(device), samples: samples, format: format, layers: [.beauty, .surfacesOnly])
+            let preview = try captures(try await avatar.direct(device), samples: samples, format: format)
+            let reloaded = try captures(try await avatar.reload(device), samples: samples, format: format)
+            let label = "\(samples)x \(format.rawValue)"
+            try assertEqual(preview, reloaded, label)
+            for (layer, frame) in reference {
+                let difference = try XCTUnwrap(VRMFrameDifference(frame, try XCTUnwrap(preview[layer]), threshold: 4))
+                XCTAssertGreaterThan(difference.differingPixels, 300, "\(label) \(layer.rawValue) must show the edited look")
+            }
         }
     }
 

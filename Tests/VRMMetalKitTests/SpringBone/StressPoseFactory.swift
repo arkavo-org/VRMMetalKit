@@ -12,7 +12,7 @@ import simd
 @testable import VRMMetalKit
 
 enum StressPose: String, CaseIterable {
-    case lookUp, armsRaised, armsCrossed, seatedDeepFlexion
+    case lookUp, armsRaised, armsCrossed, seatedDeepFlexion, armsAtSides
 }
 
 enum StressPoseFactory {
@@ -26,14 +26,19 @@ enum StressPoseFactory {
         case .lookUp:
             clip.addJointTrack(JointTrack(bone: .head, rotationSampler: fixed(rot(-35, [1, 0, 0]))))
         case .armsRaised:
-            clip.addJointTrack(JointTrack(bone: .leftUpperArm,  rotationSampler: fixed(rot(-90, [0, 0, 1]))))
-            clip.addJointTrack(JointTrack(bone: .rightUpperArm, rotationSampler: fixed(rot(90, [0, 0, 1]))))
+            clip.addJointTrack(JointTrack(bone: .leftUpperArm,  rotationSampler: fixed(rot(90, [0, 0, 1]))))
+            clip.addJointTrack(JointTrack(bone: .rightUpperArm, rotationSampler: fixed(rot(-90, [0, 0, 1]))))
         case .armsCrossed:
             clip.addJointTrack(JointTrack(bone: .leftUpperArm,  rotationSampler: fixed(rot(75, [0, 1, 0]))))
             clip.addJointTrack(JointTrack(bone: .rightUpperArm, rotationSampler: fixed(rot(-75, [0, 1, 0]))))
         case .seatedDeepFlexion:
             clip.addJointTrack(JointTrack(bone: .leftUpperLeg,  rotationSampler: fixed(rot(90, [1, 0, 0]))))
             clip.addJointTrack(JointTrack(bone: .rightUpperLeg, rotationSampler: fixed(rot(90, [1, 0, 0]))))
+        case .armsAtSides:
+            clip.addJointTrack(JointTrack(bone: .leftUpperArm,  rotationSampler: fixed(rot(-90, [0, 0, 1]))))
+            clip.addJointTrack(JointTrack(bone: .rightUpperArm, rotationSampler: fixed(rot(90, [0, 0, 1]))))
+            clip.addJointTrack(JointTrack(bone: .leftLowerArm,  rotationSampler: fixed(rot(8, [0, 0, 1]))))
+            clip.addJointTrack(JointTrack(bone: .rightLowerArm, rotationSampler: fixed(rot(-8, [0, 0, 1]))))
         }
         return clip
     }

@@ -54,14 +54,16 @@ For test models downloaded from external sources, please refer to the original s
 
 ## Bundled Fixtures
 
-Both fixtures below are redistributed in this repository under permissive licenses with attribution to **pixiv VRoid Project**.
+The table lists the redistribution permissions recorded in each fixture.
 
 | File | Spec | Embedded License | Notes |
 |---|---|---|---|
 | `AvatarSample_A_0.0.vrm.glb` | VRM 0.x | `licenseName: CC_BY`; `commercialUssageName: Allow` | Creative Commons Attribution — redistribution permitted with credit to the original author. |
 | `AvatarSample_A_1.0.vrm.glb` | VRM 1.0 | `licenseUrl: https://vrm.dev/licenses/1.0/`; `allowRedistribution: true`; `modification: allowModificationRedistribution`; commercial: `corporation` | VRM Platform License 1.0 with explicit redistribution permission. |
+| `AvatarSample_M_1.0.vrm` | VRM 1.0 | `licenseUrl: https://vrm.dev/licenses/1.0/`; `allowRedistribution: true`; `modification: allowModificationRedistribution`; commercial: `corporation` | VRM Platform License 1.0 with explicit redistribution permission. Cloth-collision fidelity coverage fixture (wide dress at hand height). |
+| `AvatarSample_U_1.0.vrm.glb` | VRM 1.0 | `licenseUrl: https://vrm.dev/licenses/1.0/`; `allowRedistribution: true`; `modification: allowModificationRedistribution`; commercial: `corporation` | VRM Platform License 1.0 with explicit redistribution permission. |
 
-**Attribution**: AvatarSample_A © pixiv VRoid Project. Used under CC BY (0.x) / VPL 1.0 (1.0) for testing and demonstration.
+AvatarSample_A © pixiv VRoid Project. The author fields for AvatarSample_M and AvatarSample_U read `Arakvo` and `Arkavo`, respectively. Used under CC BY (0.x) / VPL 1.0 (1.0) for testing and demonstration.
 
 ## More Information
 
