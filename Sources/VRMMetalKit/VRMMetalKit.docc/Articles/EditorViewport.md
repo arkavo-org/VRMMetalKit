@@ -104,7 +104,7 @@ review.seek(to: 90)                     // the same result every time
 let comparison = try review.compare()   // authored setup against VRMMetalKit's added colliders
 ```
 
-Findings name the frame, spring, joint, measured value, ``VRMSimulationTolerances`` limit and a cause. `solver` means the runtime broke a constraint. `authoredSetup` means the file's weights, rest pose or collider groups are at fault. `runtimeAugmentation` means a collider that VRMMetalKit added is, and other runtimes will not show the problem. `undetermined` means the recording cannot tell, for example when the motion brings one of the file's colliders to where a strand cannot get clear of it.
+Findings name the frame, spring, joint, measured value, ``VRMSimulationTolerances`` limit and a cause. `solver` means the runtime broke a constraint. `authoredSetup` means the file's weights, rest pose or collider groups are at fault. `runtimeAugmentation` means a collider that VRMMetalKit added is, and other runtimes will not show the problem. `undetermined` means the recording cannot tell, for example when the motion brings one of the file's colliders to where a strand cannot get clear of it, or pushes it into another.
 
 ## Limitations
 

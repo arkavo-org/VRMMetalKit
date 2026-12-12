@@ -387,6 +387,46 @@ final class SimulationReviewTests: XCTestCase {
         }
     }
 
+    /// Colliders are resolved in turn, so the last one can push a joint back into another.
+    /// That is a conflict between the two, not a constraint the solver broke.
+    func testJointPushedIntoOneColliderByAnotherIsNotTheSolversFault() throws {
+        typealias Case = (insideSynthetic: Bool, pusherSynthetic: Bool?, expected: VRMSimulationFinding.Cause)
+        let cases: [Case] = [
+            (false, false, .undetermined), (false, true, .runtimeAugmentation), (true, false, .runtimeAugmentation),
+            (true, true, .runtimeAugmentation), (false, nil, .solver), (true, nil, .solver),
+        ]
+        for (insideSynthetic, pusherSynthetic, expected) in cases {
+            let model = try EditorFixture.makeAvatar(device: device)
+            let head = model.nodes[EditorFixture.NodeIndex.head]
+            let tip = model.nodes[EditorFixture.NodeIndex.hair2].worldPosition
+            let radius = try XCTUnwrap(model.springBone?.springs[0].joints[1].hitRadius)
+            // Clear at bind pose; they reach the tip once the head moves down.
+            let drop = SIMD3<Float>(0, 0.5, 0)
+            func sphere(_ center: SIMD3<Float>, _ size: Float) -> VRMCollider {
+                VRMCollider(node: head.index, shape: .sphere(offset: center + drop - head.worldPosition, radius: size))
+            }
+            let inside = sphere(tip + [0.03, 0, 0], 0.04), pusher = sphere(tip - [0.05, 0, 0], 0.05 - radius)
+            let all = [(inside, insideSynthetic)] + (pusherSynthetic.map { [(pusher, $0)] } ?? [])
+            let authored = all.filter { !$0.1 }.map(\.0)
+            model.springBone?.colliders = authored
+            model.springBone?.syntheticColliders = all.filter(\.1).map(\.0)
+            model.springBone?.colliderGroups = [VRMColliderGroup(name: "body", colliders: Array(authored.indices))]
+            model.springBone?.springs[0].colliderGroups = [0]
+            var analysis = analysis(model)
+            let hair = model.nodes[EditorFixture.NodeIndex.hair0]
+            head.translation -= drop
+            head.updateLocalMatrix()
+            hair.translation += drop
+            hair.updateLocalMatrix()
+            model.nodes[EditorFixture.NodeIndex.hips].updateWorldTransform()
+            let held = [EditorFixture.NodeIndex.hair0, EditorFixture.NodeIndex.hair1, EditorFixture.NodeIndex.hair2]
+                .map { model.nodes[$0].worldPosition }
+            for frame in 0..<30 { _ = analysis.observe(frame: frame, solver: held) }
+            let found = analysis.finish().filter { $0.kind == .persistentPenetration && $0.jointName == "Hair_2" }
+            XCTAssertEqual(found.map(\.cause), [expected], "inside \(insideSynthetic), pusher \(String(describing: pusherSynthetic))")
+        }
+    }
+
     func testRecordingAnotherSetupLeavesTheReviewAtItsFrame() throws {
         let review = try makeReview(swing)
         review.renderer.springBoneOverride = VRMSpringBoneOverride(maxStiffness: 0.2)
