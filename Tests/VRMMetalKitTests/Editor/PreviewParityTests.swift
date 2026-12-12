@@ -55,10 +55,48 @@ final class PreviewParityTests: XCTestCase {
         _ message: String = "", file: StaticString = #filePath, line: UInt = #line
     ) throws {
         for (layer, frame) in a {
-            let difference = try XCTUnwrap(VRMFrameDifference(frame, try XCTUnwrap(b[layer]), threshold: 0))
-            XCTAssertEqual(
-                difference.maximum, 0, "\(message) \(layer.rawValue): \(difference)", file: file, line: line)
+            let reloaded = try XCTUnwrap(b[layer])
+            let difference = try XCTUnwrap(VRMFrameDifference(frame, reloaded, threshold: 0))
+            let label = "\(message) \(layer.rawValue)"
+            var details = ""
+            if difference.maximum > 0 {
+                details = try attachMismatch(frame, reloaded, label: label, maximum: difference.maximum)
+            }
+            XCTAssertEqual(difference.maximum, 0, "\(label): \(difference)\(details)", file: file, line: line)
         }
+    }
+
+    /// Save the compared frames without drawing again. The mask shows every
+    /// changed RGB pixel in white, including one-level differences.
+    private func attachMismatch(
+        _ preview: VRMCapturedFrame, _ reloaded: VRMCapturedFrame, label: String, maximum: Int
+    ) throws -> String {
+        let width = preview.width
+        func attach(_ pixels: [UInt8], _ name: String) throws {
+            let image = ParityAvatar.Image(name: name, width: width, height: preview.height, rgba: Data(pixels))
+            let attachment = XCTAttachment(data: try ParityAvatar.png(image), uniformTypeIdentifier: "public.png")
+            attachment.name = "\(label) \(name).png"
+            attachment.lifetime = .keepAlways
+            add(attachment)
+        }
+
+        var mask = [UInt8](repeating: 255, count: preview.rgba.count)
+        var peak = ""
+        for offset in stride(from: 0, to: mask.count, by: 4) {
+            let rgb = offset..<(offset + 3)
+            let delta = rgb.reduce(0) { max($0, abs(Int(preview.rgba[$1]) - Int(reloaded.rgba[$1]))) }
+            if delta == 0 {
+                for channel in rgb { mask[channel] = 0 }
+            } else if delta == maximum && peak.isEmpty {
+                let pixel = offset / 4
+                peak = " Peak at (\(pixel % width), \(pixel / width)) on \(device.name)." +
+                    " Preview RGB \(preview.rgba[rgb]), reloaded RGB \(reloaded.rgba[rgb])."
+            }
+        }
+        try attach(preview.rgba, "preview")
+        try attach(reloaded.rgba, "reloaded")
+        try attach(mask, "changed-pixels")
+        return peak
     }
 
     func testCosmeticLayerPreservesStraightAlpha() throws {
