@@ -139,7 +139,7 @@ enum EditorFixture {
     }
 
     /// Body card on a 2-joint skin, hair lock on a separate 3-joint skin with a spring chain.
-    static func makeAvatar(device: MTLDevice, spring: Bool = true) throws -> VRMModel {
+    static func makeAvatar(device: MTLDevice, spring: Bool = true, hairRows: Int = 2) throws -> VRMModel {
         let hips = VRMNode(index: NodeIndex.hips, name: "Hips", translation: [0, 0.9, 0])
         let head = VRMNode(index: NodeIndex.head, name: "Head", translation: [0, 0.5, 0])
         let hair0 = VRMNode(index: NodeIndex.hair0, name: "Hair_0", translation: [0, 0.1, 0.1])
@@ -161,7 +161,7 @@ enum EditorFixture {
 
         let hair = VRMMesh(name: "Hair")
         hair.primitives = [primitive(
-            card(center: [0, 1.35], size: [0.2, 0.3], z: 0.1, columns: 1, rows: 2) { uv in
+            card(center: [0, 1.35], size: [0.2, 0.3], z: 0.1, columns: 1, rows: hairRows) { uv in
                 uv.y < 0.5
                     ? ([0, 1, 0, 0], [1 - uv.y * 2, uv.y * 2, 0, 0])
                     : ([1, 2, 0, 0], [2 - uv.y * 2, uv.y * 2 - 1, 0, 0])
@@ -187,6 +187,10 @@ enum EditorFixture {
         let hairMat = material("Hair", color: [0.4, 0.2, 0.1, 1])
         hairMat.baseColorTexture = textures[1]
 
+        let expressions = VRMExpressions()
+        for preset in [VRMExpressionPreset.happy, .blink] { expressions.preset[preset] = VRMExpression(preset: preset) }
+        expressions.custom["smirk"] = VRMExpression(name: "smirk")
+
         return try VRMModel.make(
             meta: VRMMeta(licenseUrl: "https://vrm.dev/licenses/1.0/"),
             humanoid: humanoid,
@@ -195,6 +199,7 @@ enum EditorFixture {
             materials: [bodyMat, hairMat],
             textures: textures,
             skins: [skin("BodySkin", [hips, head]), skin("HairSkin", [hair0, hair1, hair2])],
+            expressions: expressions,
             springBone: spring ? hairSpring() : nil,
             device: device,
             augmentSpringBoneColliders: false)

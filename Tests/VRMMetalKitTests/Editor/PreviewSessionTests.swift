@@ -1,0 +1,307 @@
+//
+// Copyright 2026 Arkavo
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+//
+import XCTest
+import Metal
+import simd
+@testable import VRMMetalKit
+
+@MainActor
+final class PreviewSessionTests: XCTestCase {
+    private var device: MTLDevice!
+
+    override func setUp() async throws { device = try EditorFixture.device() }
+
+    private func makeSession(viewport: VRMEditorViewport? = nil) throws -> VRMPreviewSession {
+        let model = try EditorFixture.makeAvatar(device: device)
+        return VRMPreviewSession(
+            renderer: EditorFixture.makeRenderer(model, device: device), model: model, revision: 1, viewport: viewport)
+    }
+
+    @discardableResult
+    private func draw(_ session: VRMPreviewSession) throws -> [UInt8] {
+        session.prepareFrame()
+        return try EditorFixture.render(session.renderer, device: device)
+    }
+
+    private func build(
+        rows: Int = 2, _ change: @escaping @Sendable (VRMModelEditor) throws -> Void = { _ in }
+    ) -> @Sendable () async throws -> VRMModel {
+        let box = UncheckedBox(value: device!)
+        return {
+            let model = try EditorFixture.makeAvatar(device: box.value, hairRows: rows)
+            try model.edit(change)
+            return model
+        }
+    }
+
+    private struct UncheckedBox<T>: @unchecked Sendable { let value: T }
+
+    nonisolated private static let tintHair: @Sendable (VRMModelEditor) throws -> Void = { editor in
+        editor.mutateMaterial(at: EditorFixture.hairMaterial) {
+            $0.baseColorFactor = [1, 0, 0, 1]
+            $0.mtoon?.shadeColorFactor = [1, 0, 0]
+        }
+    }
+
+    func testTintDragKeepsModelGeometryPoseAndStrands() throws {
+        let session = try makeSession()
+        let model = session.model
+        model.nodes[EditorFixture.NodeIndex.head].rotation = simd_quatf(angle: 0.4, axis: [0, 0, 1])
+        session.renderer.setExpression(.happy, weight: 0.6)
+        for _ in 0..<5 { try draw(session) }
+
+        let buffers = BufferIdentities(model)
+        let start = model.revision
+        let strand = model.nodes[EditorFixture.NodeIndex.hair1].worldPosition
+        let allocated = device.currentAllocatedSize
+        for step in 0..<60 {
+            let tint = Float(step) / 60
+            let outcome = try session.update(revision: UInt64(step + 2)) { editor in
+                editor.mutateMaterial(at: EditorFixture.hairMaterial) { $0.baseColorFactor = [tint, 0.2, 0.1, 1] }
+            }
+            XCTAssertEqual(outcome, .patched)
+            try draw(session)
+            let frame = try XCTUnwrap(session.renderer.lastDrawnFrame)
+            XCTAssertEqual(session.hostRevision(of: frame), UInt64(step + 2))
+        }
+
+        XCTAssertTrue(session.model === model)
+        XCTAssertEqual(BufferIdentities(model), buffers)
+        var expected = start
+        expected.material += 60
+        XCTAssertEqual(model.revision, expected)
+        XCTAssertEqual(session.statistics, VRMPreviewStatistics(patched: 60))
+        XCTAssertEqual(model.nodes[EditorFixture.NodeIndex.head].rotation.angle, 0.4, accuracy: 1e-5)
+        XCTAssertEqual(session.renderer.expressionController?.weight(for: .happy), 0.6)
+        XCTAssertLessThan(simd_distance(model.nodes[EditorFixture.NodeIndex.hair1].worldPosition, strand), 0.02)
+        XCTAssertLessThan(device.currentAllocatedSize - allocated, 4 << 20)
+    }
+
+    func testRebuildWithTheSameContentChangesNothing() async throws {
+        let session = try makeSession()
+        let before = session.model.revision
+        let outcome = try await session.submit(revision: 2, build: build())
+        XCTAssertEqual(outcome, .unchanged)
+        XCTAssertEqual(session.model.revision, before)
+        XCTAssertFalse(session.prepareFrame())
+    }
+
+    func testRebuildMovesOverOnlyWhatDiffers() async throws {
+        let session = try makeSession()
+        let model = session.model
+        try draw(session)
+        let before = model.revision, buffers = BufferIdentities(model)
+        let body = model.meshes[EditorFixture.bodyMesh].primitives[0].vertexBuffer
+
+        let tinted = try await session.submit(revision: 2, build: build(Self.tintHair))
+        XCTAssertEqual(tinted, .patched)
+        XCTAssertEqual(BufferIdentities(model), buffers)
+        XCTAssertEqual(model.revision.material, before.material + 1)
+        XCTAssertEqual(model.revision.geometry, before.geometry)
+        XCTAssertEqual(model.materials[EditorFixture.hairMaterial].baseColorFactor, [1, 0, 0, 1])
+
+        let reshaped = try await session.submit(revision: 3, build: build { editor in
+            try Self.tintHair(editor)
+            try editor.updatePositions(
+                EditorFixture.card(center: [0, 1.35], size: [0.3, 0.3], z: 0.1, columns: 1, rows: 2)
+                    .vertices.map(\.position),
+                meshIndex: EditorFixture.hairMesh, primitiveIndex: 0)
+        })
+        XCTAssertEqual(reshaped, .patched)
+        XCTAssertEqual(model.revision.geometry, before.geometry + 1)
+        XCTAssertTrue(model.meshes[EditorFixture.bodyMesh].primitives[0].vertexBuffer === body)
+        XCTAssertTrue(session.model === model)
+        XCTAssertGreaterThan(EditorFixture.pixel(try draw(session), 72, 41).x, 60)
+    }
+
+    func testTopologyChangeDuringPlaybackSwapsOneCoherentModel() async throws {
+        let viewport = try VRMEditorViewport(device: device, colorPixelFormat: .rgba8Unorm)
+        let session = try makeSession(viewport: viewport)
+        let old = session.model
+        viewport.overlay.selection = VRMSurfaceSelection(
+            model: old, node: EditorFixture.NodeIndex.hairMesh, mesh: EditorFixture.hairMesh, primitive: 0)
+        session.renderer.setExpression(.happy, weight: 0.6)
+        session.renderer.expressionController?.setCustomExpressionWeight("smirk", weight: 0.3)
+        let camera = session.renderer.viewMatrix
+        for step in 0..<10 {
+            old.nodes[EditorFixture.NodeIndex.head].rotation = simd_quatf(angle: Float(step) * 0.04, axis: [0, 1, 0])
+            try draw(session)
+        }
+
+        let outcome = try await session.submit(revision: 2, build: build(rows: 6))
+        XCTAssertEqual(outcome, .replacing(reason: "mesh layout"))
+        XCTAssertTrue(session.model === old)
+        XCTAssertTrue(session.renderer.model === old, "the live model stays until a frame boundary")
+
+        XCTAssertTrue(session.prepareFrame())
+        let new = session.model
+        XCTAssertFalse(new === old)
+        XCTAssertTrue(session.renderer.model === new)
+        XCTAssertEqual(new.nodes[EditorFixture.NodeIndex.head].rotation.angle, 0.36, accuracy: 1e-4)
+        XCTAssertEqual(session.renderer.expressionController?.weight(for: .happy), 0.6)
+        XCTAssertEqual(session.renderer.expressionController?.weight(forCustom: "smirk"), 0.3)
+        XCTAssertEqual(session.renderer.viewMatrix, camera)
+        XCTAssertEqual(viewport.overlay.selection?.model, ObjectIdentifier(new))
+        XCTAssertEqual(viewport.overlay.selection?.mesh, EditorFixture.hairMesh)
+
+        let first = try XCTUnwrap(new.nodes[EditorFixture.NodeIndex.hair2].worldPosition as SIMD3<Float>?)
+        for _ in 0..<20 {
+            try draw(session)
+            let position = new.nodes[EditorFixture.NodeIndex.hair2].worldPosition
+            XCTAssertTrue(position.x.isFinite && position.y.isFinite && position.z.isFinite)
+            XCTAssertLessThan(simd_distance(position, first), 0.1, "strands start settled")
+        }
+        XCTAssertEqual(session.hostRevision(of: try XCTUnwrap(session.renderer.lastDrawnFrame)), 2)
+    }
+
+    func testSelectionIsDroppedWhenItsTargetIsGone() async throws {
+        let viewport = try VRMEditorViewport(device: device, colorPixelFormat: .rgba8Unorm)
+        let session = try makeSession(viewport: viewport)
+        viewport.overlay.selection = VRMSurfaceSelection(
+            model: session.model, node: EditorFixture.NodeIndex.hairMesh, mesh: EditorFixture.hairMesh, primitive: 0)
+        try await session.submit(revision: 2, build: build { editor in
+            editor.model.meshes[EditorFixture.hairMesh].primitives.removeAll()
+            editor.markTopologyModified()
+        })
+        XCTAssertTrue(session.prepareFrame())
+        XCTAssertNil(viewport.overlay.selection)
+        try draw(session)
+    }
+
+    func testFailedUpdatesLeaveTheLastFrame() async throws {
+        let session = try makeSession()
+        session.renderer.enableSpringBone = false
+        let before = session.model.revision, image = try draw(session)
+
+        do {
+            try await session.submit(revision: 2) { throw EditorFixture.InjectedFailure() }
+            XCTFail("expected the build error")
+        } catch is EditorFixture.InjectedFailure {}
+        XCTAssertThrowsError(try session.update(revision: 3) { editor in
+            try Self.tintHair(editor)
+            throw EditorFixture.InjectedFailure()
+        })
+        XCTAssertThrowsError(try session.update(revision: 4) { editor in
+            editor.mutateMaterial(at: EditorFixture.hairMaterial) { $0.baseColorFactor.x = .nan }
+        })
+
+        XCTAssertEqual(session.model.revision, before)
+        XCTAssertEqual(try draw(session), image)
+        XCTAssertEqual(session.statistics.failed, 3)
+        XCTAssertEqual(try session.update(revision: 2, Self.tintHair), .patched, "a failed revision does not block retries")
+    }
+
+    func testCancelledBuildIsDiscarded() async throws {
+        let session = try makeSession()
+        let before = session.model.revision
+        let started = expectation(description: "build started")
+        let gate = AsyncStream<Void>.makeStream()
+        let inner = build(Self.tintHair)
+        let task = Task.detached {
+            try await session.submit(revision: 2) {
+                started.fulfill()
+                for await _ in gate.stream { break }
+                return try await inner()
+            }
+        }
+        await fulfillment(of: [started], timeout: 10)
+        task.cancel()
+        gate.continuation.yield()
+        gate.continuation.finish()
+        do {
+            _ = try await task.value
+            XCTFail("expected cancellation")
+        } catch is CancellationError {}
+        XCTAssertEqual(session.model.revision, before)
+    }
+
+    func testOlderSlowResultArrivingLastIsDiscarded() async throws {
+        let session = try makeSession()
+        let started = expectation(description: "slow build started")
+        let gate = AsyncStream<Void>.makeStream()
+        let slowBuild = build(rows: 6)
+        let slow = Task.detached {
+            try await session.submit(revision: 2) {
+                started.fulfill()
+                for await _ in gate.stream { break }
+                return try await slowBuild()
+            }
+        }
+        await fulfillment(of: [started], timeout: 10)
+        let fast = try await session.submit(revision: 3, build: build(Self.tintHair))
+        XCTAssertEqual(fast, .patched)
+        gate.continuation.yield()
+        gate.continuation.finish()
+        let late = try await slow.value
+        XCTAssertEqual(late, .superseded)
+
+        XCTAssertFalse(session.prepareFrame())
+        XCTAssertEqual(session.model.materials[EditorFixture.hairMaterial].baseColorFactor, [1, 0, 0, 1])
+        XCTAssertEqual(session.statistics, VRMPreviewStatistics(patched: 1, superseded: 1))
+    }
+
+    func testChangeMadeWhileAReplacementWaitsAppliesToIt() async throws {
+        let session = try makeSession()
+        let old = session.model
+        try await session.submit(revision: 2, build: build(rows: 6))
+        XCTAssertEqual(try session.update(revision: 3, Self.tintHair), .patched)
+        XCTAssertNotEqual(old.materials[EditorFixture.hairMaterial].baseColorFactor, [1, 0, 0, 1])
+        try draw(session)
+        XCTAssertFalse(session.model === old)
+        XCTAssertEqual(session.model.materials[EditorFixture.hairMaterial].baseColorFactor, [1, 0, 0, 1])
+        XCTAssertEqual(session.hostRevision(of: try XCTUnwrap(session.renderer.lastDrawnFrame)), 3)
+    }
+
+    func testComparisonSeesEveryKindOfMaterialAndSpringField() throws {
+        let reference = try EditorFixture.makeAvatar(device: device)
+        let hair = EditorFixture.hairMaterial
+        let changes: [(String, (VRMMaterial) -> Void)] = [
+            ("SIMD4", { $0.baseColorFactor.w = 0.5 }), ("SIMD3", { $0.emissiveFactor.y = 0.25 }),
+            ("Float", { $0.alphaCutoff = 0.31 }), ("Bool", { $0.doubleSided.toggle() }),
+            ("enum", { $0.alphaMode = .blend }), ("Int", { $0.renderQueue += 1 }),
+            ("optional transform", { $0.khrTextureTransform = GLTFKHRTextureTransform(offset: [0.1, 0]) }),
+            ("nested SIMD3", { $0.mtoon?.shadeColorFactor.z += 0.01 }), ("nested Float", { $0.mtoon?.shadingToonyFactor = 0.123 }),
+            ("nested enum", { $0.mtoon?.outlineWidthMode = .screenCoordinates }), ("texture", { $0.emissiveTexture = $0.baseColorTexture }),
+        ]
+        for (name, change) in changes {
+            let candidate = try EditorFixture.makeAvatar(device: device)
+            XCTAssertTrue(VRMModelDifference(from: reference, to: candidate).isEmpty, name)
+            change(candidate.materials[hair])
+            XCTAssertEqual(VRMModelDifference(from: reference, to: candidate).materials, [hair], name)
+        }
+        let candidate = try EditorFixture.makeAvatar(device: device)
+        candidate.springBone?.springs[0].joints[1].gravityDir = [0, -1, 0.01]
+        XCTAssertTrue(VRMModelDifference(from: reference, to: candidate).springBone)
+        let description = ContentDescription.describe(
+            [reference.materials as Any, reference.springBone as Any, reference.expressions as Any], textures: [:])
+        XCTAssertFalse(description.contains("Opaque"))
+    }
+
+    /// Two loads of one real file must compare equal, or every full build would look changed.
+    func testReloadingARealAvatarIsUnchanged() async throws {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+        let url = root.appendingPathComponent("vroid_default_F_1_0.vrm")
+        try XCTSkipUnless(FileManager.default.fileExists(atPath: url.path), "vroid_default_F_1_0.vrm not at the repo root")
+        let box = UncheckedBox(value: device!)
+        let model = try await VRMModel.load(from: url, device: device)
+        let session = VRMPreviewSession(
+            renderer: EditorFixture.makeRenderer(model, device: device), model: model, revision: 1)
+        _ = try EditorFixture.render(session.renderer, device: device)
+        let outcome = try await session.submit(revision: 2) { try await VRMModel.load(from: url, device: box.value) }
+        XCTAssertEqual(outcome, .unchanged)
+    }
+}
