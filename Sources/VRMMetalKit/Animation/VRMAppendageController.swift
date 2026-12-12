@@ -44,17 +44,57 @@ public final class VRMAppendageController {
     }
 
     public enum BindingError: LocalizedError, Equatable {
-        case empty, incompleteTail, invalidControl(String), missing(String), ambiguous(String), reserved(String)
+        public enum Owner: String, Sendable {
+            case humanoid = "VRMC_vrm"
+            case constraint = "VRMC_node_constraint"
+            case springBone = "VRMC_springBone"
+        }
+
+        case empty, incompleteTail, invalidControl(String), missing(String), ambiguous(String)
+        case reserved(String, node: Int, owner: Owner)
 
         public var errorDescription: String? {
+            let problem: String
+            let suggestion: String
+            var specification = "VRMC_vrm"
             switch self {
-            case .incompleteTail: return "Map all five controls in order along the tail, or omit the three intermediate controls."
-            case .empty: return "No appendages mapped. Supply at least one named control."
-            case .invalidControl(let name): return "Invalid appendage control '\(name)'. Check the name, orientation and angle limit (0–180°)."
-            case .missing(let name): return "Missing appendage node '\(name)'. Use its exact glTF name."
-            case .ambiguous(let name): return "Ambiguous appendage node '\(name)'. Assign a unique node to each part."
-            case .reserved(let name): return "Node '\(name)' is driven by the rig. Map a separate control above the spring chain."
+            case .empty:
+                problem = "No appendage controls were supplied."
+                suggestion = "Map at least one ear or tail part to a named node."
+            case .incompleteTail:
+                problem = "The articulated tail mapping is incomplete."
+                suggestion = "Map all five tail controls or omit tailLift, tailRoll and tailBend."
+            case .invalidControl(let name):
+                problem = "Invalid appendage control '\(name)'."
+                suggestion = "Use a nonempty name, a finite nonzero orientation and a limit from 0° to 180°."
+            case .missing(let name):
+                problem = "No node named '\(name)' exists in the model."
+                suggestion = "Use the exact glTF node name from the host model."
+            case .ambiguous(let name):
+                problem = "The node name '\(name)' is ambiguous or used by multiple parts."
+                suggestion = "Give each control a unique node name and bind it to only one part."
+            case .reserved(let name, let node, let owner):
+                specification = owner.rawValue
+                let role: String
+                switch owner {
+                case .humanoid:
+                    role = "humanoid bone"
+                    suggestion = "Bind a separate control under the head or hips."
+                case .constraint:
+                    role = "constraint target"
+                    suggestion = "Bind a separate control that no node constraint drives."
+                case .springBone:
+                    role = "spring joint"
+                    suggestion = "Bind a separate control above the spring chain and parent the chain to it."
+                }
+                problem = "Node '\(name)' (index \(node)) is already a \(specification) \(role)."
             }
+            return """
+            [VRMAppendageController] \(problem)
+            Where: VRMAppendageController.init(model:controls:seed:)
+            Suggestion: \(suggestion)
+            Spec: https://github.com/vrm-c/vrm-specification/blob/master/specification/\(specification)-1.0/README.md
+            """
         }
     }
 
@@ -91,10 +131,13 @@ public final class VRMAppendageController {
             throw BindingError.incompleteTail
         }
         guard !controls.isEmpty else { throw BindingError.empty }
-        var reserved = Set(model.humanoid?.humanBones.values.map(\.node) ?? [])
-        reserved.formUnion(model.nodeConstraints.map(\.targetNode))
+        var reserved: [Int: BindingError.Owner] = [:]
+        if let humanoid = model.humanoid {
+            for bone in humanoid.humanBones.values { reserved[bone.node] = .humanoid }
+        }
+        for constraint in model.nodeConstraints { reserved[constraint.targetNode] = .constraint }
         for spring in model.springBone?.springs ?? [] {
-            reserved.formUnion(spring.joints.map(\.node))
+            for joint in spring.joints { reserved[joint.node] = .springBone }
         }
         var used = Set<String>()
         for part in Part.allCases {
@@ -106,7 +149,9 @@ public final class VRMAppendageController {
             let matches = model.nodes.indices.filter { model.nodes[$0].name == name }
             guard let index = matches.first else { throw BindingError.missing(name) }
             guard matches.count == 1, used.insert(name).inserted else { throw BindingError.ambiguous(name) }
-            guard !reserved.contains(index) else { throw BindingError.reserved(name) }
+            if let owner = reserved[index] {
+                throw BindingError.reserved(name, node: index, owner: owner)
+            }
             let node = model.nodes[index]
             let segment = segments.firstIndex(of: part).map { index in
                 articulated ? VRMTailGesture.Segment.chain[index] : (part == .tail ? .base : .tip)

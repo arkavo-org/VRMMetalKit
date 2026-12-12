@@ -45,6 +45,9 @@ For differently oriented controls, supply a unit quaternion as `basis` on each c
 | surprised | Snap upright | Lift and uncurl |
 | listening | Follow speaker | Return to rest |
 | thinking | Tilt asymmetrically | Small movement at the base, flick at the tip |
+| mischievous | Hold an asymmetric tilt | Hold a question mark |
+| flirtatious | Staggered twitches | Curl inward, sweep outward and flick twice |
+| cute | Lift and twitch | Perk up, bounce and spring back |
 
 ## Articulated upper tail
 

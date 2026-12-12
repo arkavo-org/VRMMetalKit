@@ -41,14 +41,24 @@ final class VRMAppendageControllerTests: XCTestCase {
         func reject(_ controls: [Controller.Part: Controller.Control], _ expected: Controller.BindingError) {
             XCTAssertThrowsError(try Controller(model: model, controls: controls)) {
                 XCTAssertEqual($0 as? Controller.BindingError, expected)
+                let message = $0.localizedDescription
+                XCTAssertTrue(message.contains("Where: VRMAppendageController.init(model:controls:seed:)"))
+                XCTAssertTrue(message.contains("Suggestion: "))
+                XCTAssertTrue(message.contains("Spec: https://github.com/vrm-c/vrm-specification/"))
+                if case .reserved(let name, let index, let owner) = expected {
+                    XCTAssertTrue(message.contains("'\(name)' (index \(index))"))
+                    XCTAssertTrue(message.contains("/\(owner.rawValue)-1.0/README.md"))
+                    XCTAssertTrue(message.components(separatedBy: "\n")[0].contains(owner.rawValue))
+                }
             }
         }
         model.nodeConstraints = [.init(targetNode: 5, constraint: .rotation(sourceNode: 1, weight: 1))]
-        reject([.tailTip: .init("Tip")], .reserved("Tip"))
+        reject([.tailTip: .init("Tip")], .reserved("Tip", node: 5, owner: .constraint))
         reject([:], .empty)
+        reject([.tailLift: .init("Base")], .incompleteTail)
         reject([.leftEar: .init("absent")], .missing("absent"))
-        reject([.leftEar: .init("Head")], .reserved("Head"))
-        reject([.tail: .init("Spring")], .reserved("Spring"))
+        reject([.leftEar: .init("Head")], .reserved("Head", node: 0, owner: .humanoid))
+        reject([.tail: .init("Spring")], .reserved("Spring", node: 4, owner: .springBone))
         reject([.tail: .init("Base", limitDegrees: .nan)], .invalidControl("Base"))
         reject([.leftEar: .init("R"), .rightEar: .init("R")], .ambiguous("R"))
         model.nodes.append(VRMNode(index: 6, name: "R"))
