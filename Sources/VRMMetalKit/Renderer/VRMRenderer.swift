@@ -1182,6 +1182,7 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
     private var morphedBuffers: [MorphKey: MTLBuffer] = [:]
     /// Expression-weight fingerprint that produced ``morphedBuffers``.
     private var lastMorphWeightsFingerprint: UInt64?
+    private var lastAttachmentMorphRevision: UInt64?
 
     /// When set, every surface and outline draw of the next render pass is recorded so an
     /// editor pass can replay it. `nil` costs one optional check per draw.
@@ -1701,6 +1702,7 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
         guard !disableMorphs,
               let model = model,
               let morphTargetSystem = morphTargetSystem else {
+            lastMorphWeightsFingerprint = nil
             if !morphedBuffers.isEmpty {
                 morphedBuffers.removeAll(keepingCapacity: true)
                 morphDispatchEpoch &+= 1
@@ -1718,6 +1720,7 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
             let fingerprint = controller.morphWeightsFingerprint()
             currentFingerprint = fingerprint
             if lastMorphGeometryRevision == model.geometryRevision,
+               lastAttachmentMorphRevision == model.attachmentMorphRevision,
                MorphComputeGate.shouldReusePreviousOutput(
                    currentFingerprint: fingerprint,
                    previousFingerprint: lastMorphWeightsFingerprint
@@ -1726,7 +1729,8 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
             }
         }
 
-        var needsComputePath = false
+        lastAttachmentMorphRevision = model.attachmentMorphRevision
+        var needsComputePath = model.attachments.contains { !$0.morphWeights.isEmpty }
         var hasActiveMorphs = false
         if let controller = expressionController {
             for (meshIndex, mesh) in model.meshes.enumerated() {
@@ -1778,10 +1782,8 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
         var emptyActiveStreams: Set<ObjectIdentifier> = []
         var hadPartialFailure = false
 
-        for (meshIndex, mesh) in model.meshes.enumerated() {
-            let rawMeshWeights = expressionController?.rawWeights(forMesh: meshIndex) ?? []
-
-            for (_, primitive) in mesh.primitives.enumerated() where !primitive.morphTargets.isEmpty {
+        func encodeMesh(_ mesh: VRMMesh, weights rawMeshWeights: [Float]) {
+            for primitive in mesh.primitives where !primitive.morphTargets.isEmpty {
                 let streamID = primitive.morphStreamID
                 if let existingOutput = dispatchedStreams[streamID] {
                     morphedBuffers[ObjectIdentifier(primitive)] = existingOutput
@@ -1856,6 +1858,15 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
                 } else {
                     hadPartialFailure = true
                 }
+            }
+        }
+
+        for (index, mesh) in model.meshes.enumerated() {
+            encodeMesh(mesh, weights: expressionController?.rawWeights(forMesh: index) ?? [])
+        }
+        for instance in model.attachments {
+            for (index, weights) in instance.morphWeights {
+                encodeMesh(instance.meshes[index], weights: weights)
             }
         }
 

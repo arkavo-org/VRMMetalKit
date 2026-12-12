@@ -95,6 +95,17 @@ public struct VRMCosmeticMToonFallback: Sendable, Equatable {
 /// upload. Each call to `VRMModel.attach` or `VRMModel.attachSkinned` clones the
 /// CPU scene graph while sharing immutable GPU buffers and textures, so one loaded
 /// asset can be attached to multiple avatars or slots concurrently without interference.
+///
+/// Each attachment has its own morph weights. Names come from `mesh.extras.targetNames`,
+/// with `target_0`, `target_1`, and so on for missing or empty entries. These controls
+/// do not register expressions on the avatar. The renderer applies them before skinning.
+///
+/// ```swift
+/// let handle = try model.attachSkinned(asset)
+/// model.setMorphWeight(0.8, for: handle, mesh: 0, targetNamed: "tailSwayIn")
+/// model.setMorphWeight(0.2, for: handle, mesh: 0, target: 0)
+/// model.resetMorphWeights(for: handle)
+/// ```
 public final class VRMCosmeticAsset: @unchecked Sendable {
     /// Required glTF/VRM extensions honestly supported for standalone cosmetic assets.
     public static let supportedRequiredExtensions: Set<String> = [
@@ -398,7 +409,17 @@ public final class VRMCosmeticAsset: @unchecked Sendable {
         clonedMeshes.reserveCapacity(meshes.count)
         for mesh in meshes {
             let copy = VRMMesh(name: mesh.name)
-            copy.primitives = mesh.primitives.map { $0.cloneSharingGPUBuffers() }
+            // Siblings share one dispatch, but independent instances need distinct output buffers.
+            var streams: [ObjectIdentifier: VRMMorphStreamHandle] = [:]
+            copy.primitives = mesh.primitives.map { source in
+                let primitive = source.cloneSharingGPUBuffers()
+                if !source.morphTargets.isEmpty {
+                    let stream = streams[source.morphStreamID] ?? VRMMorphStreamHandle()
+                    streams[source.morphStreamID] = stream
+                    primitive.morphStreamHandle = stream
+                }
+                return primitive
+            }
             clonedMeshes.append(copy)
         }
 

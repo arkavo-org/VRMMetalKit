@@ -193,6 +193,8 @@ final class CosmeticWearablesTests: XCTestCase {
         skeletonScale: Float = 1.0,
         includeSecondaryArmBone: Bool = true,
         includeMorphDelta: Bool = true,
+        targetNames: [String]? = nil,
+        includeSpring: Bool = false,
         baseColor: [Float] = [0.2, 0.4, 0.95, 1.0]
     ) throws -> Data {
         let s = skeletonScale
@@ -279,6 +281,7 @@ final class CosmeticWearablesTests: XCTestCase {
         let idxView = appendU16(indices)
         let ibmView = appendFloats(ibmFloats)
         let morphView = appendFloats(morphDeltas)
+        let swayView = appendFloats([0, 0, 0, 0, 0, 0, -0.2, 0, 0, -0.2, 0, 0])
 
         var nodes: [[String: Any]] = [
             ["name": "J_Bip_C_Hips", "translation": [0.0, 0.9 * s, 0.0], "children": [1]],
@@ -346,6 +349,7 @@ final class CosmeticWearablesTests: XCTestCase {
                 ["buffer": 0, "byteOffset": idxView.offset, "byteLength": idxView.length],
                 ["buffer": 0, "byteOffset": ibmView.offset, "byteLength": ibmView.length],
                 ["buffer": 0, "byteOffset": morphView.offset, "byteLength": morphView.length],
+                ["buffer": 0, "byteOffset": swayView.offset, "byteLength": swayView.length],
             ],
             "accessors": [
                 ["bufferView": 0, "componentType": 5126, "count": 4, "type": "VEC3",
@@ -357,8 +361,25 @@ final class CosmeticWearablesTests: XCTestCase {
                 ["bufferView": 5, "componentType": 5123, "count": 6, "type": "SCALAR"],
                 ["bufferView": 6, "componentType": 5126, "count": ibmMatrices.count, "type": "MAT4"],
                 ["bufferView": 7, "componentType": 5126, "count": 4, "type": "VEC3"],
+                ["bufferView": 8, "componentType": 5126, "count": 4, "type": "VEC3"],
             ],
         ]
+
+        if includeSpring && includeSecondaryArmBone {
+            nodes[3]["children"] = [nodes.count]
+            nodes.append(["name": "J_Sec_L_Arm_02", "translation": [0, -0.15, 0]])
+            json["nodes"] = nodes
+            json["extensionsUsed"] = ["VRMC_springBone"]
+            json["extensions"] = ["VRMC_springBone": [
+                "specVersion": "1.0",
+                "springs": [["joints": [["node": 3], ["node": nodes.count - 1]]]],
+            ]]
+        }
+        if let targetNames {
+            primDict["targets"] = [["POSITION": 7], ["POSITION": 8]]
+            json["meshes"] = [["name": "Garment", "primitives": [primDict, primDict, primDict],
+                               "extras": ["targetNames": targetNames]]]
+        }
 
         if isVRM0 {
             json["extensions"] = [
@@ -496,7 +517,7 @@ final class CosmeticWearablesTests: XCTestCase {
         lookAt: SIMD3<Float> = SIMD3<Float>(0, 1.25, 0)
     ) throws -> [UInt8] {
         let colorDesc = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .rgba8Unorm, width: width, height: height, mipmapped: false
+            pixelFormat: renderer.config.colorPixelFormat, width: width, height: height, mipmapped: false
         )
         colorDesc.usage = [.renderTarget, .shaderRead]
         colorDesc.storageMode = .shared
@@ -778,6 +799,96 @@ final class CosmeticWearablesTests: XCTestCase {
         XCTAssertEqual(VRMSkeletonRemapper.heuristicBone(forNodeName: "J_Adj_L_FaceEye"), .leftEye)
         XCTAssertEqual(VRMSkeletonRemapper.heuristicBone(forNodeName: "J_Bip_R_Index1"), .rightIndexProximal)
         XCTAssertEqual(VRMSkeletonRemapper.heuristicBone(forNodeName: "leftThumbDistal"), .leftThumbDistal)
+    }
+
+    func testSkinnedAccessoryPreservesMorphNamesAndFallbacks() async throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal not available") }
+        let host = try makeSkinnedHostModel(device: device)
+        for names in [["tailSwayOut", "tailSwayIn"], ["tailSwayOut"], ["tailSwayOut", ""]] {
+            let data = try makeSkinnedGarmentGLB(targetNames: names)
+            let asset = try await VRMCosmeticAsset.load(from: data, device: device)
+            let handle = try host.attachSkinned(asset)
+            let mesh = try XCTUnwrap(host.attachment(for: handle)?.meshes.first)
+            XCTAssertEqual(mesh.primitives.count, 3)
+            for primitive in mesh.primitives {
+                XCTAssertEqual(primitive.morphTargets.map(\.name),
+                               ["tailSwayOut", names.last == "tailSwayIn" ? "tailSwayIn" : "target_1"])
+            }
+            host.detach(handle)
+        }
+    }
+
+    func testSkinnedAccessoryMorphsRenderIndependentlyAndReset() async throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal not available") }
+        let host = try makeSkinnedHostModel(device: device)
+        let data = try makeSkinnedGarmentGLB(targetNames: ["tailSwayOut", "tailSwayIn"])
+        let asset = try await VRMCosmeticAsset.load(from: data, device: device)
+        let first = try host.attachSkinned(asset)
+        let second = try host.attachSkinned(asset)
+        let renderer = VRMRenderer(device: device, config: RendererConfig(strict: .off))
+        renderer.loadModelWithoutWarmup(host)
+        func frame() throws -> [UInt8] {
+            try renderOffscreen(renderer: renderer, device: device, width: 128, height: 128)
+        }
+
+        let neutral = try frame()
+        XCTAssertNil(renderer.expressionController?.weight(forCustom: "tailSwayIn"))
+        XCTAssertFalse(host.setMorphWeight(1, for: first, targetNamed: "unknown"))
+        XCTAssertFalse(host.setMorphWeight(1, for: first, mesh: -1, target: 0))
+        XCTAssertFalse(host.setMorphWeight(1, for: first, target: 2))
+        XCTAssertFalse(host.setMorphWeight(.nan, for: first, target: 0))
+        XCTAssertTrue(host.setMorphWeight(1, for: first, targetNamed: "tailSwayIn"))
+        let one = try frame()
+        XCTAssertTrue(one != neutral, "The named target should move the first copy")
+        renderer.disableMorphs = true
+        XCTAssertTrue(try frame() == neutral)
+        renderer.disableMorphs = false
+        XCTAssertTrue(try frame() == one, "Re-enabling morphs must restore unchanged weights")
+        XCTAssertTrue(host.setMorphWeight(1, for: second, target: 0))
+        let both = try frame()
+        XCTAssertTrue(both != one, "The second target should move the second copy")
+        XCTAssertTrue(host.setMorphWeight(0, for: first, targetNamed: "tailSwayIn"))
+        let secondOnly = try frame()
+        XCTAssertTrue(secondOnly != both && secondOnly != neutral, "Each attachment must retain its own pose")
+        XCTAssertTrue(host.setMorphWeight(1, for: first, target: 1))
+        XCTAssertTrue(try frame() == both)
+        XCTAssertEqual(renderer.morphTargetSystem?.cachedPositionBufferCount, 2)
+        XCTAssertTrue(host.resetMorphWeights(for: second))
+        XCTAssertTrue(try frame() == one)
+        XCTAssertTrue(host.setMorphWeight(0, for: first, target: 1))
+        XCTAssertTrue(try frame() == neutral)
+
+        XCTAssertTrue(host.setMorphWeight(1, for: second, targetNamed: "tailSwayIn"))
+        XCTAssertTrue(try frame() == one)
+        host.detach(second)
+        XCTAssertFalse(host.setMorphWeight(1, for: second, target: 1))
+        XCTAssertFalse(host.resetMorphWeights(for: second))
+        XCTAssertTrue(try frame() == neutral)
+        XCTAssertEqual(renderer.morphTargetSystem?.cachedPositionBufferCount, 1)
+        host.detach(first)
+        _ = try frame()
+        XCTAssertEqual(renderer.morphTargetSystem?.cachedPositionBufferCount, 0)
+    }
+
+    func testAccessoryMorphsCoexistWithSprings() async throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal not available") }
+        let host = try makeSkinnedHostModel(device: device)
+        let data = try makeSkinnedGarmentGLB(targetNames: ["sway", "sway"], includeSpring: true)
+        let asset = try await VRMCosmeticAsset.load(from: data, device: device)
+        let handle = try host.attachSkinned(asset)
+        let renderer = VRMRenderer(device: device, config: RendererConfig(synchronousSpringBone: true))
+        renderer.enableSpringBone = true
+        renderer.simulationDeltaTime = 1.0 / 60
+        renderer.loadModel(host)
+        let neutral = try renderOffscreen(renderer: renderer, device: device)
+        let revision = host.revision.physics
+        XCTAssertFalse(host.setMorphWeight(1, for: handle, targetNamed: "sway"))
+        XCTAssertTrue(host.setMorphWeight(1, for: handle, target: 1))
+        let active = try renderOffscreen(renderer: renderer, device: device)
+        XCTAssertTrue(active != neutral)
+        XCTAssertEqual(host.springBoneBuffers?.numBones, 2)
+        XCTAssertEqual(host.revision.physics, revision)
+        XCTAssertEqual(renderer.morphTargetSystem?.cachedPositionBufferCount, 1)
     }
 
     func testAttachSkinnedVRM0AndVRM1ProportionFitAndSecondaryReparenting() async throws {
