@@ -33,7 +33,12 @@ public final class CrowdFrameStepper {
         public let model: VRMModel
         public let player: AnimationPlayer
         public let index: Int
-        public init(renderer: VRMRenderer, model: VRMModel, player: AnimationPlayer, index: Int) {
+        /// A layer dedicated to this avatar. Active capture steps take precedence over foot IK.
+        public let footIK: IKLayer?
+        public init(renderer: VRMRenderer, model: VRMModel, player: AnimationPlayer, index: Int,
+                    footIK: IKLayer? = nil) {
+            self.footIK = footIK
+            footIK?.initialize(with: model)
             self.renderer = renderer; self.model = model; self.player = player; self.index = index
         }
     }
@@ -295,6 +300,9 @@ public final class CrowdFrameStepper {
                         avatar.model.updateNodeTransforms()
                     }
                 }
+            }
+            if !staggerActive.contains(avatar.index), let ik = avatar.footIK {
+                ik.applyAfterPose(to: avatar.model, deltaTime: dt, context: AnimationContext())
             }
             // Constraints follow the final pose even for avatars without an active clip.
             avatar.model.withLock {

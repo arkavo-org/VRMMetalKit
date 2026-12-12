@@ -317,7 +317,7 @@ public final class AnimationLayerCompositor {
         guard let model = model else { return }
 
         // Update all enabled layers
-        for layer in layers where layer.isEnabled {
+        for layer in layers where layer.isEnabled && !(layer is IKLayer) {
             layer.update(deltaTime: deltaTime, context: context)
         }
 
@@ -327,7 +327,7 @@ public final class AnimationLayerCompositor {
         compositedMorphs.removeAll(keepingCapacity: true)
 
         // Composite outputs from lowest to highest priority using a single reusable scratch buffer
-        for layer in layers where layer.isEnabled {
+        for layer in layers where layer.isEnabled && !(layer is IKLayer) {
             scratchOutput.reset()
             layer.evaluate(into: &scratchOutput)
             compositeOutput(scratchOutput)
@@ -335,6 +335,12 @@ public final class AnimationLayerCompositor {
 
         // Apply to model
         applyToModel(model: model)
+        for case let ik as IKLayer in layers where ik.isEnabled {
+            ik.applyAfterPose(to: model, deltaTime: deltaTime, context: context) { bone, rotation in
+                guard let base = basePoseRotations[bone] else { return }
+                compositedBones[bone, default: .identity].rotation = base.inverse * rotation
+            }
+        }
     }
 
     /// Apply only morph weights without affecting bone transforms
