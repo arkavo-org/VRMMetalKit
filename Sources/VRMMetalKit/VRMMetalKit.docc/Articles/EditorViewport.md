@@ -108,7 +108,7 @@ Findings name the frame, spring, joint, measured value, ``VRMSimulationTolerance
 
 ## Limitations
 
-- ``VRMEditorViewport`` needs an Apple7 or newer GPU, so it is not available in the simulator. Picking tests the pixel centre once, so under MSAA a partly covered edge pixel can answer for its neighbour.
+- ``VRMEditorViewport`` needs an Apple7 GPU (A14, M1) or newer. Creating one throws in the simulator, because picking reads back its render target and simulators cannot. Picking tests the pixel centre once, so under MSAA a partly covered edge pixel can answer for its neighbour.
 - Frames drawn through the compositor or with several views are not recorded for picking.
 - The selection outline, bones and colliders draw on top of nearer surfaces. UV and weight fills are hidden by them.
 - A replacement drops attached cosmetics. Attach them again to `session.model`.

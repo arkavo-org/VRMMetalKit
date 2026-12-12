@@ -165,7 +165,7 @@ extension VRMEditorViewportError: LocalizedError {
 
             GPU '\(name)' has no barycentric-coordinate support (Apple GPU family 7 or later is required).
 
-            Suggestion: Run the editor viewport on an Apple Silicon Mac or an A14-class or newer device.
+            Suggestion: Run the editor viewport on an Apple Silicon Mac or an A14-class or newer device, not in a simulator.
             """
         case .allocationFailed(let what):
             return """
