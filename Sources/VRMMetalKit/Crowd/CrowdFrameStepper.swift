@@ -217,7 +217,7 @@ public final class CrowdFrameStepper {
 
         for avatar in avatars {
             // Phase 0a: animation (applies to bones + internal updateNodeTransforms).
-            avatar.player.update(deltaTime: dt, model: avatar.model)
+            avatar.player.update(deltaTime: dt, model: avatar.model, deferConstraints: true)
             // Phase 0b: scripted placement/motion on the scene root(s), via T/R/S.
             let offset = CrowdPlacement.rootTranslation(
                 avatarIndex: avatar.index, avatarCount: avatars.count, halfSeparation: halfSep)
@@ -295,6 +295,10 @@ public final class CrowdFrameStepper {
                         avatar.model.updateNodeTransforms()
                     }
                 }
+            }
+            // Constraints follow the final pose even for avatars without an active clip.
+            avatar.model.withLock {
+                avatar.player.solveConstraintsLocked(on: avatar.model)
             }
         }
         // Phase 1+2: snapshot all (post-motion, post-yield poses), inject union-minus-self.
