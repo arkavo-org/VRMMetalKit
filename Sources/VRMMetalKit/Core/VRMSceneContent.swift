@@ -179,6 +179,41 @@ public final class VRMModelEditor {
         materialsDirty = true
     }
 
+    /// Replaces the pixels of `model.textures[index]` with straight-alpha RGBA8 data, keeping
+    /// everything the loader derived from the file.
+    ///
+    /// Colour space, mip chain, block compression and sampler stay as they were, and alpha is
+    /// treated as coverage when a masked or blended material uses the texture as its base
+    /// colour. The result therefore matches a fresh load of the exported file, which
+    /// ``replaceTexture(at:rgba8Data:width:height:bytesPerRow:sRGB:mipmapped:alphaIsCoverage:blockCompress:sampler:device:)``
+    /// only does when its arguments repeat the loader's choices.
+    public func replaceTexturePixels(
+        at index: Int,
+        rgba8Data: Data,
+        width: Int,
+        height: Int,
+        bytesPerRow: Int? = nil
+    ) throws {
+        guard let texture = model.textures[safe: index], let current = texture.mtlTexture else {
+            throw VRMError.invalidEdit("texture \(index) has no pixels to replace (count: \(model.textures.count))")
+        }
+        let isSRGB: Bool, isCompressed: Bool
+        switch current.pixelFormat {
+        case .rgba8Unorm, .bgra8Unorm: (isSRGB, isCompressed) = (false, false)
+        case .rgba8Unorm_srgb, .bgra8Unorm_srgb: (isSRGB, isCompressed) = (true, false)
+        case .bc7_rgbaUnorm_srgb: (isSRGB, isCompressed) = (true, true)
+        default:
+            throw VRMError.invalidEdit("texture \(index) has pixel format \(current.pixelFormat.rawValue), which RGBA8 data cannot replace")
+        }
+        let coverage = isSRGB && model.materials.contains {
+            $0.baseColorTexture === texture && $0.alphaMode != .opaque
+        }
+        try replaceTexture(
+            at: index, rgba8Data: rgba8Data, width: width, height: height, bytesPerRow: bytesPerRow,
+            sRGB: isSRGB, mipmapped: current.mipmapLevelCount > 1 || current.width * current.height == 1,
+            alphaIsCoverage: coverage, blockCompress: isCompressed, device: current.device)
+    }
+
     /// Replaces the GPU texture backing `model.textures[index]` with an already-allocated
     /// `MTLTexture` (such as an ASTC, BC7, or pre-uploaded RGBA8 texture).
     public func replaceTexture(

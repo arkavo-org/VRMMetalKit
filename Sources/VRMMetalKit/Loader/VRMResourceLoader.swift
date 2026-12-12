@@ -519,7 +519,7 @@ internal enum VRMResourceLoader {
 
         for (index, gltfNode) in gltfNodes.enumerated() {
             guard let childIndices = gltfNode.children else { continue }
-            for childIndex in childIndices where childIndex < nodes.count {
+            for childIndex in childIndices where nodes.indices.contains(childIndex) {
                 let childNode = nodes[childIndex]
                 if let existingParent = childNode.parent {
                     vrmLog("⚠️ [HIERARCHY] Node \(childIndex) ('\(childNode.name ?? "unnamed")') already has parent '\(existingParent.name ?? "unnamed")'. Skipping re-parenting to '\(nodes[index].name ?? "unnamed")'.")
@@ -527,6 +527,13 @@ internal enum VRMResourceLoader {
                 }
                 if nodes[index].children.contains(where: { $0 === childNode }) {
                     vrmLog("⚠️ [HIERARCHY] Node \(childIndex) is already a child of '\(nodes[index].name ?? "unnamed")'. Skipping duplicate add.")
+                    continue
+                }
+                // Every ancestor walk relies on parent links ending at a root.
+                var ancestor: VRMNode? = nodes[index]
+                while let node = ancestor, node !== childNode { ancestor = node.parent }
+                if ancestor != nil {
+                    vrmLog("⚠️ [HIERARCHY] Node \(childIndex) ('\(childNode.name ?? "unnamed")') is an ancestor of '\(nodes[index].name ?? "unnamed")'. Skipping the link that would close a cycle.")
                     continue
                 }
                 if offline {

@@ -110,10 +110,43 @@ extension VRMModel {
         }
         let shape = VRMStagedEdit.Shape(copy)
         let editor = VRMModelEditor(model: copy)
-        try copy.withLock { try body(editor) }
+        let coverage = Self.coverageTextures(of: copy)
+        try copy.withLock {
+            try body(editor)
+            try Self.rebuildMipmaps(from: coverage, in: editor)
+        }
         let edit = VRMStagedEdit(target: self, base: base, editor: editor, textureOrigins: origins)
         try edit.validate(originalShape: shape)
         return edit
+    }
+
+    /// Textures whose alpha is coverage: base colour of a masked or blended material.
+    private static func coverageTextures(of model: VRMModel) -> Set<Int> {
+        let used = Set(model.materials.filter { $0.alphaMode != .opaque }
+            .compactMap { $0.baseColorTexture.map(ObjectIdentifier.init) })
+        return Set(model.textures.indices.filter { used.contains(ObjectIdentifier(model.textures[$0])) })
+    }
+
+    /// The loader averages mip levels by alpha for textures used as coverage. When an edit
+    /// moves a texture in or out of that use, its levels are built again, or the preview
+    /// would differ from the reloaded file wherever the texture is minified.
+    /// Block-compressed textures keep their levels.
+    private static func rebuildMipmaps(from before: Set<Int>, in editor: VRMModelEditor) throws {
+        let after = coverageTextures(of: editor.model)
+        for index in before.symmetricDifference(after) {
+            guard let texture = editor.model.textures[safe: index]?.mtlTexture,
+                  texture.pixelFormat == .rgba8Unorm_srgb, texture.mipmapLevelCount > 1,
+                  texture.storageMode != .private else { continue }
+            let rowBytes = texture.width * 4
+            var pixels = Data(count: rowBytes * texture.height)
+            pixels.withUnsafeMutableBytes {
+                texture.getBytes($0.baseAddress!, bytesPerRow: rowBytes,
+                                 from: MTLRegionMake2D(0, 0, texture.width, texture.height), mipmapLevel: 0)
+            }
+            try editor.replaceTexture(
+                at: index, rgba8Data: pixels, width: texture.width, height: texture.height,
+                alphaIsCoverage: after.contains(index), device: texture.device)
+        }
     }
 
     /// Applies `body` as one all-or-nothing update: ``stageEdit(_:)`` then

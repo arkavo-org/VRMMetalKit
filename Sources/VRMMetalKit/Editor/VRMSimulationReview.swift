@@ -137,6 +137,7 @@ public struct VRMSimulationComparison: Sendable, Codable {
 public enum VRMSimulationReviewError: Error, Equatable {
     case noModel
     case notRepeatable
+    case invalidTiming(timestep: Double, duration: Double)
     case commandQueueUnavailable
 }
 
@@ -156,6 +157,14 @@ extension VRMSimulationReviewError: LocalizedError {
             Its spring bones run asynchronously, so results depend on GPU timing.
 
             Suggestion: Create the review renderer with `RendererConfig(synchronousSpringBone: true)`.
+            """
+        case .invalidTiming(let timestep, let duration):
+            return """
+            ❌ Invalid review timing
+
+            A timestep of \(timestep) s over \(duration) s does not give a playable number of frames.
+
+            Suggestion: Use a timestep between 0.001 s and 0.1 s and a motion between 0 s and 600 s long.
             """
         case .commandQueueUnavailable:
             return """
@@ -201,6 +210,9 @@ public final class VRMSimulationReview {
     ) throws {
         guard let model = renderer.model else { throw VRMSimulationReviewError.noModel }
         guard renderer.config.synchronousSpringBone else { throw VRMSimulationReviewError.notRepeatable }
+        guard (0.001...0.1).contains(timestep), (0...600).contains(motion.duration) else {
+            throw VRMSimulationReviewError.invalidTiming(timestep: timestep, duration: motion.duration)
+        }
         guard let queue = MetalQueueFactory.makeCommandQueue(device: renderer.device) else {
             throw VRMSimulationReviewError.commandQueueUnavailable
         }
@@ -378,7 +390,7 @@ struct VRMSimulationAnalysis {
         let joints: SIMD4<UInt32>
         let weights: SIMD4<Float>
         let expected: SIMD3<Float>
-        /// Weight on joints below the strand's first.
+        /// Share of the weight that is on joints below the strand's first, 0...1.
         let lowerWeight: Float
     }
 
@@ -479,18 +491,19 @@ struct VRMSimulationAnalysis {
                 let a = attributes.contents().bindMemory(to: VRMAttributeVertex.self, capacity: primitive.vertexCount)
                 for index in 0..<primitive.vertexCount {
                     let joints = a[index].joints, weights = a[index].weights
-                    var own: Float = 0, lower: Float = 0
-                    for slot in 0..<4 {
-                        guard weights[slot] > 0, let position = depth[safe: Int(joints[slot])] ?? nil else { continue }
+                    var own: Float = 0, lower: Float = 0, total: Float = 0
+                    for slot in 0..<4 where weights[slot] > 0 && weights[slot].isFinite {
+                        total += weights[slot]
+                        guard let position = depth[safe: Int(joints[slot])] ?? nil else { continue }
                         own += weights[slot]
                         if position > 0 { lower += weights[slot] }
                     }
-                    guard own > 0.5 else { continue }
+                    guard total > 0, own / total > 0.5 else { continue }
                     let world = skinned(p[index].position, joints, weights, palette)
                     guard simd_distance(world, root) < radius else { continue }
                     result.append(ScalpPoint(
                         skin: skin, position: p[index].position, joints: joints, weights: weights,
-                        expected: toAnchor.point(world), lowerWeight: lower))
+                        expected: toAnchor.point(world), lowerWeight: lower / total))
                 }
             }
         }
@@ -610,7 +623,7 @@ struct VRMSimulationAnalysis {
 
     private mutating func observeContacts(_ strandIndex: Int, _ joint: Int, position: SIMD3<Float>, frame: Int) {
         let strand = strands[strandIndex]
-        let needed = max(1, Int((tolerances.penetrationDuration / timestep).rounded()))
+        let needed = max(1, Int((simd_clamp(tolerances.penetrationDuration, 0, 600) / timestep).rounded()))
         for collider in strand.colliders {
             guard let shape = colliders[safe: collider], let node = model.nodes[safe: shape.node] else { continue }
             let key = Key(kind: .persistentPenetration, strand: strandIndex, joint: joint, collider: collider)
@@ -649,7 +662,7 @@ struct VRMSimulationAnalysis {
         // does so through the weights it was given.
         report(Key(kind: .scalpSeparation, strand: strandIndex, joint: 0, collider: -1), frame: frame,
                value: worst.distance, tolerance: tolerances.scalpSeparation, cause: .authoredSetup,
-               detail: "a vertex at the root moved with the strand; \(Int(worst.lower * 100))% of its weight is on lower joints")
+               detail: "a vertex at the root moved with the strand; \(Int((worst.lower * 100).rounded()))% of its weight is on lower joints")
     }
 
     func jointDescriptions(override: VRMSpringBoneOverride) -> [VRMSimulationRecording.Joint] {

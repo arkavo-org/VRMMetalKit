@@ -13,6 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 //
+import GLTFCore
 import XCTest
 import Metal
 import simd
@@ -107,6 +108,24 @@ final class SimulationReviewTests: XCTestCase {
             XCTAssertLessThan(simd_length(motion.pose(motion.duration).rootTranslation), 1e-3, motion.name)
         }
         XCTAssertEqual(VRMReviewMotion.standard.count, 7)
+    }
+
+    func testNodeCyclesInAFileAreBroken() throws {
+        let json = #"{"asset":{"version":"2.0"},"nodes":[{"children":[1]},{"children":[2,0]},{"children":[0,2,-1,9]}]}"#
+        let document = try JSONDecoder().decode(GLTFDocument.self, from: Data(json.utf8))
+        let nodes = VRMResourceLoader.buildNodeHierarchy(document: document, isVRM0: false, offline: true)
+        XCTAssertEqual(nodes.map { $0.parent?.index }, [nil, 0, 1])
+        XCTAssertFalse(nodes[2].isEffectivelyHidden)
+    }
+
+    func testUnusableTimingIsRejected() throws {
+        let model = try EditorFixture.makeAvatar(device: device)
+        let renderer = EditorFixture.makeRenderer(model, device: device)
+        for timestep in [0, -1, .nan, .infinity] as [Double] {
+            XCTAssertThrowsError(try VRMSimulationReview(renderer: renderer, motion: swing, timestep: timestep))
+        }
+        let endless = VRMReviewMotion(name: "endless", duration: .infinity) { _ in VRMReviewPose() }
+        XCTAssertThrowsError(try VRMSimulationReview(renderer: renderer, motion: endless))
     }
 
     func testAsynchronousRendererIsRejected() throws {
