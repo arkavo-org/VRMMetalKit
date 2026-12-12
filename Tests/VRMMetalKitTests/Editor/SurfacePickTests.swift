@@ -264,6 +264,43 @@ final class SurfacePickTests: XCTestCase {
         XCTAssertEqual(simd_distance(second.worldPosition, moved), 0, accuracy: 0.02)
     }
 
+    func testEyelashIsPickedWhereTheBlinkPutsIt() throws {
+        let model = try EditorFixture.makeAvatar(device: device, spring: false)
+        let selection = try EditorFixture.addEyelash(to: model, device: device)
+        let renderer = EditorFixture.makeRenderer(model, device: device)
+        // Texture columns are 5 cm wide: the first is lash, the second is a gap.
+        let lash = pixel(-0.325, 1.2), gap = pixel(-0.275, 1.2), closedLash = pixel(-0.325, 1.1)
+        let open = try XCTUnwrap(try pick([renderer], at: lash))
+        XCTAssertEqual(open.materialName, "Eyelash")
+        XCTAssertEqual(try pick([renderer], at: gap)?.materialName, "Body")
+        XCTAssertEqual(try pick([renderer], at: closedLash)?.materialName, "Body")
+
+        renderer.setExpression(.blink, weight: 1)
+        _ = try draw([renderer])
+        XCTAssertEqual(try pick([renderer], at: lash)?.materialName, "Body")
+        let closed = try XCTUnwrap(try pick([renderer], at: closedLash))
+        XCTAssertEqual(closed.materialName, "Eyelash")
+        XCTAssertEqual(closed.mesh, selection.mesh)
+        XCTAssertEqual(closed.worldPosition.y, world(closedLash).y, accuracy: 1e-3)
+        let uv = try XCTUnwrap(closed.uv)
+        XCTAssertEqual(uv.y, (1.12 - world(closedLash).y) / 0.04, accuracy: 0.01, "the UV moves with the surface")
+    }
+
+    /// Two layers of cloth 2 mm apart, the outer one open at one side and drawn first.
+    func testCloseGarmentLayersAreToldApart() throws {
+        let model = try EditorFixture.makeAvatar(device: device, spring: false)
+        try EditorFixture.add(
+            "Jacket", EditorFixture.card(center: [-0.2, 0.8], size: [0.2, 0.4], z: 0.012),
+            material: EditorFixture.material("Jacket", color: [0.1, 0.3, 0.1, 1]), to: model, device: device)
+        try EditorFixture.add(
+            "Shirt", EditorFixture.card(center: [-0.1, 0.8], size: [0.4, 0.4], z: 0.010),
+            material: EditorFixture.material("Shirt", color: [0.9, 0.9, 0.8, 1]), to: model, device: device)
+        let renderer = EditorFixture.makeRenderer(model, device: device)
+        XCTAssertEqual(try pick([renderer], at: pixel(-0.2, 0.8))?.materialName, "Jacket")
+        XCTAssertEqual(try pick([renderer], at: pixel(0, 0.8))?.materialName, "Shirt")
+        XCTAssertEqual(try pick([renderer], at: pixel(0.2, 0.8))?.materialName, "Body")
+    }
+
     func testInstancesOfOneAssetAreToldApart() throws {
         let (left, leftRenderer) = try makeStill()
         let (right, rightRenderer) = try makeStill()

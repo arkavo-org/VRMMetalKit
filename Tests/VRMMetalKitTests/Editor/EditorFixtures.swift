@@ -205,6 +205,49 @@ enum EditorFixture {
             augmentSpringBoneColliders: false)
     }
 
+    /// Adds a rigid mesh drawn by its own node, in front of the body card.
+    @discardableResult
+    static func add(
+        _ name: String, _ geometry: (vertices: [VRMVertex], indices: [UInt16]), material: VRMMaterial,
+        morph: ((VRMVertex) -> SIMD3<Float>)? = nil, to model: VRMModel, device: MTLDevice
+    ) throws -> VRMSurfaceSelection {
+        let primitive = primitive(geometry, material: model.materials.count, skinned: false, device: device)
+        if let morph {
+            var target = VRMMorphTarget(name: "morph")
+            target.positionDeltas = geometry.vertices.map(morph)
+            primitive.morphTargets = [target]
+            primitive.createMorphTargetBuffers(device: device)
+        }
+        let mesh = VRMMesh(name: name)
+        mesh.primitives = [primitive]
+        let node = VRMNode(index: model.nodes.count, name: name, mesh: model.meshes.count)
+        node.updateWorldTransform()
+        let selection = VRMSurfaceSelection(model: model, node: node.index, mesh: model.meshes.count, primitive: 0)
+        model.materials.append(material)
+        model.meshes.append(mesh)
+        model.nodes.append(node)
+        try model.edit { $0.markTopologyModified() }
+        return selection
+    }
+
+    /// Eyelash strip with a fringe cut into its texture, lowered 0.1 m by the blink expression.
+    static func addEyelash(to model: VRMModel, device: MTLDevice) throws -> VRMSurfaceSelection {
+        var data = Data()
+        for _ in 0..<4 { for x in 0..<4 { data.append(contentsOf: [255, 255, 255, x % 2 == 0 ? 255 : 0]) } }
+        let lash = material("Eyelash", color: [0.1, 0.05, 0.05, 1])
+        lash.baseColorTexture = try VRMTexture.makeRGBA8(
+            data: data, width: 4, height: 4, mipmapped: false, name: "lash", device: device)
+        lash.alphaMode = .mask
+        lash.alphaCutoff = 0.5
+        let selection = try add(
+            "Eyelash", card(center: [-0.25, 1.2], size: [0.2, 0.04], z: 0.02), material: lash,
+            morph: { _ in [0, -0.1, 0] }, to: model, device: device)
+        model.expressions?.preset[.blink]?.morphTargetBinds = [
+            VRMMorphTargetBind(node: selection.node, index: 0, weight: 1, meshIndex: selection.mesh),
+        ]
+        return selection
+    }
+
     static func hairSpring(stiffness: Float = 1) -> VRMSpringBone {
         var spring = VRMSpring(name: "Hair")
         spring.joints = [NodeIndex.hair0, NodeIndex.hair1, NodeIndex.hair2].map { index in

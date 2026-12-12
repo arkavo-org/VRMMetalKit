@@ -178,4 +178,29 @@ final class ViewportOverlayTests: XCTestCase {
         // Capsule side line at x = -0.7, y 0.6...0.9.
         XCTAssertGreaterThan((17...21).map { Int(EditorFixture.pixel(colliders, $0, 80).y) }.max() ?? 0, 100)
     }
+
+    func testMorphDeltasRunFromTheNeutralToTheMorphedVertex() throws {
+        let model = try EditorFixture.makeAvatar(device: device, spring: false)
+        let lash = try EditorFixture.addEyelash(to: model, device: device)
+        let renderer = EditorFixture.makeRenderer(model, device: device)
+        let viewport = try VRMEditorViewport(device: device, colorPixelFormat: .rgba8Unorm)
+        viewport.overlay.selection = lash
+        viewport.overlay.options = .morphDeltas
+        _ = try draw(viewport, renderer)
+        XCTAssertTrue(viewport.overlay.makeGeometry(for: renderer).segments.isEmpty, "no morph is active")
+
+        renderer.setExpression(.blink, weight: 0.5)
+        viewport.overlay.options = []
+        let plain = try draw(viewport, renderer)
+        viewport.overlay.options = .morphDeltas
+        let image = try draw(viewport, renderer)
+        let segments = viewport.overlay.makeGeometry(for: renderer).segments
+        XCTAssertEqual(segments.count, 4)
+        for segment in segments {
+            XCTAssertEqual(simd_distance(segment.finish - segment.start, [0, -0.05, 0]), 0, accuracy: 1e-5)
+        }
+        // Left edge x = -0.35, between the neutral lower corner y = 1.18 and the morphed one.
+        let x = Int((1 - 0.35) * 64), y = Int((2 - 1.145) * 64)
+        XCTAssertTrue((x - 1...x + 1).contains { EditorFixture.pixel(image, $0, y) != EditorFixture.pixel(plain, $0, y) })
+    }
 }
