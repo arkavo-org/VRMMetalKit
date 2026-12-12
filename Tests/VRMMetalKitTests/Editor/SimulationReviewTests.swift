@@ -226,6 +226,63 @@ final class SimulationReviewTests: XCTestCase {
         }
     }
 
+    /// Only colliders the solver applies to a strand count, and a synthesised one is not the file's fault.
+    func testContactsFollowTheSolversColliderRules() throws {
+        let overlapping = VRMCollider(node: EditorFixture.NodeIndex.hips, shape: .sphere(offset: [0, 0.3, 0.1], radius: 0.04))
+        func finding(_ change: (inout VRMSpringBone) -> Void) throws -> VRMSimulationFinding? {
+            let model = try EditorFixture.makeAvatar(device: device)
+            var springBone = try XCTUnwrap(model.springBone)
+            change(&springBone)
+            model.springBone = springBone
+            var analysis = analysis(model)
+            for frame in 0..<20 { _ = analysis.observe(frame: frame, solver: []) }
+            return analysis.finish().first { $0.kind == .persistentPenetration }
+        }
+        XCTAssertEqual(try finding { $0.syntheticColliders = [overlapping] }?.cause, .runtimeAugmentation)
+        XCTAssertNil(try finding {
+            $0.syntheticColliders = [overlapping]
+            $0.springs[0].name = "Bust"
+        }, "bust strands do not collide with synthesised colliders")
+        XCTAssertEqual(try finding {
+            $0.colliders = [overlapping]
+            $0.colliderGroups = [VRMColliderGroup(name: "body", colliders: [0])]
+            $0.springs[0].colliderGroups = []
+        }?.cause, .authoredSetup, "a strand without groups collides with everything")
+        XCTAssertNil(try finding {
+            $0.colliders = [overlapping]
+            $0.colliderGroups = [VRMColliderGroup(name: "other", colliders: []), VRMColliderGroup(name: "body", colliders: [0])]
+            $0.springs[0].colliderGroups = [0]
+        })
+    }
+
+    func testStretchAgainstAnOverlappingColliderIsNotTheSolvers() throws {
+        let model = try EditorFixture.makeAvatar(device: device)
+        model.springBone?.syntheticColliders = [
+            VRMCollider(node: EditorFixture.NodeIndex.hips, shape: .sphere(offset: [0, 0.3, 0.1], radius: 0.04)),
+        ]
+        var analysis = analysis(model)
+        _ = analysis.observe(frame: 0, solver: [[0, 1.5, 0.1], [0, 1.35, 0.1], [0, 1.1, 0.1]])
+        let finding = try XCTUnwrap(analysis.finish().first { $0.kind == .segmentStretch })
+        XCTAssertEqual(finding.cause, .runtimeAugmentation)
+        XCTAssertEqual(finding.collider, 0)
+    }
+
+    /// Hair fully weighted to the first joint still moves when that joint turns.
+    func testScalpMotionFromATurningRootIsNotBlamedOnWeights() throws {
+        let model = try EditorFixture.makeAvatar(device: device)
+        try model.edit { editor in
+            editor.model.meshes[EditorFixture.hairMesh].primitives = [EditorFixture.primitive(
+                EditorFixture.card(center: [0, 1.35], size: [0.02, 0.3], z: 0.1, columns: 1, rows: 12),
+                material: EditorFixture.hairMaterial, skinned: true, device: device)]
+            editor.markTopologyModified()
+        }
+        var analysis = analysis(model)
+        turn(model, EditorFixture.NodeIndex.hair0, 0.8)
+        _ = analysis.observe(frame: 0, solver: [])
+        let finding = try XCTUnwrap(analysis.finish().first { $0.kind == .scalpSeparation })
+        XCTAssertEqual(finding.cause, .undetermined)
+    }
+
     func testBriefContactIsNotPersistent() throws {
         let model = try EditorFixture.makeAvatar(device: device)
         model.springBone?.colliders = [VRMCollider(node: EditorFixture.NodeIndex.hips, shape: .sphere(offset: [0.1, 0.3, 0.1], radius: 0.04))]

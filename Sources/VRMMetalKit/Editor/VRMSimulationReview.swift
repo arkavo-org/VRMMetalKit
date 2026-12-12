@@ -56,6 +56,9 @@ public struct VRMSimulationFinding: Sendable, Equatable, Codable {
         /// The file's own data: skin weights, a rest pose that already overlaps, a spring
         /// whose colliders are missing.
         case authoredSetup
+        /// A collider VRMMetalKit synthesised at load overlaps the strand at rest. The file is
+        /// not at fault, and other runtimes will not show it.
+        case runtimeAugmentation
         /// The solver broke a constraint it was given.
         case solver
         /// The recorded data does not separate the two.
@@ -71,7 +74,8 @@ public struct VRMSimulationFinding: Sendable, Equatable, Codable {
     public var spring: String
     public var joint: Int
     public var jointName: String
-    /// Index into the spring setup's colliders, for penetrations.
+    /// The collider involved, as an index into the authored colliders followed by the
+    /// synthesised ones.
     public var collider: Int?
     public var value: Float
     public var tolerance: Float
@@ -390,6 +394,8 @@ struct VRMSimulationAnalysis {
         let joints: SIMD4<UInt32>
         let weights: SIMD4<Float>
         let expected: SIMD3<Float>
+        /// The bind position in the space of the strand's first joint.
+        let inRoot: SIMD3<Float>
         /// Share of the weight that is on joints below the strand's first, 0...1.
         let lowerWeight: Float
     }
@@ -406,6 +412,8 @@ struct VRMSimulationAnalysis {
     private let timestep: Double
     private let strands: [Strand]
     private let colliders: [VRMCollider]
+    /// Index in ``colliders`` of the first synthesised one.
+    private let firstSynthetic: Int
     private let restPenetration: [Key: Float]
     private var previous: [SIMD3<Float>] = []
     private var contactStart: [Key: Int] = [:]
@@ -418,7 +426,8 @@ struct VRMSimulationAnalysis {
         let springBone = model.springBone ?? VRMSpringBone()
         colliders = springBone.colliders + springBone.syntheticColliders
         let bind = Self.bindMatrices(model)
-        let synthetic = springBone.colliders.count..<(springBone.colliders.count + springBone.syntheticColliders.count)
+        firstSynthetic = springBone.colliders.count
+        let reachable = Self.reachableColliders(model, springBone)
 
         var strands: [Strand] = []
         for (index, spring) in springBone.springs.enumerated() {
@@ -426,11 +435,10 @@ struct VRMSimulationAnalysis {
             guard nodes.count == spring.joints.count, !nodes.isEmpty else { continue }
             let positions = nodes.map { (bind[ObjectIdentifier($0)] ?? matrix_identity_float4x4).point(.zero) }
             let rest = zip(positions, positions.dropFirst()).map { simd_distance($0, $1) }
-            let assigned = spring.colliderGroups.flatMap { springBone.colliderGroups[safe: $0]?.colliders ?? [] }
             strands.append(Strand(
                 name: spring.name ?? "spring \(index)", joints: spring.joints, nodes: nodes, anchor: nodes[0].parent,
                 length: max(rest.reduce(0, +), 1e-3), restLengths: rest,
-                colliders: Array(Set(assigned)).sorted() + Array(synthetic),
+                colliders: reachable[index] ?? [],
                 scalp: Self.scalpPoints(
                     model: model, nodes: nodes, bind: bind, length: rest.reduce(0, +), band: tolerances.scalpBand)))
         }
@@ -449,6 +457,30 @@ struct VRMSimulationAnalysis {
             }
         }
         restPenetration = overlap
+    }
+
+    /// For each spring, the colliders the solver lets its joints touch, from the solver's own masks.
+    private static func reachableColliders(_ model: VRMModel, _ springBone: VRMSpringBone) -> [Int: [Int]] {
+        guard let layout = model.withLock({ try? ComposedSpringBoneLayout.build(model: model, enforceCosmeticBudget: false) }) else {
+            return [:]
+        }
+        // The layout leaves out colliders on missing nodes and synthesised planes.
+        var masks: [(index: Int, mask: UInt32)] = []
+        var authored = layout.authoredColliders.makeIterator(), synthetic = layout.syntheticColliders.makeIterator()
+        for (index, collider) in springBone.colliders.enumerated() where model.nodes.indices.contains(collider.node) {
+            if let composed = authored.next() { masks.append((index, composed.groupMask)) }
+        }
+        for (index, collider) in springBone.syntheticColliders.enumerated() where model.nodes.indices.contains(collider.node) {
+            if case .plane = collider.shape { continue }
+            if let composed = synthetic.next() { masks.append((springBone.colliders.count + index, composed.groupMask)) }
+        }
+        var chains = layout.chains.filter(\.sourceIsHost).makeIterator()
+        var result: [Int: [Int]] = [:]
+        for (index, spring) in springBone.springs.enumerated() where !spring.joints.isEmpty {
+            guard let chain = chains.next() else { break }
+            result[index] = masks.filter { $0.mask & chain.colliderGroupMask != 0 }.map(\.index)
+        }
+        return result
     }
 
     private static func bindMatrices(_ model: VRMModel) -> [ObjectIdentifier: float4x4] {
@@ -472,7 +504,7 @@ struct VRMSimulationAnalysis {
     ) -> [ScalpPoint] {
         guard let anchor = nodes[0].parent, let anchorBind = bind[ObjectIdentifier(anchor)],
               let rootBind = bind[ObjectIdentifier(nodes[0])] else { return [] }
-        let root = rootBind.point(.zero), toAnchor = anchorBind.inverse
+        let root = rootBind.point(.zero), toAnchor = anchorBind.inverse, toRoot = rootBind.inverse
         let radius = max(length * band, 0.005)
         let members = Dictionary(uniqueKeysWithValues: nodes.enumerated().map { (ObjectIdentifier($1), $0) })
         var result: [ScalpPoint] = []
@@ -503,7 +535,7 @@ struct VRMSimulationAnalysis {
                     guard simd_distance(world, root) < radius else { continue }
                     result.append(ScalpPoint(
                         skin: skin, position: p[index].position, joints: joints, weights: weights,
-                        expected: toAnchor.point(world), lowerWeight: lower / total))
+                        expected: toAnchor.point(world), inRoot: toRoot.point(world), lowerWeight: lower / total))
                 }
             }
         }
@@ -548,14 +580,16 @@ struct VRMSimulationAnalysis {
 
     private mutating func report(
         _ key: Key, frame: Int, value: Float, tolerance: Float,
-        cause: VRMSimulationFinding.Cause, detail: @autoclosure () -> String
+        cause: VRMSimulationFinding.Cause, collider: Int? = nil, detail: @autoclosure () -> String
     ) {
+        let collider = collider ?? (key.collider >= 0 ? key.collider : nil)
         if var existing = findings[key] {
             guard value > existing.value || value.isNaN else { return }
             existing.value = value
             existing.worstFrame = frame
             existing.detail = detail()
             existing.cause = cause
+            existing.collider = collider
             findings[key] = existing
             return
         }
@@ -563,7 +597,7 @@ struct VRMSimulationAnalysis {
         findings[key] = VRMSimulationFinding(
             kind: key.kind, cause: cause, frame: frame, worstFrame: frame, spring: strand.name,
             joint: strand.nodes[key.joint].index, jointName: strand.nodes[key.joint].name ?? "node \(strand.nodes[key.joint].index)",
-            collider: key.collider >= 0 ? key.collider : nil, value: value, tolerance: tolerance, detail: detail())
+            collider: collider, value: value, tolerance: tolerance, detail: detail())
     }
 
     /// Judges the current transforms and returns every joint's world position.
@@ -598,9 +632,7 @@ struct VRMSimulationAnalysis {
                         let length = simd_distance(solver[first + jointIndex], solver[first + jointIndex - 1])
                         let stretch = abs(length / rest - 1)
                         if stretch > tolerances.stretchFraction {
-                            report(Key(kind: .segmentStretch, strand: strandIndex, joint: jointIndex, collider: -1),
-                                   frame: frame, value: stretch, tolerance: tolerances.stretchFraction, cause: .solver,
-                                   detail: "solver segment is \(length) m, rest length \(rest) m")
+                            reportStretch(strandIndex, jointIndex, length: length, rest: rest, value: stretch, frame: frame)
                         }
                     }
                 }
@@ -609,6 +641,35 @@ struct VRMSimulationAnalysis {
         }
         previous = relative
         return positions
+    }
+
+    private func origin(of collider: Int) -> VRMSimulationFinding.Cause {
+        collider < firstSynthetic ? .authoredSetup : .runtimeAugmentation
+    }
+
+    /// A segment cannot keep its length while a collider that overlaps it at rest pushes one end out.
+    private mutating func reportStretch(
+        _ strandIndex: Int, _ joint: Int, length: Float, rest: Float, value: Float, frame: Int
+    ) {
+        let strand = strands[strandIndex]
+        var conflict: (collider: Int, overlap: Float)?
+        for end in [joint - 1, joint] where end > 0 {
+            for collider in strand.colliders {
+                let overlap = restPenetration[Key(kind: .persistentPenetration, strand: strandIndex, joint: end, collider: collider)] ?? 0
+                guard overlap > max(tolerances.penetrationDepth, conflict?.overlap ?? 0),
+                      let shape = colliders[safe: collider], let node = model.nodes[safe: shape.node],
+                      Self.penetration(
+                        of: strand.nodes[end].worldMatrix.point(.zero), radius: strand.joints[end].hitRadius,
+                        in: shape.shape, transform: node.worldMatrix) > -tolerances.penetrationDepth else { continue }
+                conflict = (collider, overlap)
+            }
+        }
+        // One finding per segment, whichever colliders it meets along the way.
+        let key = Key(kind: .segmentStretch, strand: strandIndex, joint: joint, collider: -1)
+        let lengths = "solver segment is \(length) m, rest length \(rest) m"
+        report(key, frame: frame, value: value, tolerance: tolerances.stretchFraction,
+               cause: conflict.map { origin(of: $0.collider) } ?? .solver, collider: conflict?.collider,
+               detail: conflict.map { "\(lengths); collider \($0.collider) overlaps it by \($0.overlap) m at bind pose" } ?? lengths)
     }
 
     private mutating func observeMotion(_ strand: Int, _ joint: Int, index: Int, relative: [SIMD3<Float>], frame: Int) {
@@ -637,10 +698,10 @@ struct VRMSimulationAnalysis {
             contactStart[key] = start
             guard frame - start + 1 >= needed else { continue }
             let rest = restPenetration[key] ?? 0
-            let authored = rest > tolerances.penetrationDepth
+            let overlaps = rest > tolerances.penetrationDepth
             report(key, frame: start, value: depth, tolerance: tolerances.penetrationDepth,
-                   cause: authored ? .authoredSetup : .solver,
-                   detail: authored
+                   cause: overlaps ? origin(of: collider) : .solver,
+                   detail: overlaps
                        ? "the bind pose already overlaps by \(rest) m"
                        : "clear at bind pose, \(depth) m deep since frame \(start)")
         }
@@ -648,21 +709,29 @@ struct VRMSimulationAnalysis {
 
     private mutating func observeScalp(_ strandIndex: Int, toAnchor: float4x4, scale: Float, frame: Int) {
         var palettes: [ObjectIdentifier: [float4x4]] = [:]
-        var worst: (distance: Float, lower: Float) = (0, 0)
+        guard let root = strands[strandIndex].nodes.first else { return }
+        let rootToAnchor = toAnchor * root.worldMatrix
+        var worst: (distance: Float, turned: Float, lower: Float) = (0, 0, 0)
         for point in strands[strandIndex].scalp {
             let palette = palettes[ObjectIdentifier(point.skin)]
                 ?? zip(point.skin.joints, point.skin.inverseBindMatrices).map { $0.worldMatrix * $1 }
             palettes[ObjectIdentifier(point.skin)] = palette
             let current = toAnchor.point(Self.skinned(point.position, point.joints, point.weights, palette))
             let distance = simd_distance(current, point.expected) * scale
-            if distance > worst.distance { worst = (distance, point.lowerWeight) }
+            if distance > worst.distance {
+                worst = (distance, simd_distance(rootToAnchor.point(point.inRoot), point.expected) * scale, point.lowerWeight)
+            }
         }
         guard worst.distance > tolerances.scalpSeparation else { return }
-        // The strand's first joint turns in place, so a vertex that leaves the scalp
-        // does so through the weights it was given.
+        // Where the vertex would be if it followed the first joint alone separates a root
+        // that swings from weights that pull the vertex off with the rest of the strand.
+        let rootAlone = worst.turned > tolerances.scalpSeparation && worst.turned > worst.distance / 2
+        let share = "\(Int((worst.lower * 100).rounded()))% of its weight is on lower joints"
         report(Key(kind: .scalpSeparation, strand: strandIndex, joint: 0, collider: -1), frame: frame,
-               value: worst.distance, tolerance: tolerances.scalpSeparation, cause: .authoredSetup,
-               detail: "a vertex at the root moved with the strand; \(Int((worst.lower * 100).rounded()))% of its weight is on lower joints")
+               value: worst.distance, tolerance: tolerances.scalpSeparation, cause: rootAlone ? .undetermined : .authoredSetup,
+               detail: rootAlone
+                   ? "the first joint's own turn moves a vertex at the root by \(worst.turned) m; \(share)"
+                   : "a vertex at the root moved with the strand; \(share)")
     }
 
     func jointDescriptions(override: VRMSpringBoneOverride) -> [VRMSimulationRecording.Joint] {
