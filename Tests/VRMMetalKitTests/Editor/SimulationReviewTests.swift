@@ -1,0 +1,247 @@
+//
+// Copyright 2026 Arkavo
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+//
+import XCTest
+import Metal
+import simd
+@testable import VRMMetalKit
+
+@MainActor
+final class SimulationReviewTests: XCTestCase {
+    private var device: MTLDevice!
+
+    override func setUp() async throws { device = try EditorFixture.device() }
+
+    private let swing = VRMReviewMotion(name: "swing", duration: 1) { time in
+        var pose = VRMReviewPose()
+        pose.rotate(.head, degrees: 40 * Float(sin(2 * .pi * time)), axis: [0, 0, 1])
+        return pose
+    }
+
+    private func makeReview(
+        _ motion: VRMReviewMotion, _ change: (VRMModel) throws -> Void = { _ in }
+    ) throws -> VRMSimulationReview {
+        let model = try EditorFixture.makeAvatar(device: device)
+        try change(model)
+        return try VRMSimulationReview(renderer: EditorFixture.makeRenderer(model, device: device), motion: motion)
+    }
+
+    private func positions(_ review: VRMSimulationReview) -> [SIMD3<Float>] {
+        review.renderer.model!.nodes.map(\.worldPosition)
+    }
+
+    func testReplayAndSeekReachTheSameStrands() throws {
+        let review = try makeReview(swing)
+        let hair = EditorFixture.NodeIndex.hair2
+        let start = positions(review)
+        var history = [start]
+        while review.frame < 40 { review.step(); history.append(positions(review)) }
+        XCTAssertGreaterThan(simd_distance(history[15][hair], start[hair]), 0.02, "the strand moves")
+
+        review.seek(to: 17)
+        XCTAssertEqual(review.frame, 17)
+        XCTAssertEqual(positions(review), history[17])
+        review.seek(to: 31)
+        XCTAssertEqual(positions(review), history[31])
+        review.reset()
+        XCTAssertEqual(positions(review), start)
+    }
+
+    /// Warm-up settles the strands in the pose the avatar is in, whatever it did before.
+    func testWarmupSettlesInTheCurrentPose() throws {
+        let model = try EditorFixture.makeAvatar(device: device)
+        let renderer = EditorFixture.makeRenderer(model, device: device)
+        let hair = model.nodes[EditorFixture.NodeIndex.hair2]
+        for angle: Float in [1.2, -0.8] {
+            turn(model, EditorFixture.NodeIndex.head, angle)
+            renderer.warmupPhysics(steps: 120)
+            _ = try EditorFixture.render(renderer, device: device)
+            let settled = hair.worldPosition
+            for _ in 0..<240 { _ = try EditorFixture.render(renderer, device: device) }
+            XCTAssertLessThan(simd_distance(hair.worldPosition, settled), 0.01, "head at \(angle)")
+        }
+    }
+
+    func testPauseHoldsTheFrameAndStepIgnoresIt() throws {
+        let review = try makeReview(swing)
+        review.advance()
+        review.isPaused = true
+        let held = positions(review)
+        XCTAssertEqual(review.advance(), 1)
+        XCTAssertEqual(positions(review), held)
+        review.step()
+        XCTAssertEqual(review.frame, 2)
+        XCTAssertNotEqual(positions(review), held)
+    }
+
+    func testSecondRecordingIsIdenticalAndCodable() throws {
+        let review = try makeReview(swing)
+        review.camera = VRMReviewCamera(.front, subjectHeight: 1.6)
+        let first = try review.record()
+        var second = try review.record()
+        // The fixture has no synthesised colliders, so each recording is a spring edit of its own.
+        second.modelRevision = first.modelRevision
+        XCTAssertEqual(first, second)
+        XCTAssertEqual(first.frames.count, 61)
+        XCTAssertEqual(first.joints.map(\.name), ["Hair_0", "Hair_1", "Hair_2"])
+        XCTAssertEqual(first.joints[0].stiffness, 1)
+        XCTAssertEqual(first.findings, [])
+        XCTAssertEqual(try JSONDecoder().decode(VRMSimulationRecording.self, from: JSONEncoder().encode(first)), first)
+    }
+
+    func testStandardMotionsStartAndEndInTheirPose() {
+        for motion in VRMReviewMotion.standard where motion.name != "speech" {
+            XCTAssertEqual(motion.pose(0).rootTranslation, .zero, motion.name)
+            XCTAssertLessThan(simd_length(motion.pose(motion.duration).rootTranslation), 1e-3, motion.name)
+        }
+        XCTAssertEqual(VRMReviewMotion.standard.count, 7)
+    }
+
+    func testAsynchronousRendererIsRejected() throws {
+        let model = try EditorFixture.makeAvatar(device: device)
+        let renderer = EditorFixture.makeRenderer(model, device: device, config: RendererConfig())
+        XCTAssertThrowsError(try VRMSimulationReview(renderer: renderer, motion: swing)) {
+            XCTAssertEqual($0 as? VRMSimulationReviewError, .notRepeatable)
+        }
+    }
+
+    // MARK: - Detectors
+
+    private func analysis(_ model: VRMModel) -> VRMSimulationAnalysis {
+        VRMSimulationAnalysis(model: model, tolerances: VRMSimulationTolerances(), timestep: 1 / 60)
+    }
+
+    private func turn(_ model: VRMModel, _ node: Int, _ angle: Float) {
+        model.nodes[node].rotation = simd_quatf(angle: angle, axis: [0, 0, 1])
+        model.nodes[EditorFixture.NodeIndex.hips].updateWorldTransform()
+    }
+
+    func testSuddenExcursionNamesFrameAndJoint() throws {
+        let model = try EditorFixture.makeAvatar(device: device)
+        var analysis = analysis(model)
+        for frame in 0..<10 { _ = analysis.observe(frame: frame, solver: []) }
+        turn(model, EditorFixture.NodeIndex.hair1, 1.6)
+        for frame in 10..<14 { _ = analysis.observe(frame: frame, solver: []) }
+        let finding = try XCTUnwrap(analysis.finish().first { $0.kind == .strandExcursion })
+        XCTAssertEqual(finding.frame, 10)
+        XCTAssertEqual(finding.jointName, "Hair_2")
+        XCTAssertEqual(finding.value, 2 * sin(0.8) * 0.15 / 0.3, accuracy: 1e-3)
+    }
+
+    func testHeadMotionAloneIsNotAnExcursion() throws {
+        let model = try EditorFixture.makeAvatar(device: device)
+        var analysis = analysis(model)
+        _ = analysis.observe(frame: 0, solver: [])
+        turn(model, EditorFixture.NodeIndex.head, 1.6)
+        _ = analysis.observe(frame: 1, solver: [])
+        XCTAssertEqual(analysis.finish(), [])
+    }
+
+    func testNonFiniteTransformIsTheSolversWhenTheAnchorIsFinite() throws {
+        let model = try EditorFixture.makeAvatar(device: device)
+        var analysis = analysis(model)
+        _ = analysis.observe(frame: 0, solver: [])
+        _ = analysis.observe(frame: 1, solver: [[0, 1, 0], [.nan, 1, 0], [0, 1, 0]])
+        let finding = try XCTUnwrap(analysis.finish().first { $0.kind == .nonFiniteTransform })
+        XCTAssertEqual(finding.frame, 1)
+        XCTAssertEqual(finding.jointName, "Hair_1")
+        XCTAssertEqual(finding.cause, .solver)
+    }
+
+    /// The same strand motion separates hair only when the root row is weighted to a lower joint.
+    func testScalpSeparationIsBlamedOnWeightsNotOnTheSolver() throws {
+        for detached in [false, true] {
+            let model = try EditorFixture.makeAvatar(device: device)
+            if detached {
+                try model.edit { editor in
+                    var card = EditorFixture.card(center: [0, 1.35], size: [0.02, 0.3], z: 0.1, columns: 1, rows: 2)
+                    for index in card.vertices.indices { card.vertices[index].joints = [1, 0, 0, 0] }
+                    editor.model.meshes[EditorFixture.hairMesh].primitives = [EditorFixture.primitive(
+                        card, material: EditorFixture.hairMaterial, skinned: true, device: device)]
+                    editor.markTopologyModified()
+                }
+            }
+            var analysis = analysis(model)
+            _ = analysis.observe(frame: 0, solver: [])
+            turn(model, EditorFixture.NodeIndex.hair1, 0.3)
+            _ = analysis.observe(frame: 1, solver: [])
+            let finding = analysis.finish().first { $0.kind == .scalpSeparation }
+            XCTAssertEqual(finding != nil, detached)
+            if detached {
+                XCTAssertEqual(finding?.cause, .authoredSetup)
+                XCTAssertEqual(finding?.frame, 1)
+                XCTAssertTrue(finding?.detail.contains("100%") ?? false)
+            }
+        }
+    }
+
+    func testPersistentPenetrationSeparatesRestOverlapFromSolverFailure() throws {
+        // Hair_2 rests at (0, 1.2, 0.1).
+        for (offset, cause) in [(SIMD3<Float>(0, 0.3, 0.1), VRMSimulationFinding.Cause.authoredSetup),
+                                ([0.1, 0.3, 0.1], .solver)] {
+            let model = try EditorFixture.makeAvatar(device: device)
+            model.springBone?.colliders = [VRMCollider(node: EditorFixture.NodeIndex.hips, shape: .sphere(offset: offset, radius: 0.04))]
+            model.springBone?.colliderGroups = [VRMColliderGroup(name: "body", colliders: [0])]
+            model.springBone?.springs[0].colliderGroups = [0]
+            var analysis = analysis(model)
+            for frame in 0..<5 { _ = analysis.observe(frame: frame, solver: []) }
+            if cause == .solver { turn(model, EditorFixture.NodeIndex.hair1, 0.7) }
+            for frame in 5..<30 { _ = analysis.observe(frame: frame, solver: []) }
+            let finding = try XCTUnwrap(analysis.finish().first { $0.kind == .persistentPenetration }, "\(cause)")
+            XCTAssertEqual(finding.cause, cause)
+            XCTAssertEqual(finding.frame, cause == .solver ? 5 : 0)
+            XCTAssertEqual(finding.jointName, "Hair_2")
+            XCTAssertEqual(finding.collider, 0)
+        }
+    }
+
+    func testBriefContactIsNotPersistent() throws {
+        let model = try EditorFixture.makeAvatar(device: device)
+        model.springBone?.colliders = [VRMCollider(node: EditorFixture.NodeIndex.hips, shape: .sphere(offset: [0.1, 0.3, 0.1], radius: 0.04))]
+        model.springBone?.colliderGroups = [VRMColliderGroup(name: "body", colliders: [0])]
+        model.springBone?.springs[0].colliderGroups = [0]
+        var analysis = analysis(model)
+        for frame in 0..<40 {
+            turn(model, EditorFixture.NodeIndex.hair1, frame % 10 < 5 ? 0.7 : 0)
+            _ = analysis.observe(frame: frame, solver: [])
+        }
+        XCTAssertFalse(analysis.finish().contains { $0.kind == .persistentPenetration })
+    }
+
+    func testStretchedSolverSegmentIsReported() throws {
+        let model = try EditorFixture.makeAvatar(device: device)
+        var analysis = analysis(model)
+        _ = analysis.observe(frame: 0, solver: [[0, 1.5, 0.1], [0, 1.35, 0.1], [0, 1.1, 0.1]])
+        let finding = try XCTUnwrap(analysis.finish().first)
+        XCTAssertEqual(finding.kind, .segmentStretch)
+        XCTAssertEqual(finding.cause, .solver)
+        XCTAssertEqual(finding.value, 0.25 / 0.15 - 1, accuracy: 1e-3)
+    }
+
+    func testComparisonRunsBothSetupsAndRestoresTheModel() throws {
+        let review = try makeReview(swing)
+        review.renderer.springBoneOverride = VRMSpringBoneOverride(maxStiffness: 0.2)
+        let before = review.renderer.model!.springBone!.syntheticColliders.count
+        let comparison = try review.compare()
+        XCTAssertNil(comparison.authored.jointOverride)
+        XCTAssertEqual(comparison.authored.synthesizedColliders, 0)
+        XCTAssertEqual(comparison.authored.joints[0].stiffness, 1)
+        XCTAssertEqual(comparison.runtimeFixes.jointOverride, "maxStiffness=0.2")
+        XCTAssertEqual(comparison.runtimeFixes.joints[0].stiffness, 0.2)
+        XCTAssertGreaterThan(comparison.largestJointDistance, 0.001, "the clamp changes the motion")
+        XCTAssertEqual(review.renderer.model!.springBone!.syntheticColliders.count, before)
+        XCTAssertEqual(review.renderer.springBoneOverride.maxStiffness, 0.2)
+    }
+}
