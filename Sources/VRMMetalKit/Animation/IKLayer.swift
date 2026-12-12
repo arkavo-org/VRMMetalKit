@@ -51,7 +51,7 @@ public final class IKLayer: AnimationLayer {
 
     /// Layer identifier used by ``AnimationLayerCompositor`` for lookup.
     public let identifier: String = "footIK"
-    /// Layer evaluation priority. Higher than expression/look-at layers so IK overrides their leg writes.
+    /// The compositor evaluates foot IK after applying the other layers.
     public let priority: Int = 4
     /// Whether the layer participates in composition this frame.
     public var isEnabled: Bool = true
@@ -87,6 +87,8 @@ public final class IKLayer: AnimationLayer {
 
     private weak var model: VRMModel?
     private let contactDetector = FootContactDetector()
+    /// Optional world-space planting targets for walk cycles. Defaults to the contact detector.
+    public var footTargetSource: FootTargetSource?
 
     private var leftLegLength: Float = 0
     private var rightLegLength: Float = 0
@@ -159,22 +161,21 @@ public final class IKLayer: AnimationLayer {
             let leftFootPos = getJointWorldPosition(.leftFoot) ?? .zero
             let rightFootPos = getJointWorldPosition(.rightFoot) ?? .zero
 
-            contactDetector.update(
+            let source = footTargetSource ?? contactDetector
+            source.update(
                 leftFootPos: leftFootPos,
                 rightFootPos: rightFootPos,
                 deltaTime: deltaTime
             )
 
-            if contactDetector.isLeftFootPlanted,
-               let targetPos = contactDetector.leftFootPlantedPosition {
+            if let targetPos = source.plantedTarget(.left) {
                 if let result = solveIKForLeg(side: .left, targetFootPos: targetPos) {
                     bones[.leftUpperLeg] = ProceduralBoneTransform(rotation: result.rootRotation)
                     bones[.leftLowerLeg] = ProceduralBoneTransform(rotation: result.midRotation)
                 }
             }
 
-            if contactDetector.isRightFootPlanted,
-               let targetPos = contactDetector.rightFootPlantedPosition {
+            if let targetPos = source.plantedTarget(.right) {
                 if let result = solveIKForLeg(side: .right, targetFootPos: targetPos) {
                     bones[.rightUpperLeg] = ProceduralBoneTransform(rotation: result.rootRotation)
                     bones[.rightLowerLeg] = ProceduralBoneTransform(rotation: result.midRotation)
@@ -203,6 +204,23 @@ public final class IKLayer: AnimationLayer {
         for (bone, transform) in pending.bones {
             output.bones[bone] = transform
         }
+    }
+
+    /// Apply solver deltas in the same local frames from which they were measured.
+    /// The input pose must have current world matrices.
+    func applyAfterPose(to model: VRMModel, deltaTime: Float, context: AnimationContext,
+                        didRotate: (VRMHumanoidBone, simd_quatf) -> Void = { _, _ in }) {
+        guard isEnabled, model === self.model, let humanoid = model.humanoid else { return }
+        update(deltaTime: deltaTime, context: context)
+        guard let output = pendingOutput else { return }
+        for (bone, delta) in output.bones {
+            guard let index = humanoid.getBoneNode(bone), let node = model.nodes[safe: index] else { continue }
+            let target = simd_normalize(node.rotation * delta.rotation)
+            node.rotation = simd_slerp(node.rotation, target, min(1, ikBlendWeight))
+            node.updateLocalMatrix()
+            didRotate(bone, node.rotation)
+        }
+        model.updateNodeTransforms()
     }
 
     /// Reset the IK layer state (call when animation changes).
@@ -330,5 +348,21 @@ extension AnimationLayerCompositor {
     public func addIKLayer(_ layer: IKLayer, for model: VRMModel) {
         layer.initialize(with: model)
         addLayer(layer)
+    }
+}
+
+/// Supplies world-space planting targets after root motion and postural edits.
+public protocol FootTargetSource: AnyObject {
+    func update(leftFootPos: SIMD3<Float>, rightFootPos: SIMD3<Float>, deltaTime: Float)
+    /// Returns nil when the foot is free.
+    func plantedTarget(_ foot: BalanceModel.Foot) -> SIMD3<Float>?
+}
+
+extension FootContactDetector: FootTargetSource {
+    public func plantedTarget(_ foot: BalanceModel.Foot) -> SIMD3<Float>? {
+        switch foot {
+        case .left: return isLeftFootPlanted ? leftFootPlantedPosition : nil
+        case .right: return isRightFootPlanted ? rightFootPlantedPosition : nil
+        }
     }
 }
