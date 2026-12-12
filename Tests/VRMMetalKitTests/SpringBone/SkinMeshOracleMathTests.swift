@@ -317,20 +317,20 @@ extension SkinMeshOracleMathTests {
         }
     }
 
-    func testGridCompletesLargeMeshQuicklyEnough() {
+    func testNearbyQueriesStayOnGridForLargeMesh() {
         var tris: [SkinMeshOracle.Triangle] = []
         for i in 0..<40 {
             let o = Float(i) * 0.05
             tris += sphere(center: [o, 0, 0], radius: 0.2, rings: 12, segments: 24)
         }
         let oracle = SkinMeshOracle(triangles: tris)
-        XCTAssertGreaterThan(oracle.triangleCount, 20_000, "enough triangles for the budget to mean something")
-        let start = Date()
+        XCTAssertGreaterThan(oracle.triangleCount, 20_000)
+        var scans = 0
         for i in 0..<2_000 {
-            _ = oracle.penetration(of: SIMD3<Float>(Float(i) * 0.001, 0, 0), radius: 0.01)
+            let point = SIMD3<Float>(Float(i) * 0.001, 0, 0)
+            _ = oracle.penetration(of: point, radius: 0.01) { _ in scans += 1 }
         }
-        XCTAssertLessThan(Date().timeIntervalSince(start), 5.0,
-                          "2k queries over 20k triangles must be seconds, not minutes")
+        XCTAssertEqual(scans, 0, "near-surface queries should use the spatial grid")
     }
 
     /// With a cell size of about 0.0105 m, the first occupied ring is
@@ -339,12 +339,10 @@ extension SkinMeshOracleMathTests {
         let tris = sphere(center: .zero, radius: 0.2, rings: 60, segments: 120)
         let oracle = SkinMeshOracle(triangles: tris)
         let farQuery = SIMD3<Float>(50, 0, 0)
-        let start = Date()
-        let pen = oracle.penetration(of: farQuery, radius: 50.0)
-        let elapsed = Date().timeIntervalSince(start)
+        var shellsBeforeScan: [Int32] = []
+        let pen = oracle.penetration(of: farQuery, radius: 50.0) { shellsBeforeScan.append($0) }
+        XCTAssertEqual(shellsBeforeScan, [0], "scan once without visiting any empty shells")
         XCTAssertEqual(pen?.depth ?? -1, 0.2, accuracy: 0.01,
                        "50m away, a 50m-radius joint buries the sphere's near surface by ~0.2m")
-        XCTAssertLessThan(elapsed, 0.05,
-                          "must be a bounded linear scan, not a ring search needing thousands of empty shells")
     }
 }

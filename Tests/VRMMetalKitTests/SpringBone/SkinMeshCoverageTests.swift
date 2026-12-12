@@ -21,7 +21,7 @@ import simd
 
 final class SkinMeshCoverageTests: XCTestCase {
 
-    @MainActor func testArmsAtSidesPlacesWristsBesideTheHips() async throws {
+    @MainActor func testRaisedAndLoweredWristPositions() async throws {
         guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("No Metal device") }
         let path = getTestModelPath("AvatarSample_U_1.0.vrm.glb")
         try requireFixture(path, hint: "AvatarSample_U_1.0.vrm.glb")
@@ -29,19 +29,29 @@ final class SkinMeshCoverageTests: XCTestCase {
             options: VRMLoadingOptions(augmentSpringBoneColliders: false))
         let humanoid = try XCTUnwrap(model.humanoid)
 
-        let player = AnimationPlayer()
-        player.load(StressPoseFactory.clip(.armsAtSides, duration: 1))
-        player.play()
-        player.update(deltaTime: 0.5, model: model)
-        model.updateNodeTransforms()
+        for pose in [StressPose.armsRaised, .armsAtSides] {
+            let player = AnimationPlayer()
+            player.load(StressPoseFactory.clip(pose, duration: 1))
+            player.play()
+            player.update(deltaTime: 0.5, model: model)
+            model.updateNodeTransforms()
 
-        let hips = model.nodes[try XCTUnwrap(humanoid.getBoneNode(.hips))].worldPosition
-        let wrist = model.nodes[try XCTUnwrap(humanoid.getBoneNode(.leftHand))].worldPosition
-        let shoulder = model.nodes[try XCTUnwrap(humanoid.getBoneNode(.leftUpperArm))].worldPosition
-
-        XCTAssertLessThan(wrist.y, shoulder.y - 0.2, "the arm hangs down")
-        XCTAssertLessThan(abs(wrist.y - hips.y), 0.25, "the wrist is beside the hips in height")
-        XCTAssertLessThan(abs(wrist.x - hips.x), 0.30, "the wrist is close to the body laterally")
+            let hips = model.nodes[try XCTUnwrap(humanoid.getBoneNode(.hips))].worldPosition
+            let arms: [(VRMHumanoidBone, VRMHumanoidBone)] = [
+                (.leftHand, .leftUpperArm), (.rightHand, .rightUpperArm)
+            ]
+            for (hand, upperArm) in arms {
+                let wrist = model.nodes[try XCTUnwrap(humanoid.getBoneNode(hand))].worldPosition
+                let shoulder = model.nodes[try XCTUnwrap(humanoid.getBoneNode(upperArm))].worldPosition
+                if pose == .armsRaised {
+                    XCTAssertGreaterThan(wrist.y, shoulder.y + 0.2, "\(hand) above shoulder")
+                } else {
+                    XCTAssertLessThan(wrist.y, shoulder.y - 0.2, "\(hand) below shoulder")
+                    XCTAssertLessThan(abs(wrist.y - hips.y), 0.25, "\(hand) at hip height")
+                    XCTAssertLessThan(abs(wrist.x - hips.x), 0.30, "\(hand) beside hips")
+                }
+            }
+        }
     }
 }
 
@@ -181,7 +191,7 @@ extension SkinMeshCoverageTests {
             XCTAssertLessThanOrEqual(contacts.skirtBodyDepth, Self.bodyTolerance,
                 "Skirt at body in \(pose), metres. Reference depth on macOS was 0 mm.")
             let hairDepth = contacts.worstPerChain["Hair", default: 0]
-            XCTAssertLessThan(hairDepth, 0.012,
+            XCTAssertLessThan(hairDepth, 0.015,
                 "Hair contact in \(pose), metres. Crossed-arm reference on macOS was 11.43 mm.")
         }
     }

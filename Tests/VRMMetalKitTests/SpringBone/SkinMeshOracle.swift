@@ -103,8 +103,11 @@ struct SkinMeshOracle {
     /// distance cutoff at any layer: a cutoff makes a deeply buried query find
     /// no triangle and report clean, which inverts the gate — the deepest
     /// defects would become the invisible ones.
-    func penetration(of point: SIMD3<Float>, radius: Float) -> Penetration? {
-        guard let hit = grid.nearest(to: point, triangles: triangles) else { return nil }
+    /// On fallback, the callback receives the number of grid shells already visited.
+    func penetration(
+        of point: SIMD3<Float>, radius: Float, onLinearScan: (Int32) -> Void = { _ in }
+    ) -> Penetration? {
+        guard let hit = grid.nearest(to: point, triangles: triangles, onLinearScan: onLinearScan) else { return nil }
         let t = triangles[hit.index]
         let signed = signedDistance(from: point, to: hit, triangle: t, faceNormal: faceNormals[hit.index])
         let depth = radius - signed
@@ -290,27 +293,13 @@ extension SkinMeshOracle {
             return max(dx, max(dy, dz))
         }
 
-        /// Ring count beyond which the shell search is abandoned in favour of
-        /// a linear scan. The grid's cell size is the MEAN edge length across
-        /// every triangle in the mesh (see `init`), so a mesh mixing coarse
-        /// and fine tessellation (a real skinned body: coarse torso next to a
-        /// finely-tessellated face) can drive the cell size far below what
-        /// the coarse regions alone would need — and every ring beyond first
-        /// touch costs O(ring²) of mostly-empty cells to rule out. Bounding
-        /// the ring search caps that cost at O(threshold³) regardless of how
-        /// far outside the mesh a query lands, and the threshold is well
-        /// beyond any query that is actually near the surface (a joint sitting
-        /// just outside the skin never approaches it) — measured against a
-        /// real avatar (~13.6k vertices, cell≈0.011m), 32 rings is ≈0.36m,
-        /// while the failure case that motivated this fallback needed ring
-        /// 89 at 1m outside and ring 4394 at 50m outside. Below the
-        /// threshold the grid is strictly faster than a linear scan; above
-        /// it, a linear scan over the whole mesh (one pass, no distance
-        /// gate) is both correct and bounded, and is exactly the equivalence
-        /// test's own reference implementation.
+        /// Cap the number of shells a query can traverse. Each shell costs
+        /// O(ring²), while a linear fallback examines each triangle once.
         private static let fallbackRingThreshold: Int32 = 32
 
-        func nearest(to p: SIMD3<Float>, triangles: [Triangle]) -> ClosestHit? {
+        func nearest(
+            to p: SIMD3<Float>, triangles: [Triangle], onLinearScan: (Int32) -> Void = { _ in }
+        ) -> ClosestHit? {
             guard !buckets.isEmpty else { return nil }
             // A non-finite query position (NaN/Inf) means an upstream joint
             // transform is corrupt — that is a solver bug, and it is surfaced
@@ -323,6 +312,7 @@ extension SkinMeshOracle {
             let centre = Self.cellIndex(p, origin: origin, cell: cell)
             let startRing = ringToReach(centre)
             if startRing > Self.fallbackRingThreshold {
+                onLinearScan(0)
                 return SkinMeshOracle.linearNearest(to: p, in: triangles)
             }
             var best: ClosestHit?
@@ -389,15 +379,10 @@ extension SkinMeshOracle {
                     if shellDistance * shellDistance > b.distanceSquared { return best }
                 }
                 ring += 1
-                // Covers the case `startRing` alone doesn't: a query whose
-                // Chebyshev first-touch ring is comfortably below the
-                // threshold but whose Euclidean termination ring is not (the
-                // diagonal-query gap — see the equivalence test's (9,0,0)
-                // comment). Discarding `best` and rescanning is deliberate:
-                // it is exactly the reference implementation, so the answer
-                // it returns needs no reconciling with whatever partial state
-                // the abandoned shell search had accumulated.
+                // A query can start inside the grid yet need more than
+                // 32 shells to establish the nearest Euclidean distance.
                 if ring > Self.fallbackRingThreshold {
+                    onLinearScan(ring - startRing)
                     return SkinMeshOracle.linearNearest(to: p, in: triangles)
                 }
             }
