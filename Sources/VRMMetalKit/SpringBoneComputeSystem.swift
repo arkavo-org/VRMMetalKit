@@ -1926,6 +1926,8 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
     // MARK: - Dynamic Rebuild Continuity Snapshot
 
     private struct PreservedChainState {
+        let jointSettings: [VRMSpringJoint]
+        let colliderGroupMask: UInt32
         let currPositions: [SIMD3<Float>]
         let prevPositions: [SIMD3<Float>]
         let isAsleep: Bool
@@ -1933,6 +1935,16 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
         let previousRootPos: SIMD3<Float>?
         let lastRootPos: SIMD3<Float>?
         let previousBindDirs: [SIMD3<Float>]
+
+        func hasSameDynamics(as chain: ComposedSpringChain) -> Bool {
+            colliderGroupMask == chain.colliderGroupMask
+                && jointSettings.count == chain.jointSettings.count
+                && zip(jointSettings, chain.jointSettings).allSatisfy { old, new in
+                    old.hitRadius == new.hitRadius && old.stiffness == new.stiffness
+                        && old.gravityPower == new.gravityPower && old.gravityDir == new.gravityDir
+                        && old.dragForce == new.dragForce && old.angleLimit == new.angleLimit
+                }
+        }
     }
 
     private struct DynamicRebuildSnapshot {
@@ -2005,6 +2017,7 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
 
         // 1. Capture live state of surviving chains before reallocating buffers.
         let snapshot = captureDynamicRebuildSnapshot(model: model)
+        model.rebindNodeIDs.removeAll()
 
         // 2. Compose the unified host + attachment layout (enforcing <= 29 authored groups).
         let newLayout = try ComposedSpringBoneLayout.build(model: model)
@@ -2108,6 +2121,21 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
         )
     }
 
+    /// `true` when the chain contains, or is parented below, a node whose bind pose changed.
+    private static func hangsFromRebindNode(
+        _ chain: ComposedSpringChain,
+        rebindNodeIDs: Set<ObjectIdentifier>
+    ) -> Bool {
+        guard !rebindNodeIDs.isEmpty else { return false }
+        for case let joint? in chain.jointNodes where rebindNodeIDs.contains(ObjectIdentifier(joint)) { return true }
+        var ancestor = chain.jointNodes.first.flatMap { $0 }?.parent
+        while let node = ancestor {
+            if rebindNodeIDs.contains(ObjectIdentifier(node)) { return true }
+            ancestor = node.parent
+        }
+        return false
+    }
+
     private func captureDynamicRebuildSnapshot(model: VRMModel) -> DynamicRebuildSnapshot {
         var chainsByKey: [[ObjectIdentifier]: PreservedChainState] = [:]
 
@@ -2140,6 +2168,7 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
                 for (chainIdx, chain) in oldLayout.chains.enumerated() where chainIdx < chainRanges.count {
                     let range = chainRanges[chainIdx]
                     guard range.upperBound <= liveCurr.count else { continue }
+                    guard !Self.hangsFromRebindNode(chain, rebindNodeIDs: model.rebindNodeIDs) else { continue }
                     let currSlice = Array(liveCurr[range])
                     let prevSlice = Array(livePrev[range])
                     let asleep = chainIdx < sleepGate.asleep.count ? sleepGate.asleep[chainIdx] : false
@@ -2153,6 +2182,8 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
                         prevBindSlice = []
                     }
                     chainsByKey[chain.chainKey] = PreservedChainState(
+                        jointSettings: chain.jointSettings,
+                        colliderGroupMask: chain.colliderGroupMask,
                         currPositions: currSlice,
                         prevPositions: prevSlice,
                         isAsleep: asleep,
@@ -2181,6 +2212,7 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
               model.device != nil else {
             return
         }
+        model.rebindNodeIDs.removeAll()
         let layout = try ComposedSpringBoneLayout.build(model: model)
         try populateSpringBoneData(model: model, layout: layout, preserving: nil, warmupNewChainSteps: 0)
     }
@@ -2462,8 +2494,11 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
                     currPositions[range.lowerBound + offset] = saved.currPositions[offset]
                     prevPositions[range.lowerBound + offset] = saved.prevPositions[offset]
                 }
-                restoredAsleep[chainIdx] = saved.isAsleep
-                restoredCounters[chainIdx] = saved.sleepCounter
+                // A sleeping chain whose settings changed has a new equilibrium to find.
+                if saved.hasSameDynamics(as: chain) {
+                    restoredAsleep[chainIdx] = saved.isAsleep
+                    restoredCounters[chainIdx] = saved.sleepCounter
+                }
                 preservedLastRoots[chainIdx] = saved.lastRootPos ?? rootPos
                 preservedPrevRoots[chainIdx] = saved.previousRootPos ?? rootPos
                 if saved.previousBindDirs.count == range.count {

@@ -883,42 +883,45 @@ public final class VRMMToonMaterial {
     /// Creates an independent copy of this MToon parameter block, optionally remapping texture wrappers.
     public func clone(remapTexture: (VRMTexture?) -> VRMTexture? = { $0 }) -> VRMMToonMaterial {
         let copy = VRMMToonMaterial()
-        copy.shadeColorFactor = shadeColorFactor
-        copy.shadeMultiplyTexture = remapTexture(shadeMultiplyTexture)
-        copy.shadingShiftFactor = shadingShiftFactor
-        if let ss = shadingShiftTexture, let remapped = remapTexture(ss.texture) {
-            copy.shadingShiftTexture = VRMShadingShiftTexture(
-                texture: remapped,
-                texCoord: ss.texCoord,
-                scale: ss.scale
-            )
-        }
-        copy.shadingToonyFactor = shadingToonyFactor
-        copy.giEqualizationFactor = giEqualizationFactor
-        copy.matcapFactor = matcapFactor
-        copy.matcapTexture = remapTexture(matcapTexture)
-        copy.parametricRimColorFactor = parametricRimColorFactor
-        copy.parametricRimFresnelPowerFactor = parametricRimFresnelPowerFactor
-        copy.parametricRimLiftFactor = parametricRimLiftFactor
-        copy.rimMultiplyTexture = remapTexture(rimMultiplyTexture)
-        copy.rimLightingMixFactor = rimLightingMixFactor
-        copy.outlineWidthMode = outlineWidthMode
-        copy.outlineWidthFactor = outlineWidthFactor
-        copy.outlineWidthMultiplyTexture = remapTexture(outlineWidthMultiplyTexture)
-        copy.outlineColorFactor = outlineColorFactor
-        copy.outlineLightingMixFactor = outlineLightingMixFactor
-        copy.uvAnimationMaskTexture = remapTexture(uvAnimationMaskTexture)
-        copy.uvAnimationScrollXSpeedFactor = uvAnimationScrollXSpeedFactor
-        copy.uvAnimationScrollYSpeedFactor = uvAnimationScrollYSpeedFactor
-        copy.uvAnimationRotationSpeedFactor = uvAnimationRotationSpeedFactor
-        copy.textureTransform = textureTransform
-        copy.shadeMultiplyTextureTransform = shadeMultiplyTextureTransform
-        copy.shadingShiftTextureTransform = shadingShiftTextureTransform
-        copy.matcapTextureTransform = matcapTextureTransform
-        copy.rimMultiplyTextureTransform = rimMultiplyTextureTransform
-        copy.outlineWidthMultiplyTextureTransform = outlineWidthMultiplyTextureTransform
-        copy.uvAnimationMaskTextureTransform = uvAnimationMaskTextureTransform
+        copy.copyValues(from: self, remapTexture: remapTexture)
         return copy
+    }
+
+    /// Overwrites every parameter with `other`'s, keeping this object's identity.
+    internal func copyValues(from other: VRMMToonMaterial, remapTexture: (VRMTexture?) -> VRMTexture?) {
+        shadeColorFactor = other.shadeColorFactor
+        shadeMultiplyTexture = remapTexture(other.shadeMultiplyTexture)
+        shadingShiftFactor = other.shadingShiftFactor
+        shadingShiftTexture = other.shadingShiftTexture.flatMap { shift in
+            remapTexture(shift.texture).map {
+                VRMShadingShiftTexture(texture: $0, texCoord: shift.texCoord, scale: shift.scale)
+            }
+        }
+        shadingToonyFactor = other.shadingToonyFactor
+        giEqualizationFactor = other.giEqualizationFactor
+        matcapFactor = other.matcapFactor
+        matcapTexture = remapTexture(other.matcapTexture)
+        parametricRimColorFactor = other.parametricRimColorFactor
+        parametricRimFresnelPowerFactor = other.parametricRimFresnelPowerFactor
+        parametricRimLiftFactor = other.parametricRimLiftFactor
+        rimMultiplyTexture = remapTexture(other.rimMultiplyTexture)
+        rimLightingMixFactor = other.rimLightingMixFactor
+        outlineWidthMode = other.outlineWidthMode
+        outlineWidthFactor = other.outlineWidthFactor
+        outlineWidthMultiplyTexture = remapTexture(other.outlineWidthMultiplyTexture)
+        outlineColorFactor = other.outlineColorFactor
+        outlineLightingMixFactor = other.outlineLightingMixFactor
+        uvAnimationMaskTexture = remapTexture(other.uvAnimationMaskTexture)
+        uvAnimationScrollXSpeedFactor = other.uvAnimationScrollXSpeedFactor
+        uvAnimationScrollYSpeedFactor = other.uvAnimationScrollYSpeedFactor
+        uvAnimationRotationSpeedFactor = other.uvAnimationRotationSpeedFactor
+        textureTransform = other.textureTransform
+        shadeMultiplyTextureTransform = other.shadeMultiplyTextureTransform
+        shadingShiftTextureTransform = other.shadingShiftTextureTransform
+        matcapTextureTransform = other.matcapTextureTransform
+        rimMultiplyTextureTransform = other.rimMultiplyTextureTransform
+        outlineWidthMultiplyTextureTransform = other.outlineWidthMultiplyTextureTransform
+        uvAnimationMaskTextureTransform = other.uvAnimationMaskTextureTransform
     }
 }
 

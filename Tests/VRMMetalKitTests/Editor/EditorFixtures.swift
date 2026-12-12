@@ -201,6 +201,7 @@ enum EditorFixture {
         var config = config
         config.colorPixelFormat = .rgba8Unorm
         let renderer = VRMRenderer(device: device, config: config)
+        renderer.enableSpringBone = model.springBone != nil
         renderer.loadModel(model)
         renderer.simulationDeltaTime = 1.0 / 60.0
         renderer.useOrthographic = true

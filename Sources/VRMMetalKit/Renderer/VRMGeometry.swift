@@ -1273,41 +1273,47 @@ public final class VRMPrimitive: @unchecked Sendable {
     /// when per-instance mutations (joint sanitization, scaling, body masks) occur.
     internal func cloneSharingGPUBuffers() -> VRMPrimitive {
         let copy = VRMPrimitive()
-        copy.vertexBuffer = vertexBuffer
-        copy.attributeBuffer = attributeBuffer
-        copy.indexBuffer = indexBuffer
-        copy.vertexCount = vertexCount
-        copy.indexCount = indexCount
-        copy.indexType = indexType
-        copy.indexBufferOffset = indexBufferOffset
-        copy.primitiveType = primitiveType
+        copy.adoptGeometry(from: self)
         copy.materialIndex = materialIndex
-        copy.hasNormals = hasNormals
-        copy.hasTexCoords = hasTexCoords
-        copy.hasTangents = hasTangents
-        copy.hasColors = hasColors
-        copy.hasJoints = hasJoints
-        copy.hasWeights = hasWeights
-        copy.requiredPaletteSize = requiredPaletteSize
-        copy._morphTargetCount = morphTargetCount
-        copy.uploadedMorphTargetCount = uploadedMorphTargetCount
-        copy.uploadedMorphVertexCount = uploadedMorphVertexCount
-        copy.morphBlocksPerTarget = morphBlocksPerTarget
-        copy.morphPhysicalBlockCount = morphPhysicalBlockCount
-        copy.morphStreamHandle = morphStreamHandle
-        copy.morphTargets = morphTargets
-        copy.morphPositionsSoA = morphPositionsSoA
-        copy.morphBlockMapBuffer = morphBlockMapBuffer
-        copy.localMin = localMin
-        copy.localMax = localMax
         copy.isHidden = isHidden
         copy.firstPersonHiddenFlags = firstPersonHiddenFlags
         copy.firstPersonHiddenFlagsBuffer = nil
-        copy.skinningInputSample = skinningInputSample
-        copy.positionAccessorIndex = positionAccessorIndex
-        copy.jointsAccessorIndex = jointsAccessorIndex
-        copy.weightsAccessorIndex = weightsAccessorIndex
         return copy
+    }
+
+    /// Takes over `other`'s geometry: buffers by reference, layout flags, morph data and
+    /// bounds. Material assignment, visibility and first-person flags stay this primitive's.
+    internal func adoptGeometry(from other: VRMPrimitive) {
+        vertexBuffer = other.vertexBuffer
+        attributeBuffer = other.attributeBuffer
+        indexBuffer = other.indexBuffer
+        vertexCount = other.vertexCount
+        indexCount = other.indexCount
+        indexType = other.indexType
+        indexBufferOffset = other.indexBufferOffset
+        primitiveType = other.primitiveType
+        hasNormals = other.hasNormals
+        hasTexCoords = other.hasTexCoords
+        hasTangents = other.hasTangents
+        hasColors = other.hasColors
+        hasJoints = other.hasJoints
+        hasWeights = other.hasWeights
+        requiredPaletteSize = other.requiredPaletteSize
+        morphTargets = other.morphTargets
+        _morphTargetCount = other.morphTargetCount
+        uploadedMorphTargetCount = other.uploadedMorphTargetCount
+        uploadedMorphVertexCount = other.uploadedMorphVertexCount
+        morphBlocksPerTarget = other.morphBlocksPerTarget
+        morphPhysicalBlockCount = other.morphPhysicalBlockCount
+        morphStreamHandle = other.morphStreamHandle
+        morphPositionsSoA = other.morphPositionsSoA
+        morphBlockMapBuffer = other.morphBlockMapBuffer
+        localMin = other.localMin
+        localMax = other.localMax
+        skinningInputSample = other.skinningInputSample
+        positionAccessorIndex = other.positionAccessorIndex
+        jointsAccessorIndex = other.jointsAccessorIndex
+        weightsAccessorIndex = other.weightsAccessorIndex
     }
 
     /// Duplicates `attributeBuffer` onto a fresh Metal buffer before mutating
@@ -2283,31 +2289,45 @@ public final class VRMMaterial: @unchecked Sendable {
     /// Creates a deep CPU clone of a material while remapping its `VRMTexture` wrappers.
     internal init(cloning other: VRMMaterial, remapTexture: (VRMTexture?) -> VRMTexture?) {
         self.name = other.name
-        self.baseColorFactor = other.baseColorFactor
-        self.baseColorTexture = remapTexture(other.baseColorTexture)
-        self.normalTexture = remapTexture(other.normalTexture)
-        self.normalScale = other.normalScale
-        self.occlusionTexture = remapTexture(other.occlusionTexture)
-        self.occlusionStrength = other.occlusionStrength
-        self.emissiveTexture = remapTexture(other.emissiveTexture)
-        self.metallicRoughnessTexture = remapTexture(other.metallicRoughnessTexture)
-        self.hasCosmeticFinishMap = other.hasCosmeticFinishMap
-        self.metallicFactor = other.metallicFactor
-        self.roughnessFactor = other.roughnessFactor
-        self.emissiveFactor = other.emissiveFactor
-        self.doubleSided = other.doubleSided
-        self.alphaMode = other.alphaMode
-        self.alphaCutoff = other.alphaCutoff
-        self.vrmVersion = other.vrmVersion
-        self.renderQueue = other.renderQueue
-        self.transparentWithZWrite = other.transparentWithZWrite
-        self.renderQueueOffset = other.renderQueueOffset
-        self.khrTextureTransform = other.khrTextureTransform
-        self.normalTextureTransform = other.normalTextureTransform
-        self.occlusionTextureTransform = other.occlusionTextureTransform
-        self.emissiveTextureTransform = other.emissiveTextureTransform
-        self.metallicRoughnessTextureTransform = other.metallicRoughnessTextureTransform
-        self.mtoon = other.mtoon?.clone(remapTexture: remapTexture)
+        copyValues(from: other, remapTexture: remapTexture)
+    }
+
+    /// Overwrites every parameter except ``name`` with `other`'s, keeping this object's
+    /// identity (and its ``mtoon`` block's, when both sides have one).
+    internal func copyValues(from other: VRMMaterial, remapTexture: (VRMTexture?) -> VRMTexture?) {
+        baseColorFactor = other.baseColorFactor
+        baseColorTexture = remapTexture(other.baseColorTexture)
+        normalTexture = remapTexture(other.normalTexture)
+        normalScale = other.normalScale
+        occlusionTexture = remapTexture(other.occlusionTexture)
+        occlusionStrength = other.occlusionStrength
+        emissiveTexture = remapTexture(other.emissiveTexture)
+        metallicRoughnessTexture = remapTexture(other.metallicRoughnessTexture)
+        hasCosmeticFinishMap = other.hasCosmeticFinishMap
+        metallicFactor = other.metallicFactor
+        roughnessFactor = other.roughnessFactor
+        emissiveFactor = other.emissiveFactor
+        doubleSided = other.doubleSided
+        alphaMode = other.alphaMode
+        alphaCutoff = other.alphaCutoff
+        vrmVersion = other.vrmVersion
+        renderQueue = other.renderQueue
+        transparentWithZWrite = other.transparentWithZWrite
+        renderQueueOffset = other.renderQueueOffset
+        khrTextureTransform = other.khrTextureTransform
+        normalTextureTransform = other.normalTextureTransform
+        occlusionTextureTransform = other.occlusionTextureTransform
+        emissiveTextureTransform = other.emissiveTextureTransform
+        metallicRoughnessTextureTransform = other.metallicRoughnessTextureTransform
+        if let source = other.mtoon {
+            if let existing = mtoon {
+                existing.copyValues(from: source, remapTexture: remapTexture)
+            } else {
+                mtoon = source.clone(remapTexture: remapTexture)
+            }
+        } else {
+            mtoon = nil
+        }
     }
 
     /// Builds a material from glTF + optional VRM 0.x material property block.

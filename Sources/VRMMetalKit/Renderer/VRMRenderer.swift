@@ -639,6 +639,7 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
     private var syncedModelID: ObjectIdentifier?
     private var lastTopologyRevision: UInt64 = 0
     private var lastMaterialRevision: UInt64 = 0
+    private var lastGeometryRevision: UInt64 = 0
     private var lastSkinLayoutRevision: UInt64 = 0
     private var lastSkinContentRevision: UInt64 = 0
     private var lastPhysicsRevision: UInt64 = 0
@@ -1573,6 +1574,7 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
         syncedModelID = ObjectIdentifier(model)
         lastTopologyRevision = model.topologyRevision
         lastMaterialRevision = model.materialRevision
+        lastGeometryRevision = model.geometryRevision
         lastSkinLayoutRevision = model.skinLayoutRevision
         lastSkinContentRevision = model.skinContentRevision
         lastPhysicsRevision = model.physicsRevision
@@ -2333,6 +2335,29 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
         drawCore(viewport: .view(view), commandBuffer: commandBuffer, mode: .full(renderPassDescriptor))
     }
 
+    /// Drops morph and pre-skin output for streams no primitive uses any more. Both are
+    /// keyed by the shared stream, not the primitive. Caller holds the model lock.
+    private func pruneStreamCachesLocked(_ model: VRMModel) {
+        var live = Set<ObjectIdentifier>()
+        for content in model.allSceneContentsLocked() {
+            for mesh in content.meshes {
+                for primitive in mesh.primitives {
+                    live.insert(ObjectIdentifier(primitive))
+                    live.insert(primitive.morphStreamID)
+                }
+            }
+        }
+        morphTargetSystem?.prune(keeping: live)
+        for slot in preSkinnedBufferRings.indices {
+            preSkinnedBufferRings[slot] = preSkinnedBufferRings[slot].filter { live.contains($0.key.streamID) }
+        }
+    }
+
+    /// Streams with cached pre-skin output in any frame slot.
+    var cachedPreSkinStreamCount: Int {
+        Set(preSkinnedBufferRings.flatMap { $0.keys.map(\.streamID) }).count
+    }
+
     private func drawCore(viewport: ViewportSource, commandBuffer: MTLCommandBuffer, mode: DrawExecutionMode) {
         // DEBUG: Confirm we're in drawCore
         if frameCounter <= 2 || frameCounter % 60 == 0 {
@@ -2381,6 +2406,7 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
                 syncedModelID = currentModelID
                 lastTopologyRevision = model.topologyRevision
                 lastMaterialRevision = model.materialRevision
+                lastGeometryRevision = model.geometryRevision
                 lastSkinLayoutRevision = model.skinLayoutRevision
                 lastSkinContentRevision = model.skinContentRevision
                 lastPhysicsRevision = model.physicsRevision
@@ -2416,25 +2442,21 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
                         preSkinnedBufferRings[slot].removeAll(keepingCapacity: true)
                     }
                     lastMorphWeightsFingerprint = nil
-                    if let morphTargetSystem {
-                        var livePrimitives = Set<ObjectIdentifier>()
-                        for content in model.allSceneContentsLocked() {
-                            for mesh in content.meshes {
-                                for primitive in mesh.primitives {
-                                    // Morph output rings and active-set caches are keyed by
-                                    // the shared stream, not the primitive.
-                                    livePrimitives.insert(ObjectIdentifier(primitive))
-                                    livePrimitives.insert(primitive.morphStreamID)
-                                }
-                            }
-                        }
-                        morphTargetSystem.prune(keeping: livePrimitives)
-                    }
+                    pruneStreamCachesLocked(model)
+                    lastGeometryRevision = model.geometryRevision
                     expressionController?.refreshBaseMaterialColors(from: model)
                     lastMaterialRevision = model.materialRevision
                 } else if model.materialRevision != lastMaterialRevision {
                     lastMaterialRevision = model.materialRevision
                     expressionController?.refreshBaseMaterialColors(from: model)
+                }
+                if model.geometryRevision != lastGeometryRevision {
+                    // Every vertex upload starts a new stream, so repeated edits would
+                    // otherwise keep the output buffers of every superseded one.
+                    lastGeometryRevision = model.geometryRevision
+                    contactShadowMeshCache = nil
+                    pruneStreamCachesLocked(model)
+                    lastMorphWeightsFingerprint = nil
                 }
             }
             expressionController?.ensureWeightsUpdated()

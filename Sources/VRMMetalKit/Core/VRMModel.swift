@@ -97,6 +97,58 @@ public final class VRMModel: VRMSceneContent, @unchecked Sendable {
         set { (physicsRevision, springBoneRevision) = newValue }
     }
 
+    /// All revision counters. Caller holds `lock`.
+    internal var revisionLocked: VRMModelRevision {
+        var revision = VRMModelRevision()
+        revision.topology = topologyRevision
+        revision.material = materialRevision
+        revision.visibility = visibilityRevision
+        revision.skinLayout = skinLayoutRevision
+        revision.skinContent = skinContentRevision
+        revision.physics = physicsRevision
+        revision.geometry = geometryRevision
+        return revision
+    }
+
+    /// Nodes whose rest transform changed since the spring solver last rebuilt. Chains that
+    /// contain or hang below them restart from the new rest pose instead of keeping
+    /// positions simulated for the old one.
+    internal var rebindNodeIDs = Set<ObjectIdentifier>()
+
+    /// Publishes what a ``VRMStagedEdit`` transferred: each affected revision advances by
+    /// one. `springBone` is non-nil when the edit replaced the spring setup. Caller holds `lock`.
+    internal func publishStagedLocked(
+        editor: VRMModelEditor,
+        springBone replacement: (VRMSpringBone?, SpringBoneBuffers?, SpringBoneGlobalParams?)?
+    ) {
+        let before = springBoneRevisionsLocked
+        if let (newSpringBone, newBuffers, newParams) = replacement {
+            let previousParams = springBoneGlobalParams
+            springBone = newSpringBone
+            springBoneBuffers = newBuffers
+            springBoneGlobalParams = newParams.map { params in
+                guard var kept = previousParams else { return params }
+                kept.numBones = params.numBones
+                kept.numSpheres = params.numSpheres
+                kept.numCapsules = params.numCapsules
+                kept.numPlanes = params.numPlanes
+                return kept
+            }
+        }
+        springBoneRevisionsLocked = editor.physicsDirty
+            ? (before.physics &+ 1, before.springBone &+ 1)
+            : before
+        rebindNodeIDs.formUnion(editor.touchedBindNodes.map { ObjectIdentifier(nodes[$0]) })
+        if editor.topologyDirty { topologyRevision &+= 1 }
+        if editor.materialsDirty { materialRevision &+= 1 }
+        if editor.visibilityDirty { visibilityRevision &+= 1 }
+        if editor.skinContentDirty { skinContentRevision &+= 1 }
+        if editor.geometryDirty { geometryRevision &+= 1 }
+        if editor.topologyDirty || editor.geometryDirty {
+            refreshModelLocalBoundsLocked()
+        }
+    }
+
     /// Runs a batch of model edits while holding the model lock once, publishing each
     /// affected revision counter once on exit.
     ///
@@ -117,6 +169,7 @@ public final class VRMModel: VRMSceneContent, @unchecked Sendable {
                 physicsRevision &+= 1
                 springBoneRevision &+= 1
             }
+            rebindNodeIDs.formUnion(editor.touchedBindNodes.map { ObjectIdentifier(nodes[$0]) })
             if editor.geometryDirty {
                 geometryRevision &+= 1
             }
@@ -1452,12 +1505,21 @@ public final class VRMModel: VRMSceneContent, @unchecked Sendable {
     }
 
     internal func cloneInstanceModel(device targetDevice: MTLDevice?, enableSpringBone: Bool) throws -> VRMModel {
-        try withLock {
-            try cloneInstanceModelLocked(device: targetDevice ?? self.device, enableSpringBone: enableSpringBone)
+        var textureOrigins: [ObjectIdentifier: VRMTexture] = [:]
+        return try withLock {
+            try cloneInstanceModelLocked(
+                device: targetDevice ?? self.device,
+                enableSpringBone: enableSpringBone,
+                textureOrigins: &textureOrigins)
         }
     }
 
-    private func cloneInstanceModelLocked(device targetDevice: MTLDevice?, enableSpringBone: Bool) throws -> VRMModel {
+    /// `textureOrigins` receives the source wrapper of every cloned texture, keyed by the clone.
+    internal func cloneInstanceModelLocked(
+        device targetDevice: MTLDevice?,
+        enableSpringBone: Bool,
+        textureOrigins: inout [ObjectIdentifier: VRMTexture]
+    ) throws -> VRMModel {
         let clonedHumanoid: VRMHumanoid?
         if let h = humanoid {
             let copyH = VRMHumanoid()
@@ -1495,6 +1557,7 @@ public final class VRMModel: VRMSceneContent, @unchecked Sendable {
             let copy = VRMTexture(name: tex.name, mtlTexture: tex.mtlTexture)
             copy.sampler = tex.sampler
             textureMap[ObjectIdentifier(tex)] = copy
+            textureOrigins[ObjectIdentifier(copy)] = tex
             clonedTextures.append(copy)
         }
 
@@ -1506,6 +1569,7 @@ public final class VRMModel: VRMSceneContent, @unchecked Sendable {
             let copy = VRMTexture(name: original.name, mtlTexture: original.mtlTexture)
             copy.sampler = original.sampler
             textureMap[ObjectIdentifier(original)] = copy
+            textureOrigins[ObjectIdentifier(copy)] = original
             clonedTextures.append(copy)
             return copy
         }
