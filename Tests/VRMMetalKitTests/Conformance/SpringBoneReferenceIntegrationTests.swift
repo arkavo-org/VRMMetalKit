@@ -1015,6 +1015,48 @@ final class SpringBoneReferenceIntegrationTests: XCTestCase {
         XCTAssertEqual(system.referenceState.structureMismatchCount, 1)
     }
 
+    /// A normally loaded avatar, with authored and synthetic colliders, must pass the
+    /// committed-structure check so reference integration runs instead of pausing,
+    /// including after a reparent re-runs the check against the adopted layout.
+    @MainActor
+    func testLoadedAvatarsRunReferenceIntegrationWithoutStructureMismatch() async throws {
+        for file in ["AvatarSample_A_1.0.vrm.glb", "AvatarSample_U_1.0.vrm.glb"] {
+            let path = getTestModelPath(file)
+            try requireFixture(path, hint: file)
+            let model = try await VRMModel.load(
+                from: URL(fileURLWithPath: path), device: device,
+                options: VRMLoadingOptions(augmentSpringBoneColliders: true))
+
+            var config = RendererConfig()
+            config.synchronousSpringBone = true
+            let renderer = VRMRenderer(device: device, config: config)
+            renderer.enableSpringBone = true
+            renderer.loadModelWithoutWarmup(model)
+            renderer.springBoneIntegrationMode = .vrm1Reference
+            let system = try XCTUnwrap(renderer.springBoneComputeSystem)
+
+            func advance(frames: Int) throws {
+                for _ in 0..<frames {
+                    renderer.simulationDeltaTime = 1.0 / 60.0
+                    guard let cb = commandQueue.makeCommandBuffer() else { throw XCTSkip("No CB") }
+                    renderer.advanceSimulation(commandBuffer: cb)
+                    cb.commit()
+                    cb.waitUntilCompleted()
+                }
+            }
+
+            try advance(frames: 3)
+            XCTAssertEqual(system.referenceState.structureMismatchCount, 0, "\(file) must not pause reference integration")
+            XCTAssertFalse(system.referenceState.chainMeta.isEmpty, "\(file) must run reference chains")
+
+            VRMNode.parentHierarchyRevision.wrappingAdd(1, ordering: .relaxed)
+            try advance(frames: 2)
+            XCTAssertEqual(system.referenceState.structureMismatchCount, 0,
+                "\(file) must still match its committed structure after a hierarchy revision")
+            XCTAssertFalse(system.referenceState.chainMeta.isEmpty)
+        }
+    }
+
     /// Seeding reference state (an attach/detach rebuild or a warmup) must write new
     /// buffers, never ones a frame still running on the GPU was encoded with.
     func testReferenceSeedingWritesFreshBuffersInsteadOfInFlightOnes() throws {
