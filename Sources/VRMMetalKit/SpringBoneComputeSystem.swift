@@ -62,6 +62,22 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
     private var collideSpheresPipeline: MTLComputePipelineState?
     private var collideCapsulesPipeline: MTLComputePipelineState?
     private var collidePlanesPipeline: MTLComputePipelineState?
+    var referenceStepPipeline: MTLComputePipelineState?
+
+    /// Selects between VRMMetalKit's default GPU XPBD solver (`.pbd`) and the
+    /// explicit `VRMC_springBone` 1.0 reference Verlet path (`.vrm1Reference`).
+    var integrationMode: VRMSpringBoneIntegrationMode = .pbd {
+        didSet {
+            if integrationMode != oldValue {
+                referenceState.builtLayoutGeneration = .max
+            }
+        }
+    }
+    /// When `true` in `.vrm1Reference` mode, records pre-collider and per-collider
+    /// length-projected tail positions for each segment into `latestReferenceStepTrace`.
+    var captureReferenceTrace: Bool = false
+    /// GPU buffers and metadata owned by the `.vrm1Reference` path.
+    let referenceState = SpringBoneReferenceState()
 
     /// Per-frame global params uploaded to the GPU each substep. `internal` (not
     /// `private`) so tests can inspect the actually-uploaded values (e.g. the
@@ -258,7 +274,7 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
     /// is a no-op.
     internal private(set) var physicsLayoutGeneration: UInt64 = 0
     /// Currently active composed host + cosmetic SpringBone layout.
-    internal private(set) var activeLayout: ComposedSpringBoneLayout?
+    internal var activeLayout: ComposedSpringBoneLayout?
     /// Layout last committed to GPU buffers by `populateSpringBoneData`; used by
     /// `captureDynamicRebuildSnapshot` so intermediate cache refreshes can never
     /// desynchronize snapshot capture from allocated buffers.
@@ -441,12 +457,12 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
     weak var performanceTracker: PerformanceTracker?
 
     // Readback + synchronization (protected by snapshotLock)
-    private let snapshotLock = NSLock()
-    private var latestPositionsSnapshot: [SIMD3<Float>] = []
+    let snapshotLock = NSLock()
+    var latestPositionsSnapshot: [SIMD3<Float>] = []
     /// Incremented under `snapshotLock` on every physics-state reset. Completion
     /// handlers capture it at encode time, so a readback from a frame encoded
     /// before a reset is discarded even when it completes after the reset.
-    private var stateResetGeneration: UInt64 = 0
+    var stateResetGeneration: UInt64 = 0
     var testLatestPositionsSnapshot: [SIMD3<Float>] { snapshotLock.withLock { latestPositionsSnapshot } }
     /// Test hook: called on Metal's completion queue after each readback handler has
     /// accepted or discarded its snapshot. Set it before encoding frames.
@@ -458,7 +474,7 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
     private var pendingResetPositions: [SIMD3<Float>]?
     private var resetStagingBuffer: MTLBuffer?
     /// Last completed `bonePosPrev` (GPU-done). Sleep velocities use this pair.
-    private var latestPrevPositionsSnapshot: [SIMD3<Float>] = []
+    var latestPrevPositionsSnapshot: [SIMD3<Float>] = []
     /// Reusable destination for the most recent readback, touched only by the
     /// `writeBonesToNodes` caller. It copies `latestPositionsSnapshot` into this
     /// (reading the snapshot under `snapshotLock`) so it never holds a second
@@ -467,21 +483,21 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
     private var writebackPositions: [SIMD3<Float>] = []
     /// Per-chain max velocities from the last completed command buffer.
     private var completedChainVelocities: [Float] = []
-    private var simulationFrameCounter: UInt64 = 0
-    private var latestCompletedFrame: UInt64 = 0
-    private var lastAppliedFrame: UInt64 = 0
-    private var skippedReadbacks: Int = 0
+    var simulationFrameCounter: UInt64 = 0
+    var latestCompletedFrame: UInt64 = 0
+    var lastAppliedFrame: UInt64 = 0
+    var skippedReadbacks: Int = 0
 
     /// Most-recently-committed self-owned command buffer (only populated when
     /// `update(...)` is called with `commandBuffer: nil`). Held weakly via an
     /// instance ref so `waitForPendingFrame()` can block on it.
-    private var pendingSelfOwnedCommandBuffer: MTLCommandBuffer?
+    var pendingSelfOwnedCommandBuffer: MTLCommandBuffer?
 
     /// Signaled by the snapshot-capture completion handler so
     /// `waitForPendingFrame()` can block until the snapshot is actually
     /// populated — `MTLCommandBuffer.waitUntilCompleted` only waits for the
     /// GPU, not for completion handlers that run on a separate queue.
-    private var pendingSnapshotSemaphore: DispatchSemaphore?
+    var pendingSnapshotSemaphore: DispatchSemaphore?
 
     static func deviceSupportsNonUniformThreadgroups(_ device: MTLDevice) -> Bool {
         device.supportsFamily(.apple4) || device.supportsFamily(.mac2)
@@ -510,8 +526,9 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
             let hasDistance = lib.makeFunction(name: "springBoneDistance") != nil
             let hasCollide = lib.makeFunction(name: "springBoneCollideSpheres") != nil
             let hasCopyParents = lib.makeFunction(name: "springBoneCopyParentPositions") != nil
+            let hasReferenceStep = lib.makeFunction(name: "springBoneReferenceStep") != nil
 
-            if hasKinematic && hasPredict && hasDistance && hasCollide && hasCopyParents {
+            if hasKinematic && hasPredict && hasDistance && hasCollide && hasCopyParents && hasReferenceStep {
                 vrmLog("[SpringBone] ✅ Loaded from default library")
             } else {
                 library = nil  // Missing functions, try .metallib
@@ -541,7 +558,8 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
               let collideSpheresFunction = library.makeFunction(name: "springBoneCollideSpheres"),
               let collideCapsulesFunction = library.makeFunction(name: "springBoneCollideCapsules"),
               let collidePlanesFunction = library.makeFunction(name: "springBoneCollidePlanes"),
-              let centerDeltaFunction = library.makeFunction(name: "springBoneApplyCenterDelta") else {
+              let centerDeltaFunction = library.makeFunction(name: "springBoneApplyCenterDelta"),
+              let referenceStepFunction = library.makeFunction(name: "springBoneReferenceStep") else {
             vrmLog("[SpringBone] ❌ Failed to find shader functions in library")
             throw SpringBoneError.failedToLoadShaders
         }
@@ -561,6 +579,7 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
         collideCapsulesPipeline = try makePipeline(collideCapsulesFunction)
         collidePlanesPipeline = try makePipeline(collidePlanesFunction)
         centerDeltaPipeline = try makePipeline(centerDeltaFunction)
+        referenceStepPipeline = try makePipeline(referenceStepFunction)
         #else
         kinematicPipeline = try (try? VRMPipelineCache.shared.getComputePipelineState(device: device, functionName: "springBoneKinematic"))
             ?? device.makeComputePipelineState(function: kinematicFunction)
@@ -578,6 +597,8 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
             ?? device.makeComputePipelineState(function: collidePlanesFunction)
         centerDeltaPipeline = try (try? VRMPipelineCache.shared.getComputePipelineState(device: device, functionName: "springBoneApplyCenterDelta"))
             ?? device.makeComputePipelineState(function: centerDeltaFunction)
+        referenceStepPipeline = try (try? VRMPipelineCache.shared.getComputePipelineState(device: device, functionName: "springBoneReferenceStep"))
+            ?? device.makeComputePipelineState(function: referenceStepFunction)
         #endif
 
         // Global params: one 256-byte-aligned slot per substep per in-flight frame.
@@ -775,6 +796,19 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
 
         let rateHz = quality.substepRateHz
         guard rateHz > 0 else { return }  // .off
+
+        if integrationMode == .vrm1Reference {
+            updateReferenceCore(
+                model: model,
+                buffers: buffers,
+                globalParams: globalParams,
+                deltaTime: deltaTime,
+                commandBuffer: commandBuffer,
+                externalEncoder: &externalEncoder,
+                ownsEncoderLifecycle: ownsEncoderLifecycle
+            )
+            return
+        }
 
         // #283: On the self-committed path the previous update()'s per-substep
         // command buffers read `animatedRootPositionsBuffer` and
@@ -2775,6 +2809,12 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
             lastAppliedFrame = 0
             snapshotLock.unlock()
         }
+
+        if integrationMode == .vrm1Reference {
+            prepareAndSeedReferenceState(model: model, buffers: buffers, layout: layout)
+        } else {
+            referenceState.clear()
+        }
     }
 
     private func updateAnimatedPositions(model: VRMModel, buffers: SpringBoneBuffers, substepIndex: Int = 0) {
@@ -2942,18 +2982,18 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
         snapshotLock.unlock()
     }
 
-    private struct CachedWritebackChain {
+    struct CachedWritebackChain {
         let chainIndex: Int
         let nodes: [VRMNode]
         let parents: [VRMNode?]
         let globalIndices: [Int]
         let isNextDirectChild: [Bool]
     }
-    private var cachedWritebackChains: [CachedWritebackChain] = []
+    var cachedWritebackChains: [CachedWritebackChain] = []
     private var writebackCacheGeneration: UInt64 = .max
     private var writebackCacheHierarchyRevision: UInt64 = .max
 
-    private func refreshWritebackCacheIfNeeded(layout: ComposedSpringBoneLayout, boneCount: Int) {
+    func refreshWritebackCacheIfNeeded(layout: ComposedSpringBoneLayout, boneCount: Int) {
         let hierarchyRev = VRMNode.parentHierarchyRevision.load(ordering: .relaxed)
         if writebackCacheGeneration == physicsLayoutGeneration
             && writebackCacheHierarchyRevision == hierarchyRev
@@ -3004,6 +3044,10 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
 
     /// Read back GPU-computed bone positions and update VRMNode transforms
     func writeBonesToNodes(model: VRMModel) {
+        if integrationMode == .vrm1Reference {
+            writeReferenceBonesToNodes(model: model)
+            return
+        }
         guard let layout = activeLayout,
               let buffers = model.springBoneBuffers else {
             vrmLog("[SpringBone] writeBonesToNodes: Missing required data")
@@ -3245,7 +3289,7 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
     /// (which will be updated in the next iteration of the chain loop), while still
     /// propagating to any side-branch children so the entire subtree remains consistent.
     @inline(__always)
-    private func propagateChainNode(
+    func propagateChainNode(
         _ node: VRMNode,
         parent: VRMNode?,
         nextChainNode: VRMNode,
@@ -4069,6 +4113,10 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
     ///   - model: The VRM model to warm up
     ///   - steps: Number of physics steps to run silently (default: 30, ~0.5s at 60fps)
     func warmupPhysics(model: VRMModel, steps: Int = 30) {
+        if integrationMode == .vrm1Reference {
+            warmupReferencePhysics(model: model, steps: steps)
+            return
+        }
         // Drain any pending self-owned frame before touching shared buffers so a
         // late completion handler cannot overwrite the settled warmup snapshot.
         waitForPendingFrame()

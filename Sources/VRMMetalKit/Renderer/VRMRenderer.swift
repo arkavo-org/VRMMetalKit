@@ -686,6 +686,7 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
     // MARK: - Spring Bone Physics
 
     var springBoneComputeSystem: SpringBoneComputeSystem?
+    private let referenceConstraintSolver = ConstraintSolver()
 
     /// Enables GPU-accelerated spring bone physics simulation.
     ///
@@ -747,6 +748,43 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
         didSet {
             springBoneComputeSystem?.quality = springBoneQuality
         }
+    }
+
+    /// Selects the SpringBone numerical integration path.
+    ///
+    /// Defaults to ``VRMSpringBoneIntegrationMode/pbd`` to preserve VRMMetalKit's
+    /// existing GPU XPBD fixed-substep behavior. Set to
+    /// ``VRMSpringBoneIntegrationMode/vrm1Reference`` for cross-player calibration
+    /// against UniVRM and three-vrm.
+    ///
+    /// When set after ``loadModel(_:)``, immediately seeds the reference tail state
+    /// from the model's current node transforms if a model is loaded.
+    public var springBoneIntegrationMode: VRMSpringBoneIntegrationMode = .pbd {
+        didSet {
+            springBoneComputeSystem?.integrationMode = springBoneIntegrationMode
+            if springBoneIntegrationMode == .vrm1Reference, let model {
+                model.withLock {
+                    springBoneComputeSystem?.syncReferenceStateIfNeeded(model: model)
+                }
+            }
+        }
+    }
+
+    /// When `true` and ``springBoneIntegrationMode`` is
+    /// ``VRMSpringBoneIntegrationMode/vrm1Reference``, captures per-segment
+    /// length-projected tail positions before collision and after each collider
+    /// into ``latestSpringBoneReferenceTrace``.
+    public var captureSpringBoneReferenceTrace: Bool = false {
+        didSet {
+            springBoneComputeSystem?.captureReferenceTrace = captureSpringBoneReferenceTrace
+        }
+    }
+
+    /// Most recently captured per-segment reference step trace when
+    /// ``captureSpringBoneReferenceTrace`` is enabled in
+    /// ``VRMSpringBoneIntegrationMode/vrm1Reference`` mode.
+    public var latestSpringBoneReferenceTrace: [VRMSpringBoneReferenceSegmentTrace] {
+        springBoneComputeSystem?.latestReferenceStepTrace ?? []
     }
 
     /// Runtime clamps applied to spring-bone joint parameters at `loadModel` time.
@@ -896,6 +934,8 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
         model.updateAttachmentWorldTransformsLocked()
         do {
             springBoneComputeSystem?.springBoneOverride = springBoneOverride
+            springBoneComputeSystem?.integrationMode = springBoneIntegrationMode
+            springBoneComputeSystem?.captureReferenceTrace = captureSpringBoneReferenceTrace
             try springBoneComputeSystem?.rebuildSpringBoneData(model: model, warmupNewChainSteps: 15)
         } catch {
             vrmLogPhysics("⚠️ [VRMRenderer] Dynamic SpringBone rebuild failed: \(error)")
@@ -1228,6 +1268,8 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
         try model.withLock {
             model.updateAttachmentWorldTransformsLocked()
             springBoneCompute.springBoneOverride = self.springBoneOverride
+            springBoneCompute.integrationMode = self.springBoneIntegrationMode
+            springBoneCompute.captureReferenceTrace = self.captureSpringBoneReferenceTrace
             try springBoneCompute.rebuildSpringBoneData(
                 model: model,
                 warmupNewChainSteps: warmupNewChainSteps,
@@ -1481,6 +1523,8 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
         self.expressionController = VRMExpressionController()
         do {
             self.springBoneComputeSystem = try SpringBoneComputeSystem(device: device)
+            self.springBoneComputeSystem?.integrationMode = springBoneIntegrationMode
+            self.springBoneComputeSystem?.captureReferenceTrace = captureSpringBoneReferenceTrace
             self.springBoneComputeSystem?.sleepThreshold = max(0, springBoneSleepThreshold)
             self.springBoneComputeSystem?.sleepDelayFrames = max(1, springBoneSleepDelayFrames)
             vrmLogPhysics("[VRMRenderer] SpringBone GPU compute system created")
@@ -1655,6 +1699,8 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
         if hasPhysics {
             do {
                 springBoneComputeSystem?.springBoneOverride = self.springBoneOverride
+                springBoneComputeSystem?.integrationMode = self.springBoneIntegrationMode
+                springBoneComputeSystem?.captureReferenceTrace = self.captureSpringBoneReferenceTrace
                 if model.springBoneBuffers != nil && model.attachments.allSatisfy({ $0.springBone == nil }) {
                     try springBoneComputeSystem?.populateSpringBoneData(model: model)
                 } else {
@@ -2512,6 +2558,10 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
             if !skipPreDrawTransformUpdate {
                 performanceTracker?.beginPhase(.transformUpdate)
                 model.updateNodeTransformsHierarchyOnly()
+                if springBoneIntegrationMode == .vrm1Reference && !model.nodeConstraints.isEmpty {
+                    referenceConstraintSolver.solve(constraints: model.nodeConstraints, nodes: model.nodes)
+                    model.updateNodeTransformsHierarchyOnly()
+                }
                 performanceTracker?.endPhase(.transformUpdate)
             }
 

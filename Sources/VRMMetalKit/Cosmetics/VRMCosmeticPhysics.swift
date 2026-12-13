@@ -56,6 +56,11 @@ internal struct ComposedSpringChain {
     let centerNodeIndex: Int?
     let centerNode: VRMNode?
     let colliderGroupMask: UInt32
+    /// Authored collider indices (into `ComposedSpringBoneLayout.authoredColliders`)
+    /// in exact `(spring.colliderGroups -> group.colliders)` evaluation order for
+    /// `VRMC_springBone` 1.0 reference integration. Empty when `spring.colliderGroups`
+    /// is empty (matching the VRM 1.0 spec, UniVRM, and three-vrm).
+    let orderedColliderIndices: [Int]
     /// Full ordered joint identity key used to preserve live simulation state
     /// across dynamic cosmetic attach/detach rebuilds.
     let chainKey: [ObjectIdentifier]
@@ -247,10 +252,12 @@ internal struct ComposedSpringBoneLayout {
 
         // 4. Collect authored colliders (host first, then attachments).
         var authoredColliders: [ComposedCollider] = []
+        var hostColliderIndexToAuthored: [Int: Int] = [:]
         if let hostSB {
             for (colliderIndex, collider) in hostSB.colliders.enumerated() {
                 guard let node = model.nodes[safe: collider.node] else { continue }
                 let mask = hostColliderToGroupMask[colliderIndex] ?? 1
+                hostColliderIndexToAuthored[colliderIndex] = authoredColliders.count
                 authoredColliders.append(ComposedCollider(
                     node: node,
                     shape: collider.shape,
@@ -259,20 +266,26 @@ internal struct ComposedSpringBoneLayout {
                 ))
             }
         }
+        var attachmentColliderIndexToAuthored: [[Int: Int]] = []
+        attachmentColliderIndexToAuthored.reserveCapacity(physicsAttachments.count)
         for (attIdx, attachment) in physicsAttachments.enumerated() {
-            guard let attSB = attachment.springBone else { continue }
-            let slice = attachmentSlices[attIdx]
-            for (colliderIndex, collider) in attSB.colliders.enumerated() {
-                guard let node = attachment.nodes[safe: collider.node] else { continue }
-                let fallbackBit = UInt32(1 << min(slice.groupOffset, 31))
-                let mask = slice.colliderToGroupMask[colliderIndex] ?? fallbackBit
-                authoredColliders.append(ComposedCollider(
-                    node: node,
-                    shape: collider.shape,
-                    groupMask: mask,
-                    isSynthetic: false
-                ))
+            var localMap: [Int: Int] = [:]
+            if let attSB = attachment.springBone {
+                let slice = attachmentSlices[attIdx]
+                for (colliderIndex, collider) in attSB.colliders.enumerated() {
+                    guard let node = attachment.nodes[safe: collider.node] else { continue }
+                    let fallbackBit = UInt32(1 << min(slice.groupOffset, 31))
+                    let mask = slice.colliderToGroupMask[colliderIndex] ?? fallbackBit
+                    localMap[colliderIndex] = authoredColliders.count
+                    authoredColliders.append(ComposedCollider(
+                        node: node,
+                        shape: collider.shape,
+                        groupMask: mask,
+                        isSynthetic: false
+                    ))
+                }
             }
+            attachmentColliderIndexToAuthored.append(localMap)
         }
 
         // 5. Collect synthetic colliders (host nodes only, always tagged with syntheticGroupBit).
@@ -316,6 +329,16 @@ internal struct ComposedSpringBoneLayout {
                     mask &= ~syntheticGroupBit
                 }
 
+                var orderedColliderIndices: [Int] = []
+                for groupIndex in spring.colliderGroups {
+                    guard let group = hostSB.colliderGroups[safe: groupIndex] else { continue }
+                    for colliderIndex in group.colliders {
+                        if let authoredIdx = hostColliderIndexToAuthored[colliderIndex] {
+                            orderedColliderIndices.append(authoredIdx)
+                        }
+                    }
+                }
+
                 let centerNode = spring.center.flatMap { model.nodes[safe: $0] }
                 chains.append(ComposedSpringChain(
                     name: spring.name,
@@ -325,6 +348,7 @@ internal struct ComposedSpringBoneLayout {
                     centerNodeIndex: spring.center,
                     centerNode: centerNode,
                     colliderGroupMask: mask,
+                    orderedColliderIndices: orderedColliderIndices,
                     chainKey: jointNodes.compactMap { $0.map(ObjectIdentifier.init) }
                 ))
             }
@@ -372,6 +396,17 @@ internal struct ComposedSpringBoneLayout {
                     mask &= ~syntheticGroupBit
                 }
 
+                var orderedColliderIndices: [Int] = []
+                let localColMap = attachmentColliderIndexToAuthored[attIdx]
+                for groupIndex in spring.colliderGroups {
+                    guard let group = attSB.colliderGroups[safe: groupIndex] else { continue }
+                    for colliderIndex in group.colliders {
+                        if let authoredIdx = localColMap[colliderIndex] {
+                            orderedColliderIndices.append(authoredIdx)
+                        }
+                    }
+                }
+
                 let centerNode = spring.center.flatMap { attachment.nodes[safe: $0] }
                 chains.append(ComposedSpringChain(
                     name: spring.name,
@@ -381,6 +416,7 @@ internal struct ComposedSpringBoneLayout {
                     centerNodeIndex: spring.center,
                     centerNode: centerNode,
                     colliderGroupMask: mask,
+                    orderedColliderIndices: orderedColliderIndices,
                     chainKey: jointNodes.compactMap { $0.map(ObjectIdentifier.init) }
                 ))
             }
