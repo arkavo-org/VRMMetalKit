@@ -266,6 +266,7 @@ internal struct ComposedSpringBoneLayout {
                 ))
             }
         }
+        let hostAuthoredColliderCount = authoredColliders.count
         var attachmentColliderIndexToAuthored: [[Int: Int]] = []
         attachmentColliderIndexToAuthored.reserveCapacity(physicsAttachments.count)
         for (attIdx, attachment) in physicsAttachments.enumerated() {
@@ -403,6 +404,16 @@ internal struct ComposedSpringBoneLayout {
                     for colliderIndex in group.colliders {
                         if let authoredIdx = localColMap[colliderIndex] {
                             orderedColliderIndices.append(authoredIdx)
+                        }
+                    }
+                }
+                // Append bound host authored colliders in deterministic authored order so
+                // cosmetic attachment chains collide with the host body in `.vrm1Reference`
+                // mode just as they do in `.pbd` (excluding synthetic/foreign bits).
+                if hostMaskForAttachment != 0 && hostAuthoredColliderCount > 0 {
+                    for hostColIdx in 0..<hostAuthoredColliderCount {
+                        if (authoredColliders[hostColIdx].groupMask & hostMaskForAttachment) != 0 {
+                            orderedColliderIndices.append(hostColIdx)
                         }
                     }
                 }

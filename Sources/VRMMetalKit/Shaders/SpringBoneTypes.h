@@ -99,16 +99,21 @@ struct ReferenceStepParams {
 };                           // stride 32
 
 struct ReferenceChainDesc {
-    uint boneStart;          // offset 0
-    uint boneCount;          // offset 4
-    uint colliderStart;      // offset 8
-    uint colliderCount;      // offset 12
-    float3 rootLiveTranslation; // offset 16 (padded to 32)
-    float3 rootLiveScale;    // offset 32 (padded to 48)
-    float4x4 rootParentWorld; // offset 48 (64 bytes -> 112)
-    float4x4 centerToWorld;  // offset 112 (64 bytes -> 176)
-    float4x4 worldToCenter;  // offset 176 (64 bytes -> 240)
-};                           // stride 240
+    uint boneStart;                   // offset 0
+    uint boneCount;                   // offset 4
+    uint colliderStart;               // offset 8
+    uint colliderCount;               // offset 12
+    float3 rootLiveTranslation;       // offset 16 (padded to 32)
+    float3 rootLiveScale;             // offset 32 (padded to 48)
+    uint parentDepBoneIndex;          // offset 48 (0xFFFFFFFF = independent)
+    uint _pad0;                       // offset 52
+    uint _pad1;                       // offset 56
+    uint _pad2;                       // offset 60
+    float4x4 rootParentWorld;         // offset 64 (64 bytes -> 128)
+    float4x4 parentDepRelativePrefix; // offset 128 (64 bytes -> 192)
+    float4x4 centerToWorld;           // offset 192 (64 bytes -> 256)
+    float4x4 worldToCenter;           // offset 256 (64 bytes -> 320)
+};                                    // stride 320
 
 struct ReferenceJointDesc {
     float4 initialLocalRotation;  // offset 0 (x, y, z, w)

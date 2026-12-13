@@ -762,9 +762,13 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
     public var springBoneIntegrationMode: VRMSpringBoneIntegrationMode = .pbd {
         didSet {
             springBoneComputeSystem?.integrationMode = springBoneIntegrationMode
-            if springBoneIntegrationMode == .vrm1Reference, let model {
-                model.withLock {
+            guard springBoneIntegrationMode != oldValue, let model else { return }
+            model.withLock {
+                switch springBoneIntegrationMode {
+                case .vrm1Reference:
                     springBoneComputeSystem?.syncReferenceStateIfNeeded(model: model)
+                case .pbd:
+                    springBoneComputeSystem?.resetPBDStateAfterModeSwitch(model: model)
                 }
             }
         }

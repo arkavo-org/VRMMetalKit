@@ -28,8 +28,14 @@ import simd
 /// inertia `(currentTail - prevTail) * (1 - dragForce)`, world-space
 /// directional stiffness `worldBoneAxis * stiffness * deltaTime` and gravity
 /// `gravityDir * gravityPower * deltaTime`, length projection before collision
-/// and after each colliding collider in exact authored group order, and
-/// deadzone-free quaternion writeback.
+/// and after each colliding collider in exact authored group order, topological
+/// parent-before-child evaluation for nested spring chains, and deadzone-free
+/// quaternion writeback.
+///
+/// Non-spec VRMMetalKit extensions — wind forces, `characterVelocity` inertia,
+/// synthetic collider augmentation, and cross-avatar/external colliders
+/// (`setExternalColliders`, `joinContactGroup`) — are intentionally not applied
+/// in ``vrm1Reference`` mode and log a one-time diagnostic warning when set.
 public enum VRMSpringBoneIntegrationMode: String, Sendable, Equatable, Codable, CaseIterable {
     /// VRMMetalKit's default GPU XPBD fixed-substep solver.
     case pbd

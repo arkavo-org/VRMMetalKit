@@ -58,7 +58,7 @@ final class SpringBoneReferenceIntegrationTests: XCTestCase {
         XCTAssertEqual(MemoryLayout<ReferenceStepParamsGPU>.stride, 32)
         XCTAssertEqual(MemoryLayout<ReferenceStepParamsGPU>.alignment, 16)
 
-        XCTAssertEqual(MemoryLayout<ReferenceChainDescGPU>.stride, 240)
+        XCTAssertEqual(MemoryLayout<ReferenceChainDescGPU>.stride, 320)
         XCTAssertEqual(MemoryLayout<ReferenceChainDescGPU>.alignment, 16)
 
         XCTAssertEqual(MemoryLayout<ReferenceJointDescGPU>.stride, 256)
@@ -440,6 +440,468 @@ final class SpringBoneReferenceIntegrationTests: XCTestCase {
             XCTAssertLessThan(simd_distance(actual, cpu.frames[i].signedTipOffset), 2e-5,
                 "Post-load mode switch frame \(i) diverged from CPU")
         }
+    }
+
+    // MARK: - 7. Review Regression Tests (Nested Chains, Cosmetics, Mode Switch, Warnings, Mismatch)
+
+    /// Finding 1: Nested spring chains (a child chain rooted under a joint of a parent
+    /// chain, both directly and via an intermediate non-spring node) must evaluate
+    /// parent-before-child on the SAME frame even when authored in reverse order.
+    func testNestedSpringChainsEvaluateParentBeforeChildOnSameFrame() throws {
+        func makeNestedModel() throws -> (
+            model: VRMModel,
+            anchor: VRMNode,
+            parentTip: VRMNode,
+            directChildTip: VRMNode,
+            indirectChildTip: VRMNode
+        ) {
+            let model = try VRMBuilder().setSkeleton(.defaultHumanoid).build()
+            model.nodes.removeAll()
+
+            let anchor = VRMNode(index: 0, gltfNode: try SpringBoneTestFixtures.makeGLTFNode(
+                name: "anchor", translation: SIMD3<Float>(0, 1.0, 0)))
+            // Parent chain: p0 (1) -> p1 (2) -> p2 (3)
+            let p0 = VRMNode(index: 1, gltfNode: try SpringBoneTestFixtures.makeGLTFNode(
+                name: "parent_0", translation: SIMD3<Float>(0, -0.02, 0)))
+            let p1 = VRMNode(index: 2, gltfNode: try SpringBoneTestFixtures.makeGLTFNode(
+                name: "parent_1", translation: SIMD3<Float>(0, -0.12, 0)))
+            let p2 = VRMNode(index: 3, gltfNode: try SpringBoneTestFixtures.makeGLTFNode(
+                name: "parent_2", translation: SIMD3<Float>(0, -0.10, 0)))
+            // Direct nested child chain hanging off parent_1: c0 (4) -> c1 (5)
+            let c0 = VRMNode(index: 4, gltfNode: try SpringBoneTestFixtures.makeGLTFNode(
+                name: "directChild_0", translation: SIMD3<Float>(0.04, 0, 0)))
+            let c1 = VRMNode(index: 5, gltfNode: try SpringBoneTestFixtures.makeGLTFNode(
+                name: "directChild_1", translation: SIMD3<Float>(0, -0.09, 0)))
+            // Indirect nested child chain hanging off terminal parent_2 via intermediate node (6):
+            // inter (6) -> d0 (7) -> d1 (8)
+            let inter = VRMNode(index: 6, gltfNode: try SpringBoneTestFixtures.makeGLTFNode(
+                name: "intermediate", translation: SIMD3<Float>(-0.03, -0.01, 0.02)))
+            let d0 = VRMNode(index: 7, gltfNode: try SpringBoneTestFixtures.makeGLTFNode(
+                name: "indirectChild_0", translation: SIMD3<Float>(0, -0.02, 0)))
+            let d1 = VRMNode(index: 8, gltfNode: try SpringBoneTestFixtures.makeGLTFNode(
+                name: "indirectChild_1", translation: SIMD3<Float>(0, -0.08, 0)))
+
+            p0.parent = anchor; anchor.children.append(p0)
+            p1.parent = p0; p0.children.append(p1)
+            p2.parent = p1; p1.children.append(p2)
+            c0.parent = p1; p1.children.append(c0)
+            c1.parent = c0; c0.children.append(c1)
+            inter.parent = p2; p2.children.append(inter)
+            d0.parent = inter; inter.children.append(d0)
+            d1.parent = d0; d0.children.append(d1)
+
+            model.nodes = [anchor, p0, p1, p2, c0, c1, inter, d0, d1]
+            anchor.updateWorldTransform()
+            model.device = device
+
+            func makeJoint(_ idx: Int, stiffness: Float, drag: Float, g: Float) -> VRMSpringJoint {
+                var j = VRMSpringJoint(node: idx)
+                j.stiffness = stiffness
+                j.dragForce = drag
+                j.gravityPower = g
+                j.gravityDir = SIMD3<Float>(0, -1, 0)
+                j.hitRadius = 0.01
+                return j
+            }
+
+            // Intentionally author child chains BEFORE parent chain so naive index
+            // ordering or parallel dispatch without dependency sorting fails.
+            var directChildSpring = VRMSpring(name: "DirectChild")
+            directChildSpring.joints = [makeJoint(4, stiffness: 0.8, drag: 0.35, g: 0.5), VRMSpringJoint(node: 5)]
+
+            var indirectChildSpring = VRMSpring(name: "IndirectChild")
+            indirectChildSpring.joints = [makeJoint(7, stiffness: 0.9, drag: 0.3, g: 0.4), VRMSpringJoint(node: 8)]
+
+            var parentSpring = VRMSpring(name: "Parent")
+            parentSpring.joints = [
+                makeJoint(1, stiffness: 0.9, drag: 0.35, g: 0.6),
+                makeJoint(2, stiffness: 0.7, drag: 0.35, g: 0.6),
+                VRMSpringJoint(node: 3),
+            ]
+
+            var sb = VRMSpringBone()
+            sb.springs = [directChildSpring, indirectChildSpring, parentSpring]
+            model.springBone = sb
+
+            let buffers = SpringBoneBuffers(device: device)
+            buffers.allocateBuffers(numBones: 7, numSpheres: 0, numCapsules: 0)
+            model.springBoneBuffers = buffers
+            model.springBoneGlobalParams = SpringBoneTestFixtures.defaultGlobalParams(numBones: 7)
+            return (model, anchor, p2, c1, d1)
+        }
+
+        let gpuRig = try makeNestedModel()
+        let cpuRig = try makeNestedModel()
+
+        let system = try SpringBoneComputeSystem(device: device)
+        system.integrationMode = .vrm1Reference
+        try system.populateSpringBoneData(model: gpuRig.model)
+
+        XCTAssertEqual(system.referenceState.levelRanges.count, 2,
+            "Parent chain must sit in level 0 and dependent child chains in level 1")
+
+        let cpuSolver = CPUReferenceSpringBoneSolver(model: cpuRig.model)
+        let dt: Double = 1.0 / 60.0
+
+        for frame in 1...20 {
+            let t = Float(frame) * Float(dt)
+            let offset = SIMD3<Float>(0.10 * sin(2 * .pi * 2.0 * t), 0.03 * cos(2 * .pi * 1.5 * t), 0.06 * sin(2 * .pi * t))
+            let rot = simd_quatf(angle: 0.6 * sin(2 * .pi * 1.5 * t), axis: simd_normalize(SIMD3<Float>(0.3, 0.8, 0.5)))
+
+            for anchor in [gpuRig.anchor, cpuRig.anchor] {
+                anchor.translation = anchor.initialTranslation + offset
+                anchor.rotation = rot
+                anchor.updateLocalMatrix()
+                anchor.updateWorldTransform()
+            }
+
+            system.update(model: gpuRig.model, deltaTime: dt, commandBuffer: nil)
+            system.waitForPendingFrame()
+            system.writeBonesToNodes(model: gpuRig.model)
+
+            _ = cpuSolver.step(deltaTime: Float(dt))
+
+            XCTAssertLessThan(simd_distance(gpuRig.parentTip.worldPosition, cpuRig.parentTip.worldPosition), 2e-5,
+                "Frame \(frame): parent tip mismatch GPU vs CPU")
+            XCTAssertLessThan(simd_distance(gpuRig.directChildTip.worldPosition, cpuRig.directChildTip.worldPosition), 2e-5,
+                "Frame \(frame): direct nested child tip mismatch GPU vs CPU (must use same-frame parent pose)")
+            XCTAssertLessThan(simd_distance(gpuRig.indirectChildTip.worldPosition, cpuRig.indirectChildTip.worldPosition), 2e-5,
+                "Frame \(frame): indirect nested child tip mismatch GPU vs CPU (must use same-frame terminal parent pose)")
+        }
+    }
+
+    /// Finding 2: Ignored PBD-only inputs (wind, externalVelocity, foreign/external colliders)
+    /// emit one-time warnings in `.vrm1Reference` mode, while runtime sphere radius overrides apply.
+    func testReferenceModeWarnsOnIgnoredInputsAndAppliesSphereRadiusOverride() throws {
+        let rig = try makeCalibrationRig(gravityPower: 0.0, useCenter: true, includeColliders: true)
+        let system = try SpringBoneComputeSystem(device: device)
+        system.integrationMode = .vrm1Reference
+        try system.populateSpringBoneData(model: rig.model)
+
+        // Feed PBD-only inputs.
+        rig.model.springBoneGlobalParams?.windAmplitude = 2.0
+        rig.model.springBoneGlobalParams?.externalVelocity = SIMD3<Float>(1.0, 0, 0)
+        system.setForeignColliders(ForeignColliderSnapshot(
+            spheres: [SphereCollider(center: .zero, radius: 0.1)], capsules: []))
+        system.setExternalColliders(ForeignColliderSnapshot(
+            spheres: [SphereCollider(center: .zero, radius: 0.1)], capsules: []))
+
+        system.update(model: rig.model, deltaTime: 1.0 / 60.0, commandBuffer: nil)
+        system.waitForPendingFrame()
+
+        XCTAssertEqual(
+            system.referenceState.warnedIgnoredInputs,
+            [.wind, .externalVelocity, .foreignColliders, .externalColliders],
+            "All four PBD-only inputs must record a one-time diagnostic warning in .vrm1Reference mode"
+        )
+
+        // Verify runtime sphere collider radius override takes effect in .vrm1Reference mode.
+        let baseRig = try makeCalibrationRig(gravityPower: 0.0, useCenter: false, includeColliders: true)
+        let overrideRig = try makeCalibrationRig(gravityPower: 0.0, useCenter: false, includeColliders: true)
+
+        let baseSys = try SpringBoneComputeSystem(device: device)
+        baseSys.integrationMode = .vrm1Reference
+        try baseSys.populateSpringBoneData(model: baseRig.model)
+
+        let overrideSys = try SpringBoneComputeSystem(device: device)
+        overrideSys.integrationMode = .vrm1Reference
+        try overrideSys.populateSpringBoneData(model: overrideRig.model)
+        // Sphere 0 is the only sphere collider (authored at offset (0.02, -0.22, 0.045), r=0.045);
+        // inflating it to 0.12 pushes the tip strongly on frame 1.
+        overrideSys.setSphereColliderRadius(index: 0, radius: 0.12)
+
+        baseSys.update(model: baseRig.model, deltaTime: 1.0 / 60.0, commandBuffer: nil)
+        baseSys.waitForPendingFrame()
+        overrideSys.update(model: overrideRig.model, deltaTime: 1.0 / 60.0, commandBuffer: nil)
+        overrideSys.waitForPendingFrame()
+
+        let baseTip = SpringBoneTestFixtures.readBonePosition(model: baseRig.model, boneIndex: 2)
+        let overrideTip = SpringBoneTestFixtures.readBonePosition(model: overrideRig.model, boneIndex: 2)
+        XCTAssertGreaterThan(simd_distance(baseTip, overrideTip), 0.01,
+            "setSphereColliderRadius must affect sphere collision in .vrm1Reference mode")
+    }
+
+    /// Finding 3: If `model.springBone` changes bone count without reallocating buffers,
+    /// reference mode logs the mismatch once, caches the failed revision instead of rebuilding
+    /// every frame, and recovers cleanly once `rebuildSpringBoneData` runs.
+    func testReferenceModeBoneCountMismatchLogsOnceAndRecoversAfterRebuild() throws {
+        let rig = try makeCalibrationRig(gravityPower: 0.0, useCenter: false, includeColliders: false)
+        let system = try SpringBoneComputeSystem(device: device)
+        system.integrationMode = .vrm1Reference
+        try system.populateSpringBoneData(model: rig.model)
+
+        // Mutate springBone in place to a mismatched bone count without reallocating buffers.
+        let extraNode = VRMNode(index: 6, gltfNode: try SpringBoneTestFixtures.makeGLTFNode(
+            name: "spring_3", translation: SIMD3<Float>(0, -0.08, 0)))
+        extraNode.parent = rig.tipNode
+        rig.tipNode.children.append(extraNode)
+        rig.model.nodes.append(extraNode)
+        rig.centerNode.updateWorldTransform()
+
+        var sb = try XCTUnwrap(rig.model.springBone)
+        sb.springs[0].joints.append(VRMSpringJoint(node: 6))
+        rig.model.springBone = sb
+
+        // Step 3 times: mismatch should be logged/recorded ONCE, not rebuilt every frame.
+        for _ in 0..<3 {
+            system.update(model: rig.model, deltaTime: 1.0 / 60.0, commandBuffer: nil)
+            system.waitForPendingFrame()
+        }
+        XCTAssertEqual(system.referenceState.boneCountMismatchCount, 1,
+            "Bone-count mismatch must be recorded once per (layoutGeneration, springBoneRevision), not retried every frame")
+
+        // Full rebuild reconciles buffer size and resumes simulation cleanly.
+        try system.rebuildSpringBoneData(model: rig.model, warmupNewChainSteps: 0)
+        XCTAssertEqual(rig.model.springBoneBuffers?.numBones, 4)
+        XCTAssertEqual(system.referenceState.chainMeta.count, 1)
+        system.update(model: rig.model, deltaTime: 1.0 / 60.0, commandBuffer: nil)
+        system.waitForPendingFrame()
+        XCTAssertEqual(system.referenceState.boneCountMismatchCount, 1)
+    }
+
+    /// Finding 4: Cosmetic attachment chains must collide with bound host body colliders
+    /// in `.vrm1Reference` mode just as they do in `.pbd`.
+    func testCosmeticAttachmentChainCollidesWithHostBodyInReferenceMode() throws {
+        let gltf = try JSONDecoder().decode(GLTFDocument.self, from: Data(#"{"asset":{"version":"2.0"}}"#.utf8))
+        let humanoid = VRMHumanoid()
+        humanoid.humanBones[.hips] = VRMHumanoid.VRMHumanBone(node: 0)
+        humanoid.humanBones[.head] = VRMHumanoid.VRMHumanBone(node: 1)
+
+        let model = VRMModel(specVersion: .v1_0, meta: VRMMeta(licenseUrl: "https://vrm.dev/licenses/1.0/"),
+                             humanoid: humanoid, gltf: gltf)
+        model.device = device
+
+        let hips = VRMNode(index: 0, name: "Hips", translation: SIMD3<Float>(0, 1.0, 0))
+        let head = VRMNode(index: 1, name: "Head", translation: SIMD3<Float>(0, 0.5, 0))
+        head.setParentOffline(hips); hips.children.append(head)
+        hips.updateWorldTransform()
+        model.nodes = [hips, head]
+
+        // Host authored collider directly overlapping the attachment ponytail's hanging path.
+        var hostSB = VRMSpringBone()
+        hostSB.colliders = [
+            VRMCollider(node: 1, shape: .sphere(offset: SIMD3<Float>(0.02, -0.12, -0.02), radius: 0.08))
+        ]
+        hostSB.colliderGroups = [VRMColliderGroup(name: "HeadBody", colliders: [0])]
+        model.springBone = hostSB
+        model.finalizeModelLocalBounds()
+
+        // Build cosmetic ponytail attached to head with `.allHostColliders` binding.
+        let p0 = VRMNode(index: 0, name: "Pony_0", translation: SIMD3<Float>(0, 0, -0.02))
+        let p1 = VRMNode(index: 1, name: "Pony_1", translation: SIMD3<Float>(0, -0.12, 0))
+        let p2 = VRMNode(index: 2, name: "Pony_2", translation: SIMD3<Float>(0, -0.12, 0))
+        p1.setParentOffline(p0); p0.children.append(p1)
+        p2.setParentOffline(p1); p1.children.append(p2)
+        p0.updateWorldTransform()
+
+        var attSB = VRMSpringBone()
+        var sp = VRMSpring(name: "PonyChain")
+        sp.joints = [0, 1, 2].map { idx in
+            var j = VRMSpringJoint(node: idx)
+            j.stiffness = 0.5
+            j.dragForce = 0.4
+            j.gravityPower = 0.5
+            j.gravityDir = SIMD3<Float>(0, -1, 0)
+            j.hitRadius = 0.02
+            return j
+        }
+        attSB.springs = [sp]
+
+        let asset = VRMCosmeticAsset(
+            name: "Ponytail", specVersion: .v1_0, nodes: [p0, p1, p2],
+            meshes: [], materials: [], textures: [], skins: [],
+            rootNodeIndices: [0], humanoid: nil, springBone: attSB,
+            faceLandmarks: nil, pbrFallbackMaterialIndices: [], estimatedBufferBytes: 512
+        )
+        _ = try model.attach(asset, to: .head)
+
+        let system = try SpringBoneComputeSystem(device: device)
+        system.integrationMode = .vrm1Reference
+        system.captureReferenceTrace = true
+        try system.rebuildSpringBoneData(model: model, warmupNewChainSteps: 0)
+
+        let layout = try XCTUnwrap(system.activeLayout)
+        XCTAssertEqual(layout.chains.count, 1)
+        XCTAssertEqual(layout.chains[0].orderedColliderIndices, [0],
+            "Attachment chain must include bound host authored collider in orderedColliderIndices")
+
+        system.update(model: model, deltaTime: 1.0 / 60.0, commandBuffer: nil)
+        system.waitForPendingFrame()
+        system.writeBonesToNodes(model: model)
+
+        let traces = system.latestReferenceStepTrace
+        XCTAssertEqual(traces.count, 2)
+        XCTAssertEqual(traces[0].tailsAfterEachCollider.count, 1)
+        let deflection = simd_distance(traces[0].tailsAfterEachCollider[0], traces[0].tailBeforeColliders)
+        XCTAssertGreaterThan(deflection, 0.02,
+            "Host body sphere must deflect cosmetic attachment chain in .vrm1Reference mode (got \(deflection) m)")
+    }
+
+    /// Finding 5: Attaching or detaching a cosmetic in `.vrm1Reference` mode must preserve
+    /// surviving chains' live center-space momentum and trajectory (matching an un-swapped
+    /// control avatar), seeding and warming up only newly added chains.
+    func testDynamicCosmeticAttachDetachPreservesSurvivingChainStateInReferenceMode() throws {
+        func makeHost() throws -> VRMModel {
+            let gltf = try JSONDecoder().decode(GLTFDocument.self, from: Data(#"{"asset":{"version":"2.0"}}"#.utf8))
+            let humanoid = VRMHumanoid()
+            humanoid.humanBones[.hips] = VRMHumanoid.VRMHumanBone(node: 0)
+            humanoid.humanBones[.head] = VRMHumanoid.VRMHumanBone(node: 1)
+
+            let model = VRMModel(specVersion: .v1_0, meta: VRMMeta(licenseUrl: "https://vrm.dev/licenses/1.0/"),
+                                 humanoid: humanoid, gltf: gltf)
+            model.device = device
+
+            let hips = VRMNode(index: 0, name: "Hips", translation: SIMD3<Float>(0, 1.0, 0))
+            let head = VRMNode(index: 1, name: "Head", translation: SIMD3<Float>(0, 0.5, 0))
+            let h0 = VRMNode(index: 2, name: "Host_0", translation: SIMD3<Float>(-0.1, 0, 0))
+            let h1 = VRMNode(index: 3, name: "Host_1", translation: SIMD3<Float>(0, -0.12, 0))
+            let h2 = VRMNode(index: 4, name: "Host_2", translation: SIMD3<Float>(0, -0.12, 0))
+            head.setParentOffline(hips); hips.children.append(head)
+            h0.setParentOffline(head); head.children.append(h0)
+            h1.setParentOffline(h0); h0.children.append(h1)
+            h2.setParentOffline(h1); h1.children.append(h2)
+            hips.updateWorldTransform()
+            model.nodes = [hips, head, h0, h1, h2]
+
+            var sp = VRMSpring(name: "HostHair")
+            sp.center = 0
+            sp.joints = [2, 3, 4].map { idx in
+                var j = VRMSpringJoint(node: idx)
+                j.stiffness = 0.6
+                j.dragForce = 0.3
+                j.gravityPower = 0.5
+                j.gravityDir = SIMD3<Float>(0, -1, 0)
+                j.hitRadius = 0.02
+                return j
+            }
+            var sb = VRMSpringBone()
+            sb.springs = [sp]
+            model.springBone = sb
+            try model.initializeSpringBoneGPUSystem(device: device, augmentColliders: false)
+            model.finalizeModelLocalBounds()
+            return model
+        }
+
+        let control = try makeHost()
+        let subject = try makeHost()
+
+        let controlSys = try SpringBoneComputeSystem(device: device)
+        controlSys.integrationMode = .vrm1Reference
+        try controlSys.populateSpringBoneData(model: control)
+
+        let subjectSys = try SpringBoneComputeSystem(device: device)
+        subjectSys.integrationMode = .vrm1Reference
+        try subjectSys.populateSpringBoneData(model: subject)
+
+        func stepBoth(_ frame: Int) {
+            let x = 0.12 * sin(Float(frame) * 0.35)
+            for (m, sys) in [(control, controlSys), (subject, subjectSys)] {
+                m.nodes[1].translation = SIMD3<Float>(x, 0.5, 0)
+                m.updateNodeTransforms()
+                sys.update(model: m, deltaTime: 1.0 / 60.0, commandBuffer: nil)
+                sys.waitForPendingFrame()
+                sys.writeBonesToNodes(model: m)
+            }
+        }
+
+        // Build up genuine live momentum on both avatars.
+        for f in 1...8 { stepBoth(f) }
+
+        // Attach a new cosmetic chain mid-motion with selective warmup.
+        let p0 = VRMNode(index: 0, name: "Cos_0", translation: SIMD3<Float>(0.1, 0, 0))
+        let p1 = VRMNode(index: 1, name: "Cos_1", translation: SIMD3<Float>(0, -0.10, 0))
+        p1.setParentOffline(p0); p0.children.append(p1)
+        p0.updateWorldTransform()
+        var attSB = VRMSpringBone()
+        var attSp = VRMSpring(name: "CosChain")
+        attSp.joints = [0, 1].map { idx in
+            var j = VRMSpringJoint(node: idx)
+            j.stiffness = 0.5; j.dragForce = 0.4; j.gravityPower = 0.5; j.hitRadius = 0.02
+            return j
+        }
+        attSB.springs = [attSp]
+        let cosmetic = VRMCosmeticAsset(
+            name: "Charm", specVersion: .v1_0, nodes: [p0, p1],
+            meshes: [], materials: [], textures: [], skins: [],
+            rootNodeIndices: [0], humanoid: nil, springBone: attSB,
+            faceLandmarks: nil, pbrFallbackMaterialIndices: [], estimatedBufferBytes: 256
+        )
+
+        let handle = try subject.attach(cosmetic, to: .head)
+        try subjectSys.rebuildSpringBoneData(model: subject, warmupNewChainSteps: 8)
+
+        // Continue stepping: surviving host chain must track the un-swapped control bit-for-bit!
+        for f in 9...14 {
+            stepBoth(f)
+            let cPos = control.springBoneBuffers!.getCurrentPositions()
+            let sPos = subject.springBoneBuffers!.getCurrentPositions()
+            for b in 0..<3 {
+                XCTAssertLessThan(simd_distance(cPos[b], sPos[b]), 2e-5,
+                    "After attach frame \(f) bone \(b): surviving chain diverged from un-swapped control")
+            }
+        }
+
+        // Detach the cosmetic and verify surviving chain still tracks control.
+        subject.detach(handle)
+        try subjectSys.rebuildSpringBoneData(model: subject, warmupNewChainSteps: 0)
+        for f in 15...18 {
+            stepBoth(f)
+            let cPos = control.springBoneBuffers!.getCurrentPositions()
+            let sPos = subject.springBoneBuffers!.getCurrentPositions()
+            for b in 0..<3 {
+                XCTAssertLessThan(simd_distance(cPos[b], sPos[b]), 2e-5,
+                    "After detach frame \(f) bone \(b): surviving chain diverged from un-swapped control")
+            }
+        }
+    }
+
+    /// Finding 6: Switching `VRMRenderer.springBoneIntegrationMode` from `.vrm1Reference`
+    /// back to `.pbd` resets stale PBD root/center/interpolation state and clears `referenceState`.
+    @MainActor
+    func testSwitchingBackFromReferenceToPBDResetsPBDStateCleanly() throws {
+        let rig = try makeCalibrationRig(gravityPower: 0.5, useCenter: true, includeColliders: false)
+        var config = RendererConfig()
+        config.synchronousSpringBone = true
+        let renderer = VRMRenderer(device: device, config: config)
+        renderer.enableSpringBone = true
+        renderer.loadModelWithoutWarmup(rig.model)
+
+        // Switch to reference mode and translate/rotate center + anchor far away so any
+        // stale pre-switch PBD center/root history would cause a huge jump if not reset.
+        renderer.springBoneIntegrationMode = .vrm1Reference
+        var elapsed: Double = 0
+        let dt: Double = 1.0 / 60.0
+        for _ in 0..<12 {
+            elapsed += dt
+            applyRigPose(rig: rig, time: elapsed, moveCenter: true, solveConstraints: false)
+            renderer.simulationDeltaTime = dt
+            guard let cb = commandQueue.makeCommandBuffer() else { throw XCTSkip("No CB") }
+            renderer.advanceSimulation(commandBuffer: cb)
+            cb.commit()
+            cb.waitUntilCompleted()
+        }
+
+        // Switch back to .pbd at the displaced pose.
+        renderer.springBoneIntegrationMode = .pbd
+        XCTAssertNil(renderer.springBoneComputeSystem?.referenceState.currTailBuffer,
+            "Switching back to .pbd must release referenceState GPU buffers")
+
+        // Step one PBD frame at the held pose: must stay finite, exact length, and near anchor
+        // (no phantom center delta or root-velocity catapult from before reference mode).
+        renderer.simulationDeltaTime = dt
+        guard let cb = commandQueue.makeCommandBuffer() else { throw XCTSkip("No CB") }
+        renderer.advanceSimulation(commandBuffer: cb)
+        cb.commit()
+        cb.waitUntilCompleted()
+
+        SpringBoneTestFixtures.assertNoNaNPositions(model: rig.model)
+        let tipPos = SpringBoneTestFixtures.readBonePosition(model: rig.model, boneIndex: 2)
+        let midPos = SpringBoneTestFixtures.readBonePosition(model: rig.model, boneIndex: 1)
+        let rootPos = SpringBoneTestFixtures.readBonePosition(model: rig.model, boneIndex: 0)
+        XCTAssertEqual(simd_distance(midPos, rootPos), 0.12, accuracy: 2e-3,
+            "First PBD frame after switching back from .vrm1Reference must preserve link 0 rest length")
+        XCTAssertEqual(simd_distance(tipPos, midPos), 0.10, accuracy: 2e-3,
+            "First PBD frame after switching back from .vrm1Reference must preserve link 1 rest length")
     }
 
     // MARK: - Frame Schedules & Golden Data
@@ -876,7 +1338,44 @@ private final class CPUReferenceSpringBoneSolver {
         self.model = model
         guard let sb = model.springBone else { return }
 
-        for (chainIdx, spring) in sb.springs.enumerated() {
+        // Sort springs in topological parent-before-child order (matching UniVRM & three-vrm)
+        // so nested chains hanging off another chain's joint evaluate after their parent chain.
+        var nodeToSpring: [ObjectIdentifier: Int] = [:]
+        for (idx, spring) in sb.springs.enumerated() {
+            for j in spring.joints {
+                if let node = model.nodes[safe: j.node] {
+                    nodeToSpring[ObjectIdentifier(node)] = idx
+                }
+            }
+        }
+        var depSpring = [Int?](repeating: nil, count: sb.springs.count)
+        for (idx, spring) in sb.springs.enumerated() {
+            guard let first = spring.joints.first, let rootNode = model.nodes[safe: first.node] else { continue }
+            var cursor = rootNode.parent
+            while let anc = cursor {
+                if let owner = nodeToSpring[ObjectIdentifier(anc)], owner != idx {
+                    depSpring[idx] = owner
+                    break
+                }
+                cursor = anc.parent
+            }
+        }
+        var springDepths = [Int](repeating: 0, count: sb.springs.count)
+        for i in 0..<sb.springs.count {
+            var d = 0
+            var c = depSpring[i]
+            var seen = Set<Int>([i])
+            while let p = c, !seen.contains(p) {
+                seen.insert(p); d += 1; c = depSpring[p]
+            }
+            springDepths[i] = d
+        }
+        let orderedSpringIndices = (0..<sb.springs.count).sorted { a, b in
+            springDepths[a] != springDepths[b] ? springDepths[a] < springDepths[b] : a < b
+        }
+
+        for chainIdx in orderedSpringIndices {
+            let spring = sb.springs[chainIdx]
             guard spring.joints.count >= 2 else { continue }
             let centerNode = spring.center.flatMap { model.nodes[safe: $0] }
             let worldToCenter = centerNode.map { simd_inverse($0.worldMatrix) } ?? matrix_identity_float4x4

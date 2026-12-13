@@ -182,13 +182,11 @@ static inline void refEvaluateCollider(ReferenceCollider col,
 }
 
 // Per-chain VRMC_springBone 1.0 reference Verlet integration kernel.
-// Each thread advances one independent spring chain strictly from root to tip:
-//   1. Center-space inertia: (currentTail - prevTail) * (1 - dragForce)
-//   2. World-space directional stiffness and gravity scaled by deltaTime
-//   3. Length projection before collision
-//   4. Per-collider push + length projection after each colliding collider
-//   5. State update in center space and exact rotation writeback to advance
-//      the parent world matrix for the next link in the chain.
+// Chains are ordered by hierarchy dependency level and dispatched one level
+// at a time (`levelSlice = (startIndex, count)`). Each thread advances one
+// chain strictly from root to tip and records every joint's updated world
+// matrix into `jointWorldMatrices` so any nested child chain in a later level
+// observes its parent chain's same-frame pose.
 kernel void springBoneReferenceStep(
     device float3* bonePosPrev [[buffer(0)]],
     device float3* bonePosCurr [[buffer(1)]],
@@ -202,27 +200,34 @@ kernel void springBoneReferenceStep(
     constant ReferenceCollider* colliders [[buffer(9)]],
     device ReferenceSegmentTraceHeader* traceHeaders [[buffer(10)]],
     device float3* traceTails [[buffer(11)]],
-    uint chainIdx [[thread_position_in_grid]]
+    device float4x4* jointWorldMatrices [[buffer(12)]],
+    constant uint2& levelSlice [[buffer(13)]],
+    uint tid [[thread_position_in_grid]]
 ) {
+    if (tid >= levelSlice.y) return;
+    uint chainIdx = levelSlice.x + tid;
     if (chainIdx >= params.numChains) return;
     if (params.deltaTime <= 0.0f) return;
 
     ReferenceChainDesc chain = chains[chainIdx];
+    float4x4 parentWorldMatrix = (chain.parentDepBoneIndex != 0xFFFFFFFFu)
+        ? (jointWorldMatrices[chain.parentDepBoneIndex] * chain.parentDepRelativePrefix)
+        : chain.rootParentWorld;
+
     if (chain.boneCount < 2u) {
         if (chain.boneCount == 1u) {
             ReferenceJointDesc rootJoint = joints[chain.boneStart];
             float4x4 localInit = refComposeTRS(chain.rootLiveTranslation,
                                                rootJoint.initialLocalRotation,
                                                chain.rootLiveScale);
-            float4x4 rootWorld = chain.rootParentWorld * localInit;
+            float4x4 rootWorld = parentWorldMatrix * localInit;
             float3 rootPos = rootWorld[3].xyz;
             bonePosPrev[chain.boneStart] = bonePosCurr[chain.boneStart];
             bonePosCurr[chain.boneStart] = rootPos;
+            jointWorldMatrices[chain.boneStart] = rootWorld;
         }
         return;
     }
-
-    float4x4 parentWorldMatrix = chain.rootParentWorld;
 
     for (uint j = 0u; j + 1u < chain.boneCount; ++j) {
         uint headIdx = chain.boneStart + j;
@@ -310,6 +315,12 @@ kernel void springBoneReferenceStep(
 
         float4x4 headLocalMatrix = refComposeTRS(headT, newRot, headS);
         float4x4 headWorldMatrix = parentWorldMatrix * headLocalMatrix;
+        jointWorldMatrices[headIdx] = headWorldMatrix;
         parentWorldMatrix = headWorldMatrix * joint.childRelativePrefix;
     }
+
+    // Record the terminal tail node's updated world matrix so a nested chain
+    // rooted at or below the terminal tail joint also sees the same-frame pose.
+    uint lastIdx = chain.boneStart + chain.boneCount - 1u;
+    jointWorldMatrices[lastIdx] = parentWorldMatrix * joints[lastIdx].initialLocalMatrix;
 }
