@@ -31,9 +31,8 @@ import simd
 /// world each frame, the same math the GPU upload path uses). A (frame × non-root
 /// hair joint) sample is a `deepInside` when the joint centre is MORE THAN 5 mm
 /// inside an authored chest sphere — the settled-inside precursor to the visible
-/// front-pierce. A fast greeting/wave emote (mirroring the #377 host reproducer)
-/// throws front hair at the chest; the swept twins must keep the deep-inside rate
-/// negligible.
+/// front-pierce. Contact non-vacuity includes the driving segment's `hitRadius`
+/// (`d < s.r + hitRadius`), matching the collision kernel's inflated radius `R`.
 @MainActor
 final class HairChestFrontPierceTests: XCTestCase {
 
@@ -50,12 +49,15 @@ final class HairChestFrontPierceTests: XCTestCase {
 
     struct FrontPierceMeasurement {
         var totalSamples = 0
-        var deepInside = 0          // joint centre > 5 mm inside an authored chest sphere
-        var rawInside = 0           // centre inside at all (diagnostic)
-        var worstDepth: Float = 0   // deepest joint-centre penetration (m)
+        var deepInside = 0                  // joint centre > 5 mm inside bare chest sphere
+        var rawInside = 0                   // joint centre inside bare chest sphere (diagnostic)
+        var surfaceContacts = 0             // joint surface touches sphere: d < s.r + hitRadius
+        var worstDepth: Float = 0           // deepest joint-centre penetration into bare sphere (m)
+        var worstInflatedDepth: Float = 0   // deepest penetration into inflated sphere s.r + hitRadius (m)
+        var minBareClearance: Float = .greatestFiniteMagnitude // closest d - s.r (m)
         var segTotal = 0
-        var segDeep = 0             // strand SEGMENT spans an authored chest sphere >5 mm
-        var segWorst: Float = 0     // deepest segment penetration (m)
+        var segDeep = 0                     // strand SEGMENT spans an authored chest sphere >5 mm
+        var segWorst: Float = 0             // deepest segment penetration (m)
         var syntheticCount = 0
         var breastTwinCount = 0
         var authoredChestSpheres = 0
@@ -125,16 +127,18 @@ final class HairChestFrontPierceTests: XCTestCase {
         let oracle = authoredChestSpheres(model: model, humanoid: humanoid)
         XCTAssertFalse(oracle.isEmpty, "\(modelFile) must author chest spheres for the #377 oracle")
 
-        var hairJointNodeIndices: [Int] = []
+        var hairJoints: [(node: Int, hitRadius: Float)] = []
         var hairSegments: [(a: Int, b: Int)] = []
         for spring in springBone.springs {
             guard let name = spring.name, name.lowercased().contains("hair") else { continue }
             for (i, joint) in spring.joints.enumerated() where i > 0 {
-                hairJointNodeIndices.append(joint.node)
+                // Per VRM 1.0, segment (i-1 -> i) reads hitRadius from parent joint i-1.
+                let drivingHitRadius = spring.joints[i - 1].hitRadius
+                hairJoints.append((joint.node, drivingHitRadius))
                 hairSegments.append((spring.joints[i - 1].node, joint.node))
             }
         }
-        XCTAssertGreaterThan(hairJointNodeIndices.count, 0,
+        XCTAssertGreaterThan(hairJoints.count, 0,
             "\(modelFile) must declare Hair spring chains with child joints")
 
         let colorDesc = MTLTextureDescriptor.texture2DDescriptor(
@@ -153,7 +157,7 @@ final class HairChestFrontPierceTests: XCTestCase {
         m.syntheticCount = springBone.syntheticColliders.count
         m.breastTwinCount = SpringBoneBoneGeometry.breastTwinSpheres(humanoid: humanoid, model: model).count
         m.authoredChestSpheres = oracle.count
-        m.hairJoints = hairJointNodeIndices.count
+        m.hairJoints = hairJoints.count
 
         for _ in 0..<200 {
             player.update(deltaTime: 1.0 / 30.0, model: model)
@@ -179,19 +183,28 @@ final class HairChestFrontPierceTests: XCTestCase {
                 let rot = SpringBoneBoneGeometry.upperLeft3x3(node.worldMatrix)
                 worldSpheres.append((node.worldPosition + rot * o.offset, o.radius))
             }
-            for jn in hairJointNodeIndices {
-                guard jn < model.nodes.count else { continue }
-                let p = model.nodes[jn].worldPosition
+            for hj in hairJoints {
+                guard hj.node < model.nodes.count else { continue }
+                let p = model.nodes[hj.node].worldPosition
                 m.totalSamples += 1
+                var contacted = false
                 for s in worldSpheres {
                     let d = simd_length(p - s.center)
-                    let depth = s.r - d               // >0 ⇒ inside
+                    let bareClearance = d - s.r
+                    if bareClearance < m.minBareClearance { m.minBareClearance = bareClearance }
+                    let depth = -bareClearance        // >0 ⇒ centre inside bare sphere
                     if depth > 0 { m.rawInside += 1 }
                     if depth > penetrationMargin {
                         m.deepInside += 1
                         if depth > m.worstDepth { m.worstDepth = depth }
                     }
+                    let inflatedDepth = (s.r + hj.hitRadius) - d
+                    if inflatedDepth > 0 {
+                        contacted = true
+                        if inflatedDepth > m.worstInflatedDepth { m.worstInflatedDepth = inflatedDepth }
+                    }
                 }
+                if contacted { m.surfaceContacts += 1 }
             }
 
             // Segment-spanning (#376 leading indicator): a strand SEGMENT can cut
@@ -215,34 +228,214 @@ final class HairChestFrontPierceTests: XCTestCase {
         return m
     }
 
+    private func makeSyntheticNode(
+        index: Int, name: String, translation: SIMD3<Float>, parent: VRMNode?
+    ) throws -> VRMNode {
+        let json = """
+        {"name":"\(name)","translation":[\(translation.x),\(translation.y),\(translation.z)],"rotation":[0,0,0,1],"scale":[1,1,1]}
+        """
+        let gltfNode = try JSONDecoder().decode(GLTFNode.self, from: Data(json.utf8))
+        let node = VRMNode(index: index, gltfNode: gltfNode)
+        if let parent {
+            node.parent = parent
+            parent.children.append(node)
+        }
+        return node
+    }
+
+    private enum SyntheticTwinMode {
+        case augmentOn
+        case augmentOff
+        case twinsRemoved
+        case twinsDiscreteOnly
+    }
+
+    private struct SyntheticSweepResult {
+        var tipZRelative: Float
+        var sweepPenetration: Float
+        var syntheticCount: Int
+        var breastTwinCount: Int
+    }
+
+    private func runSyntheticBreastTwinSweep(mode: SyntheticTwinMode) throws -> SyntheticSweepResult {
+        let model = try VRMBuilder().setSkeleton(.defaultHumanoid).build()
+        model.device = device
+        let humanoid = try XCTUnwrap(model.humanoid)
+        let upperChestIdx = try XCTUnwrap(humanoid.getBoneNode(.upperChest))
+        let upperChestNode = model.nodes[upperChestIdx]
+        for n in model.nodes where n.parent == nil { n.updateWorldTransform() }
+
+        // Offset authored breast sphere on upperChest, clear of the midline torso capsule.
+        let localOffset = SIMD3<Float>(0.12, 0.0, 0.0)
+        let sphereRadius: Float = 0.03
+        let hitRadius: Float = 0.005
+        let sphereCenter = upperChestNode.worldPosition
+            + SpringBoneBoneGeometry.upperLeft3x3(upperChestNode.worldMatrix) * localOffset
+
+        let baseIndex = model.nodes.count
+        let rootNode = try makeSyntheticNode(
+            index: baseIndex, name: "HairRoot",
+            translation: sphereCenter + SIMD3<Float>(0, 0.04, -0.045), parent: nil)
+        let tipNode = try makeSyntheticNode(
+            index: baseIndex + 1, name: "HairTip",
+            translation: SIMD3<Float>(0, -0.04, 0), parent: rootNode)
+        rootNode.updateWorldTransform()
+        model.nodes.append(contentsOf: [rootNode, tipNode])
+
+        var j0 = VRMSpringJoint(node: baseIndex)
+        j0.stiffness = 1.0
+        j0.dragForce = 0.0
+        j0.gravityPower = 0.0
+        j0.hitRadius = hitRadius
+        let j1 = VRMSpringJoint(node: baseIndex + 1)
+
+        var spring = VRMSpring(name: "Hair")
+        spring.joints = [j0, j1]
+        spring.colliderGroups = [0]
+
+        let authoredSphere = VRMCollider(
+            node: upperChestIdx, shape: .sphere(offset: localOffset, radius: sphereRadius))
+        var springBone = VRMSpringBone()
+        springBone.colliders = [authoredSphere]
+        springBone.colliderGroups = [VRMColliderGroup(name: "UpperChest", colliders: [0])]
+        springBone.springs = [spring]
+        model.springBone = springBone
+
+        let twins = SpringBoneBoneGeometry.breastTwinSpheres(humanoid: humanoid, model: model)
+        let twinKeys = Set(twins.compactMap { collider -> String? in
+            if case let .sphere(off, r) = collider.shape {
+                return "\(collider.node):\(off.x),\(off.y),\(off.z):\(r)"
+            }
+            return nil
+        })
+
+        switch mode {
+        case .augmentOn:
+            try model.initializeSpringBoneGPUSystem(device: device, augmentColliders: true)
+        case .augmentOff:
+            try model.initializeSpringBoneGPUSystem(device: device, augmentColliders: false)
+        case .twinsRemoved:
+            try model.initializeSpringBoneGPUSystem(device: device, augmentColliders: true)
+            model.springBone?.syntheticColliders.removeAll { collider in
+                if case let .sphere(off, r) = collider.shape {
+                    return twinKeys.contains("\(collider.node):\(off.x),\(off.y),\(off.z):\(r)")
+                }
+                return false
+            }
+            try model.initializeSpringBoneGPUSystem(device: device, syntheticColliders: .keep)
+        case .twinsDiscreteOnly:
+            try model.initializeSpringBoneGPUSystem(device: device, augmentColliders: true)
+            if var sb = model.springBone {
+                sb.syntheticColliders.removeAll { collider in
+                    if case let .sphere(off, r) = collider.shape {
+                        return twinKeys.contains("\(collider.node):\(off.x),\(off.y),\(off.z):\(r)")
+                    }
+                    return false
+                }
+                let startIdx = sb.colliders.count
+                sb.colliders.append(contentsOf: twins)
+                let groupIdx = sb.colliderGroups.count
+                sb.colliderGroups.append(
+                    VRMColliderGroup(name: "DiscreteTwins", colliders: Array(startIdx..<sb.colliders.count)))
+                sb.springs[0].colliderGroups.append(groupIdx)
+                model.springBone = sb
+            }
+            try model.initializeSpringBoneGPUSystem(device: device, syntheticColliders: .keep)
+        }
+
+        let system = try SpringBoneComputeSystem(device: device)
+        system.quality = .ultra
+        try system.populateSpringBoneData(model: model)
+        model.springBoneGlobalParams?.settlingFrames = 0
+        guard let queue = device.makeCommandQueue() else {
+            throw XCTSkip("Could not allocate Metal command queue")
+        }
+
+        func stepSync(_ dt: TimeInterval) throws {
+            let cb = try XCTUnwrap(queue.makeCommandBuffer())
+            system.update(model: model, deltaTime: dt, commandBuffer: cb)
+            cb.commit()
+            cb.waitUntilCompleted()
+            XCTAssertEqual(cb.status, .completed)
+        }
+
+        for _ in 0..<2 { try stepSync(1.0 / 120.0) }
+
+        let currBuf = try XCTUnwrap(model.springBoneBuffers?.bonePosCurr)
+        let prevTip = currBuf.contents().bindMemory(to: SIMD3<Float>.self, capacity: 2)[1]
+
+        // Drive the hair root across the offset breast sphere in one 120 Hz substep so the
+        // predicted tip exits past R on the front (+z) side while sweeping through the sphere core.
+        rootNode.translation = sphereCenter + SIMD3<Float>(0, 0.04, 0.085)
+        rootNode.updateWorldTransform()
+        try stepSync(1.0 / 120.0)
+
+        let tipPos = currBuf.contents().bindMemory(to: SIMD3<Float>.self, capacity: 2)[1]
+        let sweepDist = pointSegmentDistance(sphereCenter, prevTip, tipPos)
+        return SyntheticSweepResult(
+            tipZRelative: tipPos.z - sphereCenter.z,
+            sweepPenetration: sphereRadius - sweepDist,
+            syntheticCount: model.springBone?.syntheticColliders.count ?? 0,
+            breastTwinCount: twins.count)
+    }
+
     /// GATE: with augmentation ON, hair must stay OUT of the authored chest
     /// spheres — no joint centre and no strand segment more than 5 mm inside —
-    /// during a fast greeting emote that (augment OFF) drives front hair into the
-    /// chest. This guards that the swept synthetic torso capsule + the #377 breast
-    /// twins keep the trunk-front clear, so the entry-blind discrete push-out
-    /// never gets a deep-inside joint to eject out the front.
+    /// during a fast greeting emote that drives front hair into surface contact
+    /// with the chest spheres (`d < s.r + hitRadius`).
     ///
-    /// Measured baseline (AvatarSample_A × Action_Greeting, 200 f):
-    ///   augment OFF: joint ≈ 0.3 % (worst ≈ 8 mm), segment ≈ 0.3 %
-    ///   augment ON : joint 0.00 %, segment 0.00 %
-    /// The OFF baseline is printed (non-gating) as the discriminator signal.
+    /// Measured baseline (AvatarSample_A × Action_Greeting, 200 f, 4800 samples):
+    ///   augment OFF: contact 459 (9.6%, worst inflated 8.0 mm, min bare +2.7 mm), joint 0.00%, segment 0.00%
+    ///   augment ON : contact 6 (0.1%, worst inflated 3.9 mm, min bare +6.8 mm), joint 0.00%, segment 0.00%
+    /// Since #516, augment OFF also yields 0.00% deep penetration on this clip;
+    /// `testBreastTwinSweptClampCatchesDisabledTwinsAndDiscreteFallback` is the #377 discriminator.
     func testAugmentationKeepsHairOutOfAuthoredChestSpheres_A() async throws {
         let emote = "VRMA_Avatar_Mega_Pack/Action_Greeting.vrma"
         try requireFixture(getTestModelPath(emote), hint: emote)
 
         let on = try await measureFrontPierce(modelFile: testVRM10Filename, vrmaRelPath: emote, augment: true)
         let off = try await measureFrontPierce(modelFile: testVRM10Filename, vrmaRelPath: emote, augment: false)
-        print(String(format: "[FrontPierce A greet] OFF joint=%.2f%%/seg=%.2f%% (worst %.1f/%.1f mm)  ON joint=%.2f%%/seg=%.2f%% synth=%d twins=%d chest=%d",
-            off.rate * 100, off.segRate * 100, off.worstDepth * 1000, off.segWorst * 1000,
-            on.rate * 100, on.segRate * 100, on.syntheticCount, on.breastTwinCount, on.authoredChestSpheres))
+        print(String(format: "[FrontPierce A greet] OFF joint=%.2f%%/seg=%.2f%% contact=%d (infWorst=%.1fmm minBare=%.1fmm)  ON joint=%.2f%%/seg=%.2f%% contact=%d (infWorst=%.1fmm minBare=%.1fmm) synth=%d twins=%d chest=%d",
+            off.rate * 100, off.segRate * 100, off.surfaceContacts, off.worstInflatedDepth * 1000, off.minBareClearance * 1000,
+            on.rate * 100, on.segRate * 100, on.surfaceContacts, on.worstInflatedDepth * 1000, on.minBareClearance * 1000,
+            on.syntheticCount, on.breastTwinCount, on.authoredChestSpheres))
 
         XCTAssertGreaterThan(on.breastTwinCount, 0, "fixture must author chest spheres to twin")
-        // Non-vacuity: the emote must genuinely bring hair near the chest.
-        XCTAssertGreaterThan(on.rawInside + off.rawInside, 0,
-            "greet emote must drive hair into contact with the chest spheres")
+        XCTAssertGreaterThan(on.surfaceContacts + off.surfaceContacts, 0,
+            "greet emote must drive hair into surface contact with the chest spheres (d < s.r + hitRadius)")
         XCTAssertEqual(on.deepInside, 0,
             "augment ON: no hair joint may sit >5 mm inside an authored chest sphere (#377)")
         XCTAssertEqual(on.segDeep, 0,
             "augment ON: no hair segment may span an authored chest sphere >5 mm (#377)")
+    }
+
+    /// DISCRIMINATOR (#377): fixture-free end-to-end reproducer proving the
+    /// synthetic SWEPT breast twin stops fast tunneling through an offset
+    /// `upperChest` sphere and that disabling augmentation, removing the twins,
+    /// or demoting the twins to the discrete-only authored group all reproduce
+    /// deep front-pierce (>5 mm through the bare sphere core).
+    func testBreastTwinSweptClampCatchesDisabledTwinsAndDiscreteFallback() throws {
+        let on = try runSyntheticBreastTwinSweep(mode: .augmentOn)
+        let off = try runSyntheticBreastTwinSweep(mode: .augmentOff)
+        let noTwins = try runSyntheticBreastTwinSweep(mode: .twinsRemoved)
+        let discrete = try runSyntheticBreastTwinSweep(mode: .twinsDiscreteOnly)
+
+        XCTAssertEqual(on.breastTwinCount, 1, "authored upperChest sphere must emit one breast twin")
+        XCTAssertGreaterThan(on.syntheticCount, noTwins.syntheticCount, "twinsRemoved must strip the breast twin")
+
+        // Swept breast twin clamps the tip at the -z entry surface (zero bare-sphere penetration).
+        XCTAssertLessThan(on.tipZRelative, -0.025,
+            "augment ON: swept breast twin must clamp hair tip on the -z entry side (#377)")
+        XCTAssertLessThanOrEqual(on.sweepPenetration, 0,
+            "augment ON: swept motion must not cut into the bare chest sphere (#377)")
+
+        // Without the twins or without the swept branch, the tip tunnels >5 mm deep through
+        // the sphere core and emerges on the +z front side.
+        for (label, res) in [("augment OFF", off), ("twins removed", noTwins), ("discrete-only twin", discrete)] {
+            XCTAssertGreaterThan(res.sweepPenetration, penetrationMargin,
+                "\(label): fast sweep must penetrate bare sphere >5 mm when swept twins are absent")
+            XCTAssertGreaterThan(res.tipZRelative, 0.025,
+                "\(label): tip must emerge on the +z front side when swept twins are absent")
+        }
     }
 }
