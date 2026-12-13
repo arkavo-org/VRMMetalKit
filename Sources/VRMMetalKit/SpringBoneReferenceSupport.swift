@@ -118,12 +118,12 @@ final class SpringBoneReferenceState: @unchecked Sendable {
     var builtSpringBoneRevision: UInt64 = .max
     var builtParentHierarchyRevision: UInt64 = .max
 
-    /// Cached `(physicsLayoutGeneration, model.springBoneRevision)` that failed
-    /// bone-count matching, preventing repeated `ComposedSpringBoneLayout.build`
-    /// retries on every frame until a full rebuild occurs.
+    /// Cached `(physicsLayoutGeneration, model.springBoneRevision)` whose spring
+    /// setup no longer matched the allocated solver state, preventing repeated
+    /// `ComposedSpringBoneLayout.build` retries on every frame until a full rebuild occurs.
     var failedLayoutGeneration: UInt64 = .max
     var failedSpringBoneRevision: UInt64 = .max
-    var boneCountMismatchCount: Int = 0
+    var structureMismatchCount: Int = 0
 
     /// Categories of non-spec PBD inputs that have already logged a one-time
     /// diagnostic warning while running in `.vrm1Reference` mode.
@@ -292,8 +292,9 @@ extension SpringBoneComputeSystem {
         buildReferenceBuffers(model: model, buffers: buffers, layout: layout)
 
         let numBones = buffers.numBones
-        guard numBones > 0,
-              let prevTailBuf = referenceState.prevTailBuffer,
+        guard numBones > 0 else { return }
+        replaceReferenceStateBuffers(numBones: numBones)
+        guard let prevTailBuf = referenceState.prevTailBuffer,
               let currTailBuf = referenceState.currTailBuffer,
               let outRotBuf = referenceState.outRotationsBuffer,
               let bonePosPrev = buffers.bonePosPrev,
@@ -465,84 +466,15 @@ extension SpringBoneComputeSystem {
             return
         }
 
-        // If this exact (layoutGeneration, springBoneRevision) already failed
-        // bone-count matching, do not rebuild ComposedSpringBoneLayout every frame.
-        if referenceState.failedLayoutGeneration == physicsLayoutGeneration,
-           referenceState.failedSpringBoneRevision == model.springBoneRevision {
-            return
-        }
-
-        var topologyChanged = false
-        if activeLayout == nil || referenceState.builtSpringBoneRevision != model.springBoneRevision {
-            do {
-                let rebuilt = try ComposedSpringBoneLayout.build(model: model)
-                if rebuilt.totalBones == buffers.numBones {
-                    let oldKeys = activeLayout?.chains.map(\.chainKey)
-                    let newKeys = rebuilt.chains.map(\.chainKey)
-                    if oldKeys == nil || oldKeys != newKeys || rebuilt.chains.count != chainRanges.count {
-                        topologyChanged = true
-                        snapshotLock.lock()
-                        physicsLayoutGeneration &+= 1
-                        latestPositionsSnapshot.removeAll(keepingCapacity: true)
-                        latestPrevPositionsSnapshot.removeAll(keepingCapacity: true)
-                        referenceState.latestRefCurrTailsSnapshot.removeAll(keepingCapacity: true)
-                        referenceState.latestRefPrevTailsSnapshot.removeAll(keepingCapacity: true)
-                        referenceState.latestRotationsSnapshot.removeAll(keepingCapacity: true)
-                        referenceState.latestTraceSnapshot.removeAll(keepingCapacity: true)
-                        latestCompletedFrame = 0
-                        lastAppliedFrame = 0
-                        snapshotLock.unlock()
-
-                        // Keep chainRanges and committedLayout aligned with the rearranged chains so
-                        // writeback caches and dynamic rebuild snapshots always address the new nodes.
-                        var rebuiltRanges: [Range<Int>] = []
-                        rebuiltRanges.reserveCapacity(rebuilt.chains.count)
-                        var cursor = 0
-                        for chain in rebuilt.chains where !chain.jointNodes.isEmpty {
-                            let count = chain.jointNodes.count
-                            rebuiltRanges.append(cursor..<(cursor + count))
-                            cursor += count
-                        }
-                        chainRanges = rebuiltRanges
-                        committedLayout = rebuilt
-                    }
-                    activeLayout = rebuilt
-                } else {
-                    recordBoneCountMismatch(
-                        expectedBuffersBones: buffers.numBones,
-                        observedLayoutBones: rebuilt.totalBones,
-                        springBoneRevision: model.springBoneRevision
-                    )
-                    return
-                }
-            } catch {
-                vrmLogPhysics("⚠️ [SpringBone] Reference layout rebuild failed: \(error.localizedDescription)")
-                referenceState.failedLayoutGeneration = physicsLayoutGeneration
-                referenceState.failedSpringBoneRevision = model.springBoneRevision
-                return
-            }
-        }
-
-        guard let layout = activeLayout, layout.totalBones == buffers.numBones else {
-            recordBoneCountMismatch(
-                expectedBuffersBones: buffers.numBones,
-                observedLayoutBones: activeLayout?.totalBones ?? 0,
-                springBoneRevision: model.springBoneRevision
-            )
-            return
-        }
-
-        referenceState.failedLayoutGeneration = .max
-        referenceState.failedSpringBoneRevision = .max
+        guard let layout = resolveReferenceLayout(model: model, buffers: buffers) else { return }
 
         let needsSeed = seedFromPriorPBDState
-            || topologyChanged
             || referenceState.builtLayoutGeneration != physicsLayoutGeneration
             || referenceState.prevTailBuffer == nil
             || referenceState.currTailBuffer == nil
         buildReferenceBuffers(model: model, buffers: buffers, layout: layout)
         if needsSeed {
-            if seedFromPriorPBDState && !topologyChanged {
+            if seedFromPriorPBDState {
                 seedReferenceTailsFromPriorPBDState(
                     layout: layout,
                     buffers: buffers,
@@ -558,19 +490,71 @@ extension SpringBoneComputeSystem {
         }
     }
 
-    private func recordBoneCountMismatch(
-        expectedBuffersBones: Int,
-        observedLayoutBones: Int,
+    /// The layout reference integration may run against `buffers`. An edit that keeps
+    /// every chain's joints is adopted in place; any other edit pauses reference
+    /// integration until `rebuildSpringBoneData` reallocates the solver state, so
+    /// `activeLayout` never leaves the structure the PBD state was populated for.
+    private func resolveReferenceLayout(
+        model: VRMModel,
+        buffers: SpringBoneBuffers
+    ) -> ComposedSpringBoneLayout? {
+        if referenceState.failedLayoutGeneration == physicsLayoutGeneration,
+           referenceState.failedSpringBoneRevision == model.springBoneRevision {
+            return nil
+        }
+
+        var candidate = activeLayout
+        if candidate == nil || referenceState.builtSpringBoneRevision != model.springBoneRevision {
+            do {
+                candidate = try ComposedSpringBoneLayout.build(model: model)
+            } catch {
+                vrmLogPhysics("⚠️ [SpringBone] Reference layout rebuild failed: \(error.localizedDescription)")
+                referenceState.failedLayoutGeneration = physicsLayoutGeneration
+                referenceState.failedSpringBoneRevision = model.springBoneRevision
+                return nil
+            }
+        }
+
+        guard let layout = candidate, layoutMatchesCommittedStructure(layout, buffers: buffers) else {
+            recordStructureMismatch(layout: candidate, buffers: buffers, springBoneRevision: model.springBoneRevision)
+            return nil
+        }
+        activeLayout = layout
+        referenceState.failedLayoutGeneration = .max
+        referenceState.failedSpringBoneRevision = .max
+        return layout
+    }
+
+    /// `true` when `layout` has the joints, chain order and collider counts that the last
+    /// `populateSpringBoneData` allocated `buffers` and the PBD solver state for.
+    private func layoutMatchesCommittedStructure(
+        _ layout: ComposedSpringBoneLayout,
+        buffers: SpringBoneBuffers
+    ) -> Bool {
+        guard let committed = committedLayout,
+              layout.totalBones == buffers.numBones,
+              layout.chains.count == committed.chains.count,
+              zip(layout.chains, committed.chains).allSatisfy({ $0.chainKey == $1.chainKey }) else {
+            return false
+        }
+        let counts = layout.colliderCounts()
+        return counts.spheres == buffers.numSpheres && counts.capsules == buffers.numCapsules
+    }
+
+    private func recordStructureMismatch(
+        layout: ComposedSpringBoneLayout?,
+        buffers: SpringBoneBuffers,
         springBoneRevision: UInt64
     ) {
         referenceState.failedLayoutGeneration = physicsLayoutGeneration
         referenceState.failedSpringBoneRevision = springBoneRevision
-        referenceState.boneCountMismatchCount += 1
+        referenceState.structureMismatchCount += 1
         referenceState.chainMeta.removeAll(keepingCapacity: true)
         referenceState.levelRanges.removeAll(keepingCapacity: true)
         vrmLogPhysics(
-            "⚠️ [SpringBone] Reference integration skipped: composed layout has \(observedLayoutBones) " +
-            "bone(s) but allocated GPU buffers hold \(expectedBuffersBones). " +
+            "⚠️ [SpringBone] Reference integration paused: the spring setup's joints, chain order or collider " +
+            "counts changed (now \(layout?.totalBones ?? 0) bone(s) in \(layout?.chains.count ?? 0) chain(s); " +
+            "solver state holds \(buffers.numBones) bone(s) in \(committedLayout?.chains.count ?? 0) chain(s)). " +
             "Call VRMRenderer.commitSpringBoneChanges() or SpringBoneComputeSystem.rebuildSpringBoneData(model:) " +
             "after structural spring-bone edits."
         )
@@ -963,6 +947,30 @@ extension SpringBoneComputeSystem {
         return float4x4(col0, col1, col2, col3)
     }
 
+    /// Gives the CPU new tail and per-frame buffers to seed, so a frame still running
+    /// on the GPU (or a warmup on another queue) keeps the ones it was encoded with.
+    private func replaceReferenceStateBuffers(numBones: Int) {
+        let frames = SpringBoneBuffers.maxBufferedFrames
+        func makeBuffer(length: Int, label: String) -> MTLBuffer? {
+            guard length > 0 else { return nil }
+            let buffer = device.makeBuffer(length: length, options: [.storageModeShared])
+            buffer?.label = label
+            return buffer
+        }
+        let posBytes = MemoryLayout<SIMD3<Float>>.stride * numBones
+        referenceState.prevTailBuffer = makeBuffer(length: posBytes, label: "SpringBone RefPrevTail")
+        referenceState.currTailBuffer = makeBuffer(length: posBytes, label: "SpringBone RefCurrTail")
+        referenceState.outRotationsBuffer = makeBuffer(
+            length: referenceState.outRotationsStride * frames, label: "SpringBone RefOutRotations")
+        referenceState.outTailSnapshotBuffer = makeBuffer(
+            length: referenceState.outTailSnapshotStride * frames, label: "SpringBone RefOutTailSnapshot")
+        referenceState.jointWorldMatricesBuffer = makeBuffer(
+            length: referenceState.jointWorldMatricesStride * frames, label: "SpringBone RefJointWorldMatrices")
+        referenceState.traceHeadersBuffer = nil
+        referenceState.traceTailsBuffer = nil
+        ensureReferenceTraceBuffers(fullSize: captureReferenceTrace)
+    }
+
     private func seedReferenceTails(
         layout: ComposedSpringBoneLayout,
         buffers: SpringBoneBuffers,
@@ -971,13 +979,7 @@ extension SpringBoneComputeSystem {
         let numBones = buffers.numBones
         guard numBones > 0 else { return }
 
-        // Allocate fresh tail buffers whenever re-seeding so an in-flight async
-        // frame retains its own tail buffers without CPU/GPU races.
-        let posBytes = MemoryLayout<SIMD3<Float>>.stride * numBones
-        referenceState.prevTailBuffer = device.makeBuffer(length: posBytes, options: [.storageModeShared])
-        referenceState.prevTailBuffer?.label = "SpringBone RefPrevTail"
-        referenceState.currTailBuffer = device.makeBuffer(length: posBytes, options: [.storageModeShared])
-        referenceState.currTailBuffer?.label = "SpringBone RefCurrTail"
+        replaceReferenceStateBuffers(numBones: numBones)
 
         guard let prevTailBuf = referenceState.prevTailBuffer,
               let currTailBuf = referenceState.currTailBuffer,
@@ -1035,11 +1037,7 @@ extension SpringBoneComputeSystem {
         let numBones = buffers.numBones
         guard numBones > 0 else { return }
 
-        let posBytes = MemoryLayout<SIMD3<Float>>.stride * numBones
-        referenceState.prevTailBuffer = device.makeBuffer(length: posBytes, options: [.storageModeShared])
-        referenceState.prevTailBuffer?.label = "SpringBone RefPrevTail"
-        referenceState.currTailBuffer = device.makeBuffer(length: posBytes, options: [.storageModeShared])
-        referenceState.currTailBuffer?.label = "SpringBone RefCurrTail"
+        replaceReferenceStateBuffers(numBones: numBones)
 
         guard let prevTailBuf = referenceState.prevTailBuffer,
               let currTailBuf = referenceState.currTailBuffer,
@@ -1701,7 +1699,7 @@ extension SpringBoneComputeSystem {
         guard let buffers = model.springBoneBuffers,
               let globalParams = model.springBoneGlobalParams,
               buffers.numBones > 0,
-              let layout = activeLayout else {
+              let layout = resolveReferenceLayout(model: model, buffers: buffers) else {
             return
         }
 

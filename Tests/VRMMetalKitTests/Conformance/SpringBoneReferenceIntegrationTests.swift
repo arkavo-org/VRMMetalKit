@@ -647,7 +647,7 @@ final class SpringBoneReferenceIntegrationTests: XCTestCase {
             system.update(model: rig.model, deltaTime: 1.0 / 60.0, commandBuffer: nil)
             system.waitForPendingFrame()
         }
-        XCTAssertEqual(system.referenceState.boneCountMismatchCount, 1,
+        XCTAssertEqual(system.referenceState.structureMismatchCount, 1,
             "Bone-count mismatch must be recorded once per (layoutGeneration, springBoneRevision), not retried every frame")
 
         // Full rebuild reconciles buffer size and resumes simulation cleanly.
@@ -656,7 +656,7 @@ final class SpringBoneReferenceIntegrationTests: XCTestCase {
         XCTAssertEqual(system.referenceState.chainMeta.count, 1)
         system.update(model: rig.model, deltaTime: 1.0 / 60.0, commandBuffer: nil)
         system.waitForPendingFrame()
-        XCTAssertEqual(system.referenceState.boneCountMismatchCount, 1)
+        XCTAssertEqual(system.referenceState.structureMismatchCount, 1)
     }
 
     /// Finding 4: Cosmetic attachment chains must collide with bound host body colliders
@@ -908,89 +908,159 @@ final class SpringBoneReferenceIntegrationTests: XCTestCase {
             "First PBD frame after switching back from .vrm1Reference must preserve link 1 rest length")
     }
 
-    /// High-effort Finding 1: Rearranging springs while keeping `totalBones` unchanged
-    /// must bump `physicsLayoutGeneration`, refresh `chainRanges`, and invalidate the
-    /// writeback cache so rotations land on the new nodes instead of stale nodes.
-    func testSameSizeSpringLayoutEditInvalidatesWritebackCacheAndTargetsNewNodes() throws {
-        let model = try VRMBuilder().setSkeleton(.defaultHumanoid).build()
-        model.nodes.removeAll()
-
-        let root = VRMNode(index: 0, gltfNode: try SpringBoneTestFixtures.makeGLTFNode(
-            name: "root", translation: SIMD3<Float>(0, 1.0, 0)))
-        let branchA0 = VRMNode(index: 1, gltfNode: try SpringBoneTestFixtures.makeGLTFNode(
-            name: "branchA0", translation: SIMD3<Float>(-0.2, 0, 0)))
-        let branchA1 = VRMNode(index: 2, gltfNode: try SpringBoneTestFixtures.makeGLTFNode(
-            name: "branchA1", translation: SIMD3<Float>(0, -0.15, 0)))
-        let branchB0 = VRMNode(index: 3, gltfNode: try SpringBoneTestFixtures.makeGLTFNode(
-            name: "branchB0", translation: SIMD3<Float>(0.2, 0, 0)))
-        let branchB1 = VRMNode(index: 4, gltfNode: try SpringBoneTestFixtures.makeGLTFNode(
-            name: "branchB1", translation: SIMD3<Float>(0, -0.15, 0)))
-
-        branchA0.parent = root; root.children.append(branchA0)
-        branchA1.parent = branchA0; branchA0.children.append(branchA1)
-        branchB0.parent = root; root.children.append(branchB0)
-        branchB1.parent = branchB0; branchB0.children.append(branchB1)
-        model.nodes = [root, branchA0, branchA1, branchB0, branchB1]
-        root.updateWorldTransform()
-        model.device = device
-
-        func makeSpring(head: Int, tail: Int) -> VRMSpring {
-            var j0 = VRMSpringJoint(node: head)
-            j0.stiffness = 0.2
-            j0.dragForce = 0.2
-            j0.gravityPower = 3.0
-            j0.gravityDir = SIMD3<Float>(1, 0, 0)
-            let j1 = VRMSpringJoint(node: tail)
-            var s = VRMSpring(name: "Chain_\(head)_\(tail)")
-            s.joints = [j0, j1]
-            return s
-        }
-
-        var sb = VRMSpringBone()
-        sb.springs = [makeSpring(head: 1, tail: 2)]
-        model.springBone = sb
-
-        let buffers = SpringBoneBuffers(device: device)
-        buffers.allocateBuffers(numBones: 2, numSpheres: 0, numCapsules: 0)
-        model.springBoneBuffers = buffers
-        model.springBoneGlobalParams = SpringBoneTestFixtures.defaultGlobalParams(numBones: 2)
-
+    /// A spring edit that keeps the bone count but moves the joints to other nodes pauses
+    /// reference integration on the allocated layout, then drives only the new nodes once
+    /// `rebuildSpringBoneData` reallocates the solver state for them.
+    func testSameSizeSpringReorderPausesReferenceUntilRebuildThenDrivesNewNodes() throws {
+        let rig = try makeTwoBranchRig()
         let system = try SpringBoneComputeSystem(device: device)
         system.integrationMode = .vrm1Reference
-        try system.populateSpringBoneData(model: model)
+        try system.populateSpringBoneData(model: rig.model)
 
-        for _ in 0..<5 {
-            system.update(model: model, deltaTime: 1.0 / 60.0, commandBuffer: nil)
-            system.waitForPendingFrame()
-            system.writeBonesToNodes(model: model)
+        stepSystem(system, model: rig.model, frames: 5)
+        XCTAssertGreaterThan(simd_angle(rig.branchA0.rotation), 0.05, "branchA0 should deflect under lateral gravity")
+        XCTAssertEqual(simd_angle(rig.branchB0.rotation), 0, accuracy: 1e-5, "branchB0 must still be at rest")
+
+        rig.branchA0.rotation = rig.branchA0.initialRotation
+        rig.branchA0.updateLocalMatrix()
+        rig.root.updateWorldTransform()
+        var edited = VRMSpringBone()
+        edited.springs = [rig.longChain]
+        rig.model.springBone = edited
+
+        stepSystem(system, model: rig.model, frames: 5)
+        XCTAssertEqual(system.referenceState.structureMismatchCount, 1,
+            "An unrebuilt same-size reorder must be recorded as a structure mismatch once")
+        XCTAssertEqual(simd_angle(rig.branchB0.rotation), 0, accuracy: 1e-5,
+            "New nodes must not be driven before the solver state is rebuilt for them")
+        XCTAssertEqual(simd_angle(rig.branchA0.rotation), 0, accuracy: 1e-5,
+            "Old nodes must not be written while reference integration is paused")
+
+        try system.rebuildSpringBoneData(model: rig.model, warmupNewChainSteps: 0)
+        stepSystem(system, model: rig.model, frames: 5)
+        XCTAssertGreaterThan(simd_angle(rig.branchB0.rotation), 0.05,
+            "After the rebuild, reference rotations must drive the new branch")
+        XCTAssertEqual(simd_angle(rig.branchA0.rotation), 0, accuracy: 1e-5,
+            "After the rebuild, the old branch must receive no rotations")
+    }
+
+    /// Reference mode must leave the layout the PBD solver state was built for in place:
+    /// an unrebuilt same-size reorder keeps PBD's generation, chain ranges and layouts as
+    /// allocated, and after the rebuild PBD drives the new chain with its own rest length.
+    func testUnrebuiltSameSizeReorderInReferenceModeLeavesPBDLayoutUntouched() throws {
+        let rig = try makeTwoBranchRig()
+        let system = try SpringBoneComputeSystem(device: device)
+        system.integrationMode = .vrm1Reference
+        try system.populateSpringBoneData(model: rig.model)
+        stepSystem(system, model: rig.model, frames: 3)
+
+        let generation = system.physicsLayoutGeneration
+        let ranges = system.chainRanges
+        let committedKeys = system.committedLayout?.chains.map(\.chainKey)
+
+        var edited = VRMSpringBone()
+        edited.springs = [rig.longChain]
+        rig.model.springBone = edited
+        stepSystem(system, model: rig.model, frames: 3)
+
+        XCTAssertEqual(system.physicsLayoutGeneration, generation,
+            "Reference mode must not advance the layout generation for an unrebuilt edit")
+        XCTAssertEqual(system.chainRanges, ranges,
+            "Reference mode must not rewrite PBD chain ranges for an unrebuilt edit")
+        XCTAssertEqual(system.committedLayout?.chains.map(\.chainKey), committedKeys,
+            "Reference mode must not replace the committed layout for an unrebuilt edit")
+        XCTAssertEqual(system.activeLayout?.chains.map(\.chainKey), committedKeys,
+            "Reference mode must not adopt a layout with different joints without a rebuild")
+
+        try system.rebuildSpringBoneData(model: rig.model, warmupNewChainSteps: 0)
+        system.integrationMode = .pbd
+        stepSystem(system, model: rig.model, frames: 10)
+
+        SpringBoneTestFixtures.assertNoNaNPositions(model: rig.model)
+        let head = SpringBoneTestFixtures.readBonePosition(model: rig.model, boneIndex: 0)
+        let tail = SpringBoneTestFixtures.readBonePosition(model: rig.model, boneIndex: 1)
+        XCTAssertEqual(simd_distance(head, tail), 0.30, accuracy: 2e-3,
+            "PBD must simulate the rebuilt long chain with its own 30 cm rest length")
+        XCTAssertGreaterThan(simd_angle(rig.branchB0.rotation), 0.05,
+            "PBD must drive the rebuilt chain's nodes")
+    }
+
+    /// Reference warmup must not seed or dispatch a layout the installed buffers cannot
+    /// hold: an edit that installs buffers for a shorter spring pauses reference
+    /// integration until a rebuild.
+    func testReferenceWarmupSkipsLayoutThatNoLongerMatchesInstalledBuffers() throws {
+        let rig = try makeCalibrationRig(gravityPower: 0.5, useCenter: false, includeColliders: false)
+        let system = try SpringBoneComputeSystem(device: device)
+        system.integrationMode = .vrm1Reference
+        try system.populateSpringBoneData(model: rig.model)
+
+        var sb = try XCTUnwrap(rig.model.springBone)
+        sb.springs[0].joints.removeLast()
+        rig.model.springBone = sb
+        let shorter = SpringBoneBuffers(device: device)
+        shorter.allocateBuffers(numBones: 2, numSpheres: 0, numCapsules: 0)
+        rig.model.springBoneBuffers = shorter
+
+        system.warmupPhysics(model: rig.model, steps: 0)
+
+        let seededBones = system.referenceState.chainMeta.reduce(0) { $0 + $1.boneCount }
+        guard seededBones <= shorter.numBones else {
+            return XCTFail("Warmup built \(seededBones) reference bones for buffers that hold \(shorter.numBones)")
         }
-        let angleA = simd_angle(branchA0.rotation)
-        XCTAssertGreaterThan(angleA, 0.05, "branchA0 should deflect under lateral gravity")
-        XCTAssertEqual(simd_angle(branchB0.rotation), 0, accuracy: 1e-5, "branchB0 must still be at rest")
+        let framesBefore = system.simulationFrameCounter
+        system.update(model: rig.model, deltaTime: 1.0 / 60.0, commandBuffer: nil)
+        system.waitForPendingFrame()
+        XCTAssertEqual(system.simulationFrameCounter, framesBefore,
+            "Reference integration must stay paused until the solver state is rebuilt")
+        XCTAssertEqual(system.referenceState.structureMismatchCount, 1)
+    }
 
-        let genBefore = system.physicsLayoutGeneration
+    /// Seeding reference state (an attach/detach rebuild or a warmup) must write new
+    /// buffers, never ones a frame still running on the GPU was encoded with.
+    func testReferenceSeedingWritesFreshBuffersInsteadOfInFlightOnes() throws {
+        let rig = try makeCalibrationRig(gravityPower: 0.5, useCenter: true, includeColliders: true)
+        let system = try SpringBoneComputeSystem(device: device)
+        system.integrationMode = .vrm1Reference
+        system.captureReferenceTrace = true
+        try system.populateSpringBoneData(model: rig.model)
+        stepSystem(system, model: rig.model, frames: 3)
 
-        // Edit springBone in place keeping totalBones == 2, but targeting branchB instead of branchA.
-        branchA0.rotation = branchA0.initialRotation
-        branchA0.updateLocalMatrix()
-        root.updateWorldTransform()
-
-        var editedSB = VRMSpringBone()
-        editedSB.springs = [makeSpring(head: 3, tail: 4)]
-        model.springBone = editedSB
-
-        for _ in 0..<5 {
-            system.update(model: model, deltaTime: 1.0 / 60.0, commandBuffer: nil)
-            system.waitForPendingFrame()
-            system.writeBonesToNodes(model: model)
+        func liveBuffers() throws -> [(String, MTLBuffer)] {
+            let state = system.referenceState
+            return [
+                ("prevTail", try XCTUnwrap(state.prevTailBuffer)),
+                ("currTail", try XCTUnwrap(state.currTailBuffer)),
+                ("outRotations", try XCTUnwrap(state.outRotationsBuffer)),
+                ("outTailSnapshot", try XCTUnwrap(state.outTailSnapshotBuffer)),
+                ("jointWorldMatrices", try XCTUnwrap(state.jointWorldMatricesBuffer)),
+                ("traceHeaders", try XCTUnwrap(state.traceHeadersBuffer)),
+                ("traceTails", try XCTUnwrap(state.traceTailsBuffer)),
+            ]
+        }
+        let sentinel: UInt8 = 0x7F
+        func poison(_ held: [(String, MTLBuffer)]) {
+            for (_, buffer) in held { memset(buffer.contents(), Int32(sentinel), buffer.length) }
+        }
+        func assertUntouched(_ held: [(String, MTLBuffer)], after step: String) throws {
+            let now = try liveBuffers()
+            for ((name, old), (_, new)) in zip(held, now) {
+                XCTAssertFalse(old === new, "\(step) must replace the in-flight \(name) buffer")
+                let bytes = UnsafeBufferPointer(
+                    start: old.contents().bindMemory(to: UInt8.self, capacity: old.length),
+                    count: old.length)
+                XCTAssertTrue(bytes.allSatisfy { $0 == sentinel }, "\(step) must not write the in-flight \(name) buffer")
+            }
         }
 
-        XCTAssertGreaterThan(system.physicsLayoutGeneration, genBefore,
-            "Same-size spring layout swap must bump physicsLayoutGeneration to invalidate writeback cache")
-        XCTAssertGreaterThan(simd_angle(branchB0.rotation), 0.05,
-            "New target node branchB0 must receive reference rotations after same-size layout swap")
-        XCTAssertEqual(simd_angle(branchA0.rotation), 0, accuracy: 1e-5,
-            "Old node branchA0 must not receive rotations after same-size layout swap")
+        let beforeRebuild = try liveBuffers()
+        poison(beforeRebuild)
+        try system.rebuildSpringBoneData(model: rig.model, warmupNewChainSteps: 0)
+        try assertUntouched(beforeRebuild, after: "A same-size rebuild")
+
+        let beforeWarmup = try liveBuffers()
+        poison(beforeWarmup)
+        system.warmupPhysics(model: rig.model, steps: 2)
+        try assertUntouched(beforeWarmup, after: "Warmup")
     }
 
     /// High-effort Finding 2: Per-frame-slot (`maxBufferedFrames`) readback buffers
@@ -1364,6 +1434,80 @@ final class SpringBoneReferenceIntegrationTests: XCTestCase {
             expectedFinal: SIMD3<Float>(0.0098807, -0.2393573, -0.0006618)
         ),
     ]
+
+    // MARK: - Two-Branch Reorder Rig
+
+    private struct TwoBranchRig {
+        let model: VRMModel
+        let root: VRMNode
+        let branchA0: VRMNode
+        let branchB0: VRMNode
+        let longChain: VRMSpring
+    }
+
+    /// Two two-joint branches under one root with different link lengths (15 cm, 30 cm)
+    /// and joint settings. The model starts with one spring on branch A; `longChain` is
+    /// the same-size spring on branch B, so moving the spring keeps the bone count but
+    /// changes every per-bone parameter and every target node.
+    private func makeTwoBranchRig() throws -> TwoBranchRig {
+        let model = try VRMBuilder().setSkeleton(.defaultHumanoid).build()
+        model.nodes.removeAll()
+
+        let root = VRMNode(index: 0, gltfNode: try SpringBoneTestFixtures.makeGLTFNode(
+            name: "root", translation: SIMD3<Float>(0, 1.0, 0)))
+        let branchA0 = VRMNode(index: 1, gltfNode: try SpringBoneTestFixtures.makeGLTFNode(
+            name: "branchA0", translation: SIMD3<Float>(-0.2, 0, 0)))
+        let branchA1 = VRMNode(index: 2, gltfNode: try SpringBoneTestFixtures.makeGLTFNode(
+            name: "branchA1", translation: SIMD3<Float>(0, -0.15, 0)))
+        let branchB0 = VRMNode(index: 3, gltfNode: try SpringBoneTestFixtures.makeGLTFNode(
+            name: "branchB0", translation: SIMD3<Float>(0.2, 0, 0)))
+        let branchB1 = VRMNode(index: 4, gltfNode: try SpringBoneTestFixtures.makeGLTFNode(
+            name: "branchB1", translation: SIMD3<Float>(0, -0.30, 0)))
+
+        branchA0.parent = root; root.children.append(branchA0)
+        branchA1.parent = branchA0; branchA0.children.append(branchA1)
+        branchB0.parent = root; root.children.append(branchB0)
+        branchB1.parent = branchB0; branchB0.children.append(branchB1)
+        model.nodes = [root, branchA0, branchA1, branchB0, branchB1]
+        root.updateWorldTransform()
+        model.device = device
+
+        func makeSpring(head: Int, tail: Int, stiffness: Float, drag: Float, gravityPower: Float) -> VRMSpring {
+            var j0 = VRMSpringJoint(node: head)
+            j0.stiffness = stiffness
+            j0.dragForce = drag
+            j0.gravityPower = gravityPower
+            j0.gravityDir = SIMD3<Float>(1, 0, 0)
+            var spring = VRMSpring(name: "Chain_\(head)_\(tail)")
+            spring.joints = [j0, VRMSpringJoint(node: tail)]
+            return spring
+        }
+
+        var sb = VRMSpringBone()
+        sb.springs = [makeSpring(head: 1, tail: 2, stiffness: 0.2, drag: 0.2, gravityPower: 3.0)]
+        model.springBone = sb
+
+        let buffers = SpringBoneBuffers(device: device)
+        buffers.allocateBuffers(numBones: 2, numSpheres: 0, numCapsules: 0)
+        model.springBoneBuffers = buffers
+        model.springBoneGlobalParams = SpringBoneTestFixtures.defaultGlobalParams(numBones: 2)
+
+        return TwoBranchRig(
+            model: model,
+            root: root,
+            branchA0: branchA0,
+            branchB0: branchB0,
+            longChain: makeSpring(head: 3, tail: 4, stiffness: 0.6, drag: 0.5, gravityPower: 2.0)
+        )
+    }
+
+    private func stepSystem(_ system: SpringBoneComputeSystem, model: VRMModel, frames: Int) {
+        for _ in 0..<frames {
+            system.update(model: model, deltaTime: 1.0 / 60.0, commandBuffer: nil)
+            system.waitForPendingFrame()
+            system.writeBonesToNodes(model: model)
+        }
+    }
 
     // MARK: - Synthetic Calibration Rig
 
