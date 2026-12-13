@@ -88,4 +88,67 @@ struct CenterDeltaRecord {
     float4x4 delta;
 };
 
+// VRMC_springBone 1.0 reference integration payload types.
+// Layouts must match the Swift *GPU mirrors in SpringBoneComputeSystem.swift.
+struct ReferenceStepParams {
+    float3 externalForce;    // offset 0 (padded to 16)
+    float deltaTime;         // offset 16
+    uint numChains;          // offset 20
+    uint traceEnabled;       // offset 24
+    uint numBones;           // offset 28
+};                           // stride 32
+
+struct ReferenceChainDesc {
+    uint boneStart;                   // offset 0
+    uint boneCount;                   // offset 4
+    uint colliderStart;               // offset 8
+    uint colliderCount;               // offset 12
+    float3 rootLiveTranslation;       // offset 16 (padded to 32)
+    float3 rootLiveScale;             // offset 32 (padded to 48)
+    uint parentDepBoneIndex;          // offset 48 (0xFFFFFFFF = independent)
+    uint _pad0;                       // offset 52
+    uint _pad1;                       // offset 56
+    uint _pad2;                       // offset 60
+    float4x4 rootParentWorld;         // offset 64 (64 bytes -> 128)
+    float4x4 parentDepRelativePrefix; // offset 128 (64 bytes -> 192)
+    float4x4 centerToWorld;           // offset 192 (64 bytes -> 256)
+    float4x4 worldToCenter;           // offset 256 (64 bytes -> 320)
+};                                    // stride 320
+
+struct ReferenceJointDesc {
+    float4 initialLocalRotation;  // offset 0 (x, y, z, w)
+    float3 initialLocalChildPos;  // offset 16 (padded to 32)
+    float3 boneAxis;              // offset 32 (padded to 48)
+    float3 initialTranslation;    // offset 48 (padded to 64)
+    float3 initialScale;          // offset 64 (padded to 80)
+    float stiffness;              // offset 80
+    float dragForce;              // offset 84
+    float hitRadius;              // offset 88
+    float gravityPower;           // offset 92
+    float3 gravityDir;            // offset 96 (padded to 112)
+    float angleLimit;             // offset 112
+    uint traceHeaderIndex;        // offset 116
+    uint traceTailOffset;         // offset 120
+    uint _pad0;                   // offset 124
+    float4x4 initialLocalMatrix;  // offset 128 (64 bytes -> 192)
+    float4x4 childRelativePrefix; // offset 192 (64 bytes -> 256)
+};                                // stride 256
+
+struct ReferenceCollider {
+    float3 p0;               // offset 0 (padded to 16)
+    float3 p1;               // offset 16 (padded to 32)
+    float radius;            // offset 32
+    uint shapeType;          // offset 36: 0=sphere, 1=insideSphere, 2=capsule, 3=insideCapsule, 4=plane
+    uint _pad0;              // offset 40
+    uint _pad1;              // offset 44
+};                           // stride 48
+
+struct ReferenceSegmentTraceHeader {
+    float3 headPosition;     // offset 0 (padded to 16)
+    float boneLength;        // offset 16
+    uint colliderCount;      // offset 20
+    uint tailOffset;         // offset 24
+    uint _pad0;              // offset 28
+};                           // stride 32
+
 #endif // SPRING_BONE_TYPES_H
