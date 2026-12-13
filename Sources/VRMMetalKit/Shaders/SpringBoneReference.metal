@@ -202,6 +202,7 @@ kernel void springBoneReferenceStep(
     device float3* traceTails [[buffer(11)]],
     device float4x4* jointWorldMatrices [[buffer(12)]],
     constant uint2& levelSlice [[buffer(13)]],
+    device float3* outTailSnapshot [[buffer(14)]],
     uint tid [[thread_position_in_grid]]
 ) {
     if (tid >= levelSlice.y) return;
@@ -222,9 +223,15 @@ kernel void springBoneReferenceStep(
                                                chain.rootLiveScale);
             float4x4 rootWorld = parentWorldMatrix * localInit;
             float3 rootPos = rootWorld[3].xyz;
-            bonePosPrev[chain.boneStart] = bonePosCurr[chain.boneStart];
+            float3 prevRootPos = bonePosCurr[chain.boneStart];
+            bonePosPrev[chain.boneStart] = prevRootPos;
             bonePosCurr[chain.boneStart] = rootPos;
             jointWorldMatrices[chain.boneStart] = rootWorld;
+            outRotations[chain.boneStart] = rootJoint.initialLocalRotation;
+            outTailSnapshot[chain.boneStart] = refPrevTail[chain.boneStart];
+            outTailSnapshot[params.numBones + chain.boneStart] = refCurrTail[chain.boneStart];
+            outTailSnapshot[2u * params.numBones + chain.boneStart] = prevRootPos;
+            outTailSnapshot[3u * params.numBones + chain.boneStart] = rootPos;
         }
         return;
     }
@@ -244,8 +251,13 @@ kernel void springBoneReferenceStep(
         float3 headWorldPos = worldSpaceInitialMatrix[3].xyz;
 
         if (j == 0u) {
-            bonePosPrev[headIdx] = bonePosCurr[headIdx];
+            float3 prevHeadPos = bonePosCurr[headIdx];
+            bonePosPrev[headIdx] = prevHeadPos;
             bonePosCurr[headIdx] = headWorldPos;
+            outTailSnapshot[headIdx] = refPrevTail[headIdx];
+            outTailSnapshot[params.numBones + headIdx] = refCurrTail[headIdx];
+            outTailSnapshot[2u * params.numBones + headIdx] = prevHeadPos;
+            outTailSnapshot[3u * params.numBones + headIdx] = headWorldPos;
         }
 
         float3 restChildWorldPos = (worldSpaceInitialMatrix * float4(joint.initialLocalChildPos, 1.0f)).xyz;
@@ -296,11 +308,17 @@ kernel void springBoneReferenceStep(
             }
         }
 
-        // 4. Persist center-space tail state and world-space bone positions.
+        // 4. Persist center-space tail state, per-frame readback snapshot, and world-space positions.
+        float3 newCurrTailCenter = (chain.worldToCenter * float4(nextTail, 1.0f)).xyz;
+        float3 prevTailWorld = bonePosCurr[tailIdx];
         refPrevTail[tailIdx] = currTailCenter;
-        refCurrTail[tailIdx] = (chain.worldToCenter * float4(nextTail, 1.0f)).xyz;
-        bonePosPrev[tailIdx] = bonePosCurr[tailIdx];
+        refCurrTail[tailIdx] = newCurrTailCenter;
+        bonePosPrev[tailIdx] = prevTailWorld;
         bonePosCurr[tailIdx] = nextTail;
+        outTailSnapshot[tailIdx] = currTailCenter;
+        outTailSnapshot[params.numBones + tailIdx] = newCurrTailCenter;
+        outTailSnapshot[2u * params.numBones + tailIdx] = prevTailWorld;
+        outTailSnapshot[3u * params.numBones + tailIdx] = nextTail;
 
         // 5. Compute exact head rotation (no deadzone) and propagate parentWorldMatrix.
         float4x4 worldSpaceInitialMatrixInv = refInverseAffine(worldSpaceInitialMatrix);
@@ -319,8 +337,9 @@ kernel void springBoneReferenceStep(
         parentWorldMatrix = headWorldMatrix * joint.childRelativePrefix;
     }
 
-    // Record the terminal tail node's updated world matrix so a nested chain
+    // Record the terminal tail node's updated world matrix and initial rotation so a nested chain
     // rooted at or below the terminal tail joint also sees the same-frame pose.
     uint lastIdx = chain.boneStart + chain.boneCount - 1u;
     jointWorldMatrices[lastIdx] = parentWorldMatrix * joints[lastIdx].initialLocalMatrix;
+    outRotations[lastIdx] = joints[lastIdx].initialLocalRotation;
 }

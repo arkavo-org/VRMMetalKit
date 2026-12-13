@@ -757,32 +757,16 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
     /// ``VRMSpringBoneIntegrationMode/vrm1Reference`` for cross-player calibration
     /// against UniVRM and three-vrm.
     ///
-    /// When set after ``loadModel(_:)``, immediately seeds the reference tail state
-    /// from the model's current node transforms if a model is loaded.
-    public var springBoneIntegrationMode: VRMSpringBoneIntegrationMode = .pbd {
-        didSet {
-            springBoneComputeSystem?.integrationMode = springBoneIntegrationMode
-            guard springBoneIntegrationMode != oldValue, let model else { return }
-            model.withLock {
-                switch springBoneIntegrationMode {
-                case .vrm1Reference:
-                    springBoneComputeSystem?.syncReferenceStateIfNeeded(model: model)
-                case .pbd:
-                    springBoneComputeSystem?.resetPBDStateAfterModeSwitch(model: model)
-                }
-            }
-        }
-    }
+    /// This property does not acquire the model lock or touch GPU buffers; changes
+    /// take effect safely under the model lock on the next draw, simulation step,
+    /// warmup, or ``commitSpringBoneChanges()`` call.
+    public var springBoneIntegrationMode: VRMSpringBoneIntegrationMode = .pbd
 
     /// When `true` and ``springBoneIntegrationMode`` is
     /// ``VRMSpringBoneIntegrationMode/vrm1Reference``, captures per-segment
     /// length-projected tail positions before collision and after each collider
     /// into ``latestSpringBoneReferenceTrace``.
-    public var captureSpringBoneReferenceTrace: Bool = false {
-        didSet {
-            springBoneComputeSystem?.captureReferenceTrace = captureSpringBoneReferenceTrace
-        }
-    }
+    public var captureSpringBoneReferenceTrace: Bool = false
 
     /// Most recently captured per-segment reference step trace when
     /// ``captureSpringBoneReferenceTrace`` is enabled in
@@ -917,6 +901,8 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
     /// - Parameter steps: Number of physics steps to run (default: 30, ~0.5s at 60fps)
     public func warmupPhysics(steps: Int = 30) {
         guard let model = model else { return }
+        springBoneComputeSystem?.integrationMode = springBoneIntegrationMode
+        springBoneComputeSystem?.captureReferenceTrace = captureSpringBoneReferenceTrace
         springBoneComputeSystem?.warmupPhysics(model: model, steps: steps)
     }
 
@@ -929,6 +915,8 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
         guard enableSpringBone, let model else { return }
         model.withLock {
             synchronizeSpringBoneDataLocked(model, always: keepsEarlierFrames)
+            springBoneComputeSystem?.integrationMode = springBoneIntegrationMode
+            springBoneComputeSystem?.captureReferenceTrace = captureSpringBoneReferenceTrace
             springBoneComputeSystem?.warmupPhysics(model: model, steps: steps)
         }
     }
@@ -2712,6 +2700,8 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
                 // populated by the completion handler is for *this* frame before
                 // writeBonesToNodes consumes it.
                 if let springBoneCompute = springBoneComputeSystem {
+                    springBoneCompute.integrationMode = springBoneIntegrationMode
+                    springBoneCompute.captureReferenceTrace = captureSpringBoneReferenceTrace
                     springBoneCompute.performanceTracker = performanceTracker
                     if config.synchronousSpringBone {
                         springBoneCompute.update(model: model,

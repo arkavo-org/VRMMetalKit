@@ -95,7 +95,7 @@ struct ReferenceStepParams {
     float deltaTime;         // offset 16
     uint numChains;          // offset 20
     uint traceEnabled;       // offset 24
-    uint _pad0;              // offset 28
+    uint numBones;           // offset 28
 };                           // stride 32
 
 struct ReferenceChainDesc {

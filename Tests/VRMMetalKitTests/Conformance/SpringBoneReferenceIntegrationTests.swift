@@ -881,18 +881,22 @@ final class SpringBoneReferenceIntegrationTests: XCTestCase {
             cb.waitUntilCompleted()
         }
 
-        // Switch back to .pbd at the displaced pose.
+        // Switch back to .pbd at the displaced pose. The setter is lock-free and
+        // defers teardown to the next simulation step under model.lock.
         renderer.springBoneIntegrationMode = .pbd
-        XCTAssertNil(renderer.springBoneComputeSystem?.referenceState.currTailBuffer,
-            "Switching back to .pbd must release referenceState GPU buffers")
+        XCTAssertNotNil(renderer.springBoneComputeSystem?.referenceState.currTailBuffer,
+            "Setter must not race the render thread by clearing referenceState outside model.lock")
 
-        // Step one PBD frame at the held pose: must stay finite, exact length, and near anchor
-        // (no phantom center delta or root-velocity catapult from before reference mode).
+        // Step one PBD frame at the held pose: must clear referenceState under model.lock,
+        // stay finite, exact length, and near anchor (no phantom center delta or catapult).
         renderer.simulationDeltaTime = dt
         guard let cb = commandQueue.makeCommandBuffer() else { throw XCTSkip("No CB") }
         renderer.advanceSimulation(commandBuffer: cb)
         cb.commit()
         cb.waitUntilCompleted()
+
+        XCTAssertNil(renderer.springBoneComputeSystem?.referenceState.currTailBuffer,
+            "Switching back to .pbd must release referenceState GPU buffers on the next step")
 
         SpringBoneTestFixtures.assertNoNaNPositions(model: rig.model)
         let tipPos = SpringBoneTestFixtures.readBonePosition(model: rig.model, boneIndex: 2)
@@ -902,6 +906,351 @@ final class SpringBoneReferenceIntegrationTests: XCTestCase {
             "First PBD frame after switching back from .vrm1Reference must preserve link 0 rest length")
         XCTAssertEqual(simd_distance(tipPos, midPos), 0.10, accuracy: 2e-3,
             "First PBD frame after switching back from .vrm1Reference must preserve link 1 rest length")
+    }
+
+    /// High-effort Finding 1: Rearranging springs while keeping `totalBones` unchanged
+    /// must bump `physicsLayoutGeneration`, refresh `chainRanges`, and invalidate the
+    /// writeback cache so rotations land on the new nodes instead of stale nodes.
+    func testSameSizeSpringLayoutEditInvalidatesWritebackCacheAndTargetsNewNodes() throws {
+        let model = try VRMBuilder().setSkeleton(.defaultHumanoid).build()
+        model.nodes.removeAll()
+
+        let root = VRMNode(index: 0, gltfNode: try SpringBoneTestFixtures.makeGLTFNode(
+            name: "root", translation: SIMD3<Float>(0, 1.0, 0)))
+        let branchA0 = VRMNode(index: 1, gltfNode: try SpringBoneTestFixtures.makeGLTFNode(
+            name: "branchA0", translation: SIMD3<Float>(-0.2, 0, 0)))
+        let branchA1 = VRMNode(index: 2, gltfNode: try SpringBoneTestFixtures.makeGLTFNode(
+            name: "branchA1", translation: SIMD3<Float>(0, -0.15, 0)))
+        let branchB0 = VRMNode(index: 3, gltfNode: try SpringBoneTestFixtures.makeGLTFNode(
+            name: "branchB0", translation: SIMD3<Float>(0.2, 0, 0)))
+        let branchB1 = VRMNode(index: 4, gltfNode: try SpringBoneTestFixtures.makeGLTFNode(
+            name: "branchB1", translation: SIMD3<Float>(0, -0.15, 0)))
+
+        branchA0.parent = root; root.children.append(branchA0)
+        branchA1.parent = branchA0; branchA0.children.append(branchA1)
+        branchB0.parent = root; root.children.append(branchB0)
+        branchB1.parent = branchB0; branchB0.children.append(branchB1)
+        model.nodes = [root, branchA0, branchA1, branchB0, branchB1]
+        root.updateWorldTransform()
+        model.device = device
+
+        func makeSpring(head: Int, tail: Int) -> VRMSpring {
+            var j0 = VRMSpringJoint(node: head)
+            j0.stiffness = 0.2
+            j0.dragForce = 0.2
+            j0.gravityPower = 3.0
+            j0.gravityDir = SIMD3<Float>(1, 0, 0)
+            let j1 = VRMSpringJoint(node: tail)
+            var s = VRMSpring(name: "Chain_\(head)_\(tail)")
+            s.joints = [j0, j1]
+            return s
+        }
+
+        var sb = VRMSpringBone()
+        sb.springs = [makeSpring(head: 1, tail: 2)]
+        model.springBone = sb
+
+        let buffers = SpringBoneBuffers(device: device)
+        buffers.allocateBuffers(numBones: 2, numSpheres: 0, numCapsules: 0)
+        model.springBoneBuffers = buffers
+        model.springBoneGlobalParams = SpringBoneTestFixtures.defaultGlobalParams(numBones: 2)
+
+        let system = try SpringBoneComputeSystem(device: device)
+        system.integrationMode = .vrm1Reference
+        try system.populateSpringBoneData(model: model)
+
+        for _ in 0..<5 {
+            system.update(model: model, deltaTime: 1.0 / 60.0, commandBuffer: nil)
+            system.waitForPendingFrame()
+            system.writeBonesToNodes(model: model)
+        }
+        let angleA = simd_angle(branchA0.rotation)
+        XCTAssertGreaterThan(angleA, 0.05, "branchA0 should deflect under lateral gravity")
+        XCTAssertEqual(simd_angle(branchB0.rotation), 0, accuracy: 1e-5, "branchB0 must still be at rest")
+
+        let genBefore = system.physicsLayoutGeneration
+
+        // Edit springBone in place keeping totalBones == 2, but targeting branchB instead of branchA.
+        branchA0.rotation = branchA0.initialRotation
+        branchA0.updateLocalMatrix()
+        root.updateWorldTransform()
+
+        var editedSB = VRMSpringBone()
+        editedSB.springs = [makeSpring(head: 3, tail: 4)]
+        model.springBone = editedSB
+
+        for _ in 0..<5 {
+            system.update(model: model, deltaTime: 1.0 / 60.0, commandBuffer: nil)
+            system.waitForPendingFrame()
+            system.writeBonesToNodes(model: model)
+        }
+
+        XCTAssertGreaterThan(system.physicsLayoutGeneration, genBefore,
+            "Same-size spring layout swap must bump physicsLayoutGeneration to invalidate writeback cache")
+        XCTAssertGreaterThan(simd_angle(branchB0.rotation), 0.05,
+            "New target node branchB0 must receive reference rotations after same-size layout swap")
+        XCTAssertEqual(simd_angle(branchA0.rotation), 0, accuracy: 1e-5,
+            "Old node branchA0 must not receive rotations after same-size layout swap")
+    }
+
+    /// High-effort Finding 2: Per-frame-slot (`maxBufferedFrames`) readback buffers
+    /// isolate concurrent async frames so frame N+1 never overwrites frame N's
+    /// rotations, tail snapshots, or segment traces before frame N's completion handler runs.
+    func testAsyncPerFrameSlotBuffersIsolateConcurrentReferenceFrames() throws {
+        let rig = try makeCalibrationRig(gravityPower: 0.8, useCenter: true, includeColliders: true)
+        let system = try SpringBoneComputeSystem(device: device)
+        system.integrationMode = .vrm1Reference
+        system.captureReferenceTrace = true
+        try system.populateSpringBoneData(model: rig.model)
+
+        let slots = SpringBoneBuffers.maxBufferedFrames
+        XCTAssertGreaterThanOrEqual(slots, 3)
+
+        let ref = system.referenceState
+        XCTAssertGreaterThanOrEqual(ref.outRotationsBuffer?.length ?? 0, ref.outRotationsStride * slots)
+        XCTAssertGreaterThanOrEqual(ref.outTailSnapshotBuffer?.length ?? 0, ref.outTailSnapshotStride * slots)
+        XCTAssertGreaterThanOrEqual(ref.jointWorldMatricesBuffer?.length ?? 0, ref.jointWorldMatricesStride * slots)
+        XCTAssertGreaterThanOrEqual(ref.traceHeadersBuffer?.length ?? 0, ref.traceHeadersStride * slots)
+        XCTAssertGreaterThanOrEqual(ref.traceTailsBuffer?.length ?? 0, ref.traceTailsStride * slots)
+
+        // Encode 3 distinct frames into slots 0, 1, 2 on separate command buffers before waiting.
+        var commandBuffers: [MTLCommandBuffer] = []
+        let dt: Double = 1.0 / 60.0
+        for slot in 0..<slots {
+            applyRigPose(rig: rig, time: Double(slot + 1) * 0.08, moveCenter: true, solveConstraints: true)
+            guard let cb = commandQueue.makeCommandBuffer() else { throw XCTSkip("No CB") }
+            var encoder: MTLComputeCommandEncoder?
+            system.updateSharingEncoder(
+                model: rig.model,
+                deltaTime: dt,
+                commandBuffer: cb,
+                sharedEncoder: &encoder,
+                frameBufferSlot: slot
+            )
+            encoder?.endEncoding()
+            cb.commit()
+            commandBuffers.append(cb)
+        }
+        for cb in commandBuffers {
+            cb.waitUntilCompleted()
+        }
+
+        // Verify each slot retains its own distinct frame rotations and tail snapshots.
+        guard let rotBuf = ref.outRotationsBuffer,
+              let tailSnapBuf = ref.outTailSnapshotBuffer,
+              let traceHdrBuf = ref.traceHeadersBuffer else {
+            return XCTFail("Missing reference readback buffers")
+        }
+
+        var slotRootRots: [SIMD4<Float>] = []
+        var slotTipCurrTails: [SIMD3<Float>] = []
+        var slotHeadPositions: [SIMD3<Float>] = []
+        let numBones = 3
+        for slot in 0..<slots {
+            let rotPtr = rotBuf.contents()
+                .advanced(by: slot * ref.outRotationsStride)
+                .bindMemory(to: SIMD4<Float>.self, capacity: numBones)
+            let tailPtr = tailSnapBuf.contents()
+                .advanced(by: slot * ref.outTailSnapshotStride)
+                .bindMemory(to: SIMD3<Float>.self, capacity: numBones * 4)
+            let hdrPtr = traceHdrBuf.contents()
+                .advanced(by: slot * ref.traceHeadersStride)
+                .bindMemory(to: ReferenceSegmentTraceHeaderGPU.self, capacity: 1)
+            slotRootRots.append(rotPtr[0])
+            slotTipCurrTails.append(tailPtr[numBones + 2]) // refCurrTail[tip]
+            slotHeadPositions.append(hdrPtr[0].headPosition)
+        }
+
+        XCTAssertGreaterThan(simd_distance(slotHeadPositions[0], slotHeadPositions[1]), 1e-3,
+            "Slot 0 and slot 1 trace headers must reflect their distinct frame poses")
+        XCTAssertGreaterThan(simd_distance(slotHeadPositions[1], slotHeadPositions[2]), 1e-3,
+            "Slot 1 and slot 2 trace headers must reflect their distinct frame poses")
+        XCTAssertGreaterThan(simd_distance(slotTipCurrTails[0], slotTipCurrTails[2]), 1e-4,
+            "Slot 0 and slot 2 tail snapshots must remain isolated across concurrent frames")
+        XCTAssertGreaterThan(simd_length(slotRootRots[0] - slotRootRots[2]), 1e-4,
+            "Slot 0 and slot 2 output rotations must remain isolated across concurrent frames")
+    }
+
+    /// High-effort Finding 3: On attach/detach rebuild in `.vrm1Reference` mode,
+    /// `captureDynamicRebuildSnapshot` must restore surviving chains from the atomic
+    /// completed snapshot under `snapshotLock`, not by reading live GPU buffers that
+    /// an in-flight shared command buffer may be writing.
+    func testDynamicRebuildSnapshotRestoresFromCompletedSnapshotNotLiveGPUBuffers() throws {
+        let gltf = try JSONDecoder().decode(GLTFDocument.self, from: Data(#"{"asset":{"version":"2.0"}}"#.utf8))
+        let humanoid = VRMHumanoid()
+        humanoid.humanBones[.hips] = VRMHumanoid.VRMHumanBone(node: 0)
+        humanoid.humanBones[.head] = VRMHumanoid.VRMHumanBone(node: 1)
+
+        let host = VRMModel(specVersion: .v1_0, meta: VRMMeta(licenseUrl: "https://vrm.dev/licenses/1.0/"),
+                            humanoid: humanoid, gltf: gltf)
+        host.device = device
+
+        let hips = VRMNode(index: 0, name: "Hips", translation: SIMD3<Float>(0, 1.0, 0))
+        let head = VRMNode(index: 1, name: "Head", translation: SIMD3<Float>(0, 0.5, 0))
+        let h0 = VRMNode(index: 2, name: "Host_0", translation: SIMD3<Float>(-0.1, 0, 0))
+        let h1 = VRMNode(index: 3, name: "Host_1", translation: SIMD3<Float>(0, -0.12, 0))
+        let h2 = VRMNode(index: 4, name: "Host_2", translation: SIMD3<Float>(0, -0.12, 0))
+        head.setParentOffline(hips); hips.children.append(head)
+        h0.setParentOffline(head); head.children.append(h0)
+        h1.setParentOffline(h0); h0.children.append(h1)
+        h2.setParentOffline(h1); h1.children.append(h2)
+        hips.updateWorldTransform()
+        host.nodes = [hips, head, h0, h1, h2]
+
+        var sp = VRMSpring(name: "HostHair")
+        sp.center = 0
+        sp.joints = [2, 3, 4].map { idx in
+            var j = VRMSpringJoint(node: idx)
+            j.stiffness = 0.6; j.dragForce = 0.3; j.gravityPower = 0.8
+            j.gravityDir = SIMD3<Float>(0, -1, 0); j.hitRadius = 0.02
+            return j
+        }
+        var sb = VRMSpringBone()
+        sb.springs = [sp]
+        host.springBone = sb
+        try host.initializeSpringBoneGPUSystem(device: device, augmentColliders: false)
+        host.finalizeModelLocalBounds()
+
+        let system = try SpringBoneComputeSystem(device: device)
+        system.integrationMode = .vrm1Reference
+        try system.populateSpringBoneData(model: host)
+
+        // Step 6 frames so the completed snapshot holds genuine moving state.
+        for f in 1...6 {
+            host.nodes[1].translation = SIMD3<Float>(0.03 * Float(f), 0.5, 0)
+            host.updateNodeTransforms()
+            system.update(model: host, deltaTime: 1.0 / 60.0, commandBuffer: nil)
+            system.waitForPendingFrame()
+            system.writeBonesToNodes(model: host)
+        }
+
+        let (expectedRefCurr, expectedRefPrev) = system.snapshotLock.withLock {
+            (system.referenceState.latestRefCurrTailsSnapshot,
+             system.referenceState.latestRefPrevTailsSnapshot)
+        }
+        XCTAssertEqual(expectedRefCurr.count, 3)
+        XCTAssertEqual(expectedRefPrev.count, 3)
+
+        // Overwrite live GPU buffers with sentinel garbage to simulate an in-flight frame
+        // writing live buffers concurrently with an attach/detach rebuild.
+        let sentinel = SIMD3<Float>(999, 999, 999)
+        let sentinelRot = SIMD4<Float>(999, 999, 999, 999)
+        if let cBuf = system.referenceState.currTailBuffer,
+           let pBuf = system.referenceState.prevTailBuffer,
+           let rBuf = system.referenceState.outRotationsBuffer,
+           let posC = host.springBoneBuffers?.bonePosCurr,
+           let posP = host.springBoneBuffers?.bonePosPrev {
+            let cPtr = cBuf.contents().bindMemory(to: SIMD3<Float>.self, capacity: 3)
+            let pPtr = pBuf.contents().bindMemory(to: SIMD3<Float>.self, capacity: 3)
+            let rPtr = rBuf.contents().bindMemory(to: SIMD4<Float>.self, capacity: 3)
+            let pcPtr = posC.contents().bindMemory(to: SIMD3<Float>.self, capacity: 3)
+            let ppPtr = posP.contents().bindMemory(to: SIMD3<Float>.self, capacity: 3)
+            for i in 0..<3 {
+                cPtr[i] = sentinel
+                pPtr[i] = sentinel
+                rPtr[i] = sentinelRot
+                pcPtr[i] = sentinel
+                ppPtr[i] = sentinel
+            }
+        }
+
+        // Attach a cosmetic and rebuild: surviving host chain must restore from the
+        // completed snapshot, never from the poisoned live GPU buffers.
+        let p0 = VRMNode(index: 0, name: "Cos_0", translation: SIMD3<Float>(0.1, 0, 0))
+        let p1 = VRMNode(index: 1, name: "Cos_1", translation: SIMD3<Float>(0, -0.10, 0))
+        p1.setParentOffline(p0); p0.children.append(p1)
+        p0.updateWorldTransform()
+        var attSB = VRMSpringBone()
+        var attSp = VRMSpring(name: "CosChain")
+        attSp.joints = [0, 1].map { idx in
+            var j = VRMSpringJoint(node: idx)
+            j.stiffness = 0.5; j.dragForce = 0.4; j.gravityPower = 0.5; j.hitRadius = 0.02
+            return j
+        }
+        attSB.springs = [attSp]
+        let cosmetic = VRMCosmeticAsset(
+            name: "Charm", specVersion: .v1_0, nodes: [p0, p1],
+            meshes: [], materials: [], textures: [], skins: [],
+            rootNodeIndices: [0], humanoid: nil, springBone: attSB,
+            faceLandmarks: nil, pbrFallbackMaterialIndices: [], estimatedBufferBytes: 256
+        )
+
+        _ = try host.attach(cosmetic, to: .head)
+        try system.rebuildSpringBoneData(model: host, warmupNewChainSteps: 0)
+
+        guard let restoredCurrBuf = system.referenceState.currTailBuffer,
+              let restoredPrevBuf = system.referenceState.prevTailBuffer else {
+            return XCTFail("Missing restored tail buffers")
+        }
+        let restoredCurr = restoredCurrBuf.contents().bindMemory(to: SIMD3<Float>.self, capacity: 5)
+        let restoredPrev = restoredPrevBuf.contents().bindMemory(to: SIMD3<Float>.self, capacity: 5)
+        for i in 0..<3 {
+            XCTAssertLessThan(simd_distance(restoredCurr[i], expectedRefCurr[i]), 1e-6,
+                "Bone \(i) currTail must match completed snapshot, not poisoned live GPU buffer")
+            XCTAssertLessThan(simd_distance(restoredPrev[i], expectedRefPrev[i]), 1e-6,
+                "Bone \(i) prevTail must match completed snapshot, not poisoned live GPU buffer")
+        }
+    }
+
+    /// High-effort Findings 4 & 5: Setting `VRMRenderer.springBoneIntegrationMode`
+    /// while holding `model.lock` must not deadlock, and switching back to `.pbd`
+    /// on the async (shared command-buffer) render path must safely defer cleanup
+    /// and reset onto the command buffer without racing an in-flight frame.
+    @MainActor
+    func testSettingIntegrationModeUnderModelLockDoesNotDeadlockAndSwitchesSafelyAsync() throws {
+        let rig = try makeCalibrationRig(gravityPower: 0.5, useCenter: true, includeColliders: false)
+        var config = RendererConfig()
+        config.synchronousSpringBone = false
+        let renderer = VRMRenderer(device: device, config: config)
+        renderer.enableSpringBone = true
+        renderer.loadModelWithoutWarmup(rig.model)
+
+        // Setting the mode and trace flag while holding model.lock must return immediately (no deadlock).
+        rig.model.withLock {
+            renderer.springBoneIntegrationMode = .vrm1Reference
+            renderer.springBoneIntegrationMode = .pbd
+            renderer.springBoneIntegrationMode = .vrm1Reference
+            renderer.captureSpringBoneReferenceTrace = true
+        }
+
+        let dt: Double = 1.0 / 60.0
+        var elapsed: Double = 0
+        for _ in 0..<4 {
+            elapsed += dt
+            applyRigPose(rig: rig, time: elapsed, moveCenter: true, solveConstraints: false)
+            renderer.simulationDeltaTime = dt
+            guard let cb = commandQueue.makeCommandBuffer() else { throw XCTSkip("No CB") }
+            renderer.advanceSimulation(commandBuffer: cb)
+            cb.commit()
+            cb.waitUntilCompleted()
+        }
+
+        XCTAssertNotNil(renderer.springBoneComputeSystem?.referenceState.currTailBuffer)
+
+        // Switch back to .pbd while holding model.lock and step on the async path.
+        rig.model.withLock {
+            renderer.springBoneIntegrationMode = .pbd
+            renderer.captureSpringBoneReferenceTrace = false
+        }
+        XCTAssertNotNil(renderer.springBoneComputeSystem?.referenceState.currTailBuffer,
+            "Deferred mode switch must keep referenceState intact until the next step under model.lock")
+
+        for _ in 0..<2 {
+            renderer.simulationDeltaTime = dt
+            guard let cb = commandQueue.makeCommandBuffer() else { throw XCTSkip("No CB") }
+            renderer.advanceSimulation(commandBuffer: cb)
+            cb.commit()
+            cb.waitUntilCompleted()
+        }
+
+        XCTAssertNil(renderer.springBoneComputeSystem?.referenceState.currTailBuffer,
+            "Async step after switching back to .pbd must release referenceState buffers cleanly")
+        SpringBoneTestFixtures.assertNoNaNPositions(model: rig.model)
+        let rootPos = SpringBoneTestFixtures.readBonePosition(model: rig.model, boneIndex: 0)
+        let midPos = SpringBoneTestFixtures.readBonePosition(model: rig.model, boneIndex: 1)
+        let tipPos = SpringBoneTestFixtures.readBonePosition(model: rig.model, boneIndex: 2)
+        XCTAssertEqual(simd_distance(midPos, rootPos), 0.12, accuracy: 2e-3)
+        XCTAssertEqual(simd_distance(tipPos, midPos), 0.10, accuracy: 2e-3)
     }
 
     // MARK: - Frame Schedules & Golden Data
