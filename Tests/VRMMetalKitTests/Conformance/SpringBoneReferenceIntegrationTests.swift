@@ -985,6 +985,40 @@ final class SpringBoneReferenceIntegrationTests: XCTestCase {
             "PBD must drive the rebuilt chain's nodes")
     }
 
+    /// PBD's per-frame layout refresh must not adopt a same-size reorder either: until
+    /// `rebuildSpringBoneData`, the kinematic root stays on the chain whose parameters
+    /// and write-back PBD was populated for.
+    func testUnrebuiltSameSizeReorderInPBDModeKeepsCommittedLayout() throws {
+        let rig = try makeTwoBranchRig()
+        let system = try SpringBoneComputeSystem(device: device)
+        try system.populateSpringBoneData(model: rig.model)
+        stepSystem(system, model: rig.model, frames: 3)
+        let committedKeys = system.committedLayout?.chains.map(\.chainKey)
+
+        var edited = VRMSpringBone()
+        edited.springs = [rig.longChain]
+        rig.model.springBone = edited
+        stepSystem(system, model: rig.model, frames: 3)
+
+        XCTAssertEqual(system.activeLayout?.chains.map(\.chainKey), committedKeys,
+            "PBD must not adopt a layout with different joints without a rebuild")
+        let head = SpringBoneTestFixtures.readBonePosition(model: rig.model, boneIndex: 0)
+        XCTAssertLessThan(simd_distance(head, rig.branchA0.worldPosition), 1e-4,
+            "The kinematic root must follow the committed chain's root, not the edited one")
+
+        try system.rebuildSpringBoneData(model: rig.model, warmupNewChainSteps: 0)
+        stepSystem(system, model: rig.model, frames: 10)
+
+        let rebuiltHead = SpringBoneTestFixtures.readBonePosition(model: rig.model, boneIndex: 0)
+        let rebuiltTail = SpringBoneTestFixtures.readBonePosition(model: rig.model, boneIndex: 1)
+        XCTAssertLessThan(simd_distance(rebuiltHead, rig.branchB0.worldPosition), 1e-4,
+            "After the rebuild, the kinematic root must follow the new chain's root")
+        XCTAssertEqual(simd_distance(rebuiltHead, rebuiltTail), 0.30, accuracy: 2e-3,
+            "After the rebuild, PBD must use the new chain's 30 cm rest length")
+        XCTAssertGreaterThan(simd_angle(rig.branchB0.rotation), 0.05,
+            "After the rebuild, PBD must drive the new chain's nodes")
+    }
+
     /// Reference warmup must not seed or dispatch a layout the installed buffers cannot
     /// hold: an edit that installs buffers for a shorter spring pauses reference
     /// integration until a rebuild.

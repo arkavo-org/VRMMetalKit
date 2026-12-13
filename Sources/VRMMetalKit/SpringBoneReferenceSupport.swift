@@ -525,22 +525,6 @@ extension SpringBoneComputeSystem {
         return layout
     }
 
-    /// `true` when `layout` has the joints, chain order and collider counts that the last
-    /// `populateSpringBoneData` allocated `buffers` and the PBD solver state for.
-    private func layoutMatchesCommittedStructure(
-        _ layout: ComposedSpringBoneLayout,
-        buffers: SpringBoneBuffers
-    ) -> Bool {
-        guard let committed = committedLayout,
-              layout.totalBones == buffers.numBones,
-              layout.chains.count == committed.chains.count,
-              zip(layout.chains, committed.chains).allSatisfy({ $0.chainKey == $1.chainKey }) else {
-            return false
-        }
-        let counts = layout.colliderCounts()
-        return counts.spheres == buffers.numSpheres && counts.capsules == buffers.numCapsules
-    }
-
     private func recordStructureMismatch(
         layout: ComposedSpringBoneLayout?,
         buffers: SpringBoneBuffers,

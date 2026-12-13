@@ -3532,6 +3532,23 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
 
     // MARK: - Frame Interpolation State Capture
 
+    /// `true` when `layout` has the joints, chain order and collider counts that the last
+    /// `populateSpringBoneData` allocated `buffers` and the solver state for, so either
+    /// solver can adopt it in place without a rebuild.
+    func layoutMatchesCommittedStructure(
+        _ layout: ComposedSpringBoneLayout,
+        buffers: SpringBoneBuffers
+    ) -> Bool {
+        guard let committed = committedLayout,
+              layout.totalBones == buffers.numBones,
+              layout.chains.count == committed.chains.count,
+              zip(layout.chains, committed.chains).allSatisfy({ $0.chainKey == $1.chainKey }) else {
+            return false
+        }
+        let counts = layout.colliderCounts()
+        return counts.spheres == buffers.numSpheres && counts.capsules == buffers.numCapsules
+    }
+
     /// Ensures the pre-resolved flat caches match `model`'s current revisions.
     private func ensureTargetCaptureCaches(model: VRMModel) {
         let modelID = ObjectIdentifier(model)
@@ -3544,17 +3561,13 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
         // Re-compose layout whenever springBoneRevision or model changed so in-place
         // collider shape/node mutations (e.g. collider reattachment or offset edits)
         // propagate into the flat collider tables immediately — ONLY if the rebuilt
-        // layout matches the currently allocated GPU buffers. Structural add/remove
-        // changes defer to rebuildSpringBoneData so activeLayout never desyncs.
+        // layout keeps the committed structure. Structural changes, including
+        // same-size reorders, defer to rebuildSpringBoneData so activeLayout never desyncs.
         if cachedCacheModelID != modelID || cachedSpringBoneRevision != model.springBoneRevision || activeLayout == nil {
             if let buffers = model.springBoneBuffers,
                let rebuilt = try? ComposedSpringBoneLayout.build(model: model),
-               rebuilt.totalBones == buffers.numBones,
-               rebuilt.chains.count == chainRanges.count {
-                let counts = rebuilt.colliderCounts()
-                if counts.spheres == buffers.numSpheres && counts.capsules == buffers.numCapsules {
-                    activeLayout = rebuilt
-                }
+               layoutMatchesCommittedStructure(rebuilt, buffers: buffers) {
+                activeLayout = rebuilt
             }
         }
         if let layout = activeLayout {
