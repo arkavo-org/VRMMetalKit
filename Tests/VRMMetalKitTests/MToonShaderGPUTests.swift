@@ -53,7 +53,7 @@ final class MToonShaderGPUTests: XCTestCase {
     /// changing either file.
     ///
     /// To get the current hash, run: `swift test --filter testPrintCurrentShaderHash`
-    static let knownGoodShaderHash = "8629683803225e5e34d322c47ef1b68fc9c17dbd245011fe550cf28eb9eb944a"
+    static let knownGoodShaderHash = "d9de5dde9fb223e31c6f73cd1d5fe9ccdd29306d4d4d110bc54cb35d8ff8b07d"
 
     /// Test that the MToonShader.metal source file hash matches expected.
     /// This catches accidental shader modifications.
@@ -252,6 +252,7 @@ final class MToonShaderGPUTests: XCTestCase {
         "springBoneCollideSpheres",
         "springBoneCopyParentPositions",
         "springBoneDistance",
+        "springBoneEnforceTravelLimit",
         "springBoneKinematic",
         "springBonePredict",
         "springBoneReferenceRingChords",

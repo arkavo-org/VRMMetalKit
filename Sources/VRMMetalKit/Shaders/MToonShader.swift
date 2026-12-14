@@ -644,6 +644,11 @@ public struct MToonFunctionConstantKey: Hashable, Sendable {
     /// at fragment `texture(9)`. Dead-stripped when `false`.
     public var hasFinishMapTexture: Bool
 
+    /// When `true`, disables Apple TBDR cross-triangle 2×2 quad merging on
+    /// single-sample opaque pipelines so texture derivatives stay deterministic
+    /// on virtualized/simulator GPUs. Dead-stripped when `false`.
+    public var preserveTriangleQuadDerivatives: Bool
+
     public init(
         useMaterialFlags: Bool = false,
         hasBaseColorTexture: Bool = false,
@@ -661,7 +666,8 @@ public struct MToonFunctionConstantKey: Hashable, Sendable {
         debugVisualization: Bool = false,
         enableMaterialization: Bool = false,
         enableSurfaceExtensions: Bool = false,
-        hasFinishMapTexture: Bool = false
+        hasFinishMapTexture: Bool = false,
+        preserveTriangleQuadDerivatives: Bool = false
     ) {
         self.useMaterialFlags = useMaterialFlags
         self.hasBaseColorTexture = hasBaseColorTexture
@@ -680,6 +686,7 @@ public struct MToonFunctionConstantKey: Hashable, Sendable {
         self.enableMaterialization = enableMaterialization
         self.enableSurfaceExtensions = enableSurfaceExtensions
         self.hasFinishMapTexture = hasFinishMapTexture
+        self.preserveTriangleQuadDerivatives = preserveTriangleQuadDerivatives
     }
 
     /// The dynamic fallback key that preserves pre-specialization behavior.
@@ -706,6 +713,7 @@ public struct MToonFunctionConstantKey: Hashable, Sendable {
         self.enableMaterialization = false
         self.hasFinishMapTexture = material.hasFinishMapTexture != 0
         self.enableSurfaceExtensions = material.usesSurfaceExtensions
+        self.preserveTriangleQuadDerivatives = false
     }
 
     /// Builds the Metal function-constant payload for this key.
@@ -763,6 +771,9 @@ public struct MToonFunctionConstantKey: Hashable, Sendable {
         var hasFinishMapTexture = self.hasFinishMapTexture
         values.setConstantValue(&hasFinishMapTexture, type: .bool, index: 16)
 
+        var preserveTriangleQuadDerivatives = self.preserveTriangleQuadDerivatives
+        values.setConstantValue(&preserveTriangleQuadDerivatives, type: .bool, index: 17)
+
         return values
     }
 
@@ -772,7 +783,7 @@ public struct MToonFunctionConstantKey: Hashable, Sendable {
     /// shared cache uses for identity, so a field dropped here lets two
     /// distinct variants collide on one compiled pipeline.
     ///
-    /// Bit layout: [skinned:1][umf:1][bc:1][sm:1][ss:1][nm:1][mc:1][rm:1][em:1][oc:1][uv:1][rim:1][alpha:4][lights:2][debug:1][mat:1][ext:1][fin:1]
+    /// Bit layout: [skinned:1][umf:1][bc:1][sm:1][ss:1][nm:1][mc:1][rm:1][em:1][oc:1][uv:1][rim:1][alpha:4][lights:2][debug:1][mat:1][ext:1][fin:1][pqd:1]
     func sharedCacheKeyBits(isSkinned: Bool) -> UInt32 {
         var bits: UInt32 = isSkinned ? 1 : 0
         bits = (bits << 1) | (useMaterialFlags ? 1 : 0)
@@ -793,6 +804,7 @@ public struct MToonFunctionConstantKey: Hashable, Sendable {
         bits = (bits << 1) | (enableMaterialization ? 1 : 0)
         bits = (bits << 1) | (enableSurfaceExtensions ? 1 : 0)
         bits = (bits << 1) | (hasFinishMapTexture ? 1 : 0)
+        bits = (bits << 1) | (preserveTriangleQuadDerivatives ? 1 : 0)
         return bits
     }
 

@@ -659,6 +659,7 @@ final class SpringBoneEnhancedReferenceTests: XCTestCase {
             ]
             XCTAssertTrue(buffers.updateCollisionAux(aux))
             model.springBoneRevision &+= 1
+            system.captureReferenceTrace = true
 
             for _ in 0..<3 {
                 let cb = try XCTUnwrap(commandQueue.makeCommandBuffer())
@@ -666,6 +667,9 @@ final class SpringBoneEnhancedReferenceTests: XCTestCase {
                 cb.commit()
                 cb.waitUntilCompleted()
                 XCTAssertEqual(cb.status, .completed)
+                let trace = system.readReferenceStepTraceNow()
+                let positions = try XCTUnwrap(buffers.bonePosCurr).contents().bindMemory(to: SIMD3<Float>.self, capacity: 4)
+                XCTAssertEqual(trace.map(\.postProtectionTail), [positions[1], positions[3]])
             }
 
             let ptr = try XCTUnwrap(buffers.bonePosCurr).contents().bindMemory(to: SIMD3<Float>.self, capacity: 4)
@@ -804,6 +808,82 @@ final class SpringBoneEnhancedReferenceTests: XCTestCase {
 
     // MARK: - 4. Phase E: Body Tissue (Bust), Cosmetics, and Nested Accessories
 
+    func testChainExclusionPreservesRestPoseHairProtectionAndAuthoredOrder() throws {
+        for mode in [VRMSpringBoneIntegrationMode.pbd, .vrm1Reference, .vrm1Fixed60] {
+            for policy in [VRMSpringBoneCollisionPolicy.standard, .enhanced] {
+                let context = "\(mode) \(policy)"
+                let model = try VRMBuilder().setSkeleton(.defaultHumanoid).build()
+                model.device = device
+                let anchor = try makeSyntheticNode(
+                    index: model.nodes.count, name: "Anchor", translation: [0, 1, 0], parent: nil)
+                model.nodes.append(anchor)
+                var sb = VRMSpringBone()
+                sb.syntheticColliders = [
+                    VRMCollider(node: anchor.index, shape: .sphere(offset: [-0.025, -0.08, 0], radius: 0.05))
+                ]
+                sb.colliders = [
+                    VRMCollider(node: anchor.index, shape: .sphere(offset: [0.225, -0.08, 0], radius: 0.05)),
+                    VRMCollider(node: anchor.index, shape: .sphere(offset: [1, 0, 0], radius: 0.05))
+                ]
+                sb.colliderGroups = [VRMColliderGroup(colliders: [0]), VRMColliderGroup(colliders: [1])]
+
+                // The first two tips coincide inside the generated sphere. The third
+                // exercises an authored collision on another excluded chain.
+                for (i, name) in ["rightThigh", "Hair", "lowerAbdomen"].enumerated() {
+                    let root = try makeSyntheticNode(
+                        index: model.nodes.count, name: name, translation: [i == 2 ? 0.25 : 0, 0, 0], parent: anchor)
+                    let tip = try makeSyntheticNode(
+                        index: root.index + 1, name: name + "Tip", translation: [0, -0.08, 0], parent: root)
+                    model.nodes.append(contentsOf: [root, tip])
+                    var spring = VRMSpring(name: name)
+                    spring.joints = [VRMSpringJoint(node: root.index), VRMSpringJoint(node: tip.index)]
+                    spring.joints[0].hitRadius = 0.005
+                    if i == 2 { spring.colliderGroups = [1, 0] }
+                    sb.springs.append(spring)
+                }
+                for node in model.nodes where node.parent == nil { node.updateWorldTransform() }
+                model.springBone = sb
+                try model.initializeSpringBoneGPUSystem(device: device, syntheticColliders: .keep)
+                model.springBone?.springs[0].excludeSyntheticColliders = true
+                model.springBone?.springs[2].excludeSyntheticColliders = true
+
+                let system = try SpringBoneComputeSystem(device: device)
+                system.quality = .ultra
+                system.integrationMode = mode
+                system.collisionPolicy = policy
+                system.captureReferenceTrace = true
+                try system.populateSpringBoneData(model: model)
+                model.springBoneGlobalParams?.settlingFrames = 0
+                system.update(model: model, deltaTime: 1.0 / 60.0)
+                system.waitForPendingFrame()
+                system.writeBonesToNodes(model: model)
+
+                let chains = system.latestSolverSnapshot()
+                XCTAssertEqual(chains.map(\.chainName), sb.springs.map(\.name), context)
+                guard chains.count == 3 else { continue }
+                XCTAssertLessThan(chains[0].tipDisplacementFromRest, 1e-5, context)
+                XCTAssertLessThan(model.nodes[sb.springs[0].joints[0].node].rotation.angle, 1e-5, context)
+                XCTAssertGreaterThan(chains[2].tipDisplacementFromRest, 0.01, context)
+                if policy == .enhanced {
+                    XCTAssertGreaterThan(chains[1].tipDisplacementFromRest, 0.01, context)
+                } else {
+                    XCTAssertLessThan(chains[1].tipDisplacementFromRest, 1e-5, context)
+                }
+
+                guard mode.usesReferenceSolver else { continue }
+                let trace = system.latestReferenceStepTrace
+                XCTAssertEqual(trace, system.readReferenceStepTraceNow(), context)
+                XCTAssertEqual(trace.map(\.postProtectionTail), chains.map { $0.worldPositions[1] }, context)
+                guard trace.count == 3 else { continue }
+                XCTAssertEqual(trace[0].postProtectionTail, trace[0].finalTail, context)
+                XCTAssertEqual(trace[1].finalTail, trace[1].tailBeforeColliders, context)
+                XCTAssertEqual(trace[1].postProtectionTail != trace[1].finalTail, policy == .enhanced, context)
+                XCTAssertEqual(trace[2].tailsAfterEachCollider, [trace[2].tailBeforeColliders, trace[2].finalTail], context)
+                XCTAssertNotEqual(trace[2].finalTail, trace[2].tailBeforeColliders, context)
+            }
+        }
+    }
+
     func testBustBodyTissueExemptFromSyntheticCollidersInEnhancedReference() throws {
         func runBust(policy: VRMSpringBoneCollisionPolicy) throws -> SIMD3<Float> {
             let model = try VRMBuilder().setSkeleton(.defaultHumanoid).build()
@@ -864,7 +944,8 @@ final class SpringBoneEnhancedReferenceTests: XCTestCase {
     func testCosmeticAttachmentBindingsAndNestedAccessoryPreserveLengthInEnhancedReference() throws {
         func runCosmetic(
             binding: VRMCosmeticColliderBinding,
-            policy: VRMSpringBoneCollisionPolicy
+            policy: VRMSpringBoneCollisionPolicy,
+            excludeSyntheticColliders: Bool = false
         ) throws -> (tipPos: SIMD3<Float>, rootPos: SIMD3<Float>, obstacleCenter: SIMD3<Float>) {
             let model = try VRMBuilder().setSkeleton(.defaultHumanoid).build()
             model.device = device
@@ -893,6 +974,7 @@ final class SpringBoneEnhancedReferenceTests: XCTestCase {
             cJ0.gravityPower = 0.5
             cJ0.hitRadius = 0.01
             var cSpring = VRMSpring(name: "CosmeticPonytail")
+            cSpring.excludeSyntheticColliders = excludeSyntheticColliders
             cSpring.joints = [cJ0, VRMSpringJoint(node: 1)]
             var cSB = VRMSpringBone()
             cSB.springs = [cSpring]
@@ -941,6 +1023,8 @@ final class SpringBoneEnhancedReferenceTests: XCTestCase {
 
         let allEnh = try runCosmetic(binding: .allHostColliders, policy: .enhanced)
         let allStd = try runCosmetic(binding: .allHostColliders, policy: .standard)
+        let excluded = try runCosmetic(binding: .allHostColliders, policy: .enhanced, excludeSyntheticColliders: true)
+        XCTAssertEqual(excluded.tipPos, allStd.tipPos)
         let onlyEnh = try runCosmetic(binding: .cosmeticOnly, policy: .enhanced)
         let onlyStd = try runCosmetic(binding: .cosmeticOnly, policy: .standard)
 

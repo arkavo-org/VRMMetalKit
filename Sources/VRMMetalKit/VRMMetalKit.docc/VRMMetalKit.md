@@ -235,6 +235,11 @@ Use VRMMetalKit when you need a self-contained, Metal-native avatar runtime on m
 - ``VRMCollider``
 - ``VRMColliderGroup``
 - ``VRMColliderShape``
+- ``VRMSpringBoneIntegrationMode``
+- ``VRMSpringBoneCollisionPolicy``
+- ``VRMSpringBoneChainTravelLimit``
+- ``VRMSpringBoneChainSolverSnapshot``
+- ``VRMSpringBoneSolverTraceSample``
 - ``VRMRenderer/applySpringBoneForce(gravity:wind:duration:)``
 - <doc:SpringBonePhysics>
 

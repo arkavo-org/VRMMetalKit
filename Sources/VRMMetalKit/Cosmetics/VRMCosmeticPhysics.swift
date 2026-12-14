@@ -326,7 +326,7 @@ internal struct ComposedSpringBoneLayout {
                 }
                 mask |= syntheticGroupBit
                 mask |= foreignGroupBit
-                if (spring.name ?? "").lowercased().contains("bust") {
+                if !spring.allowsSyntheticColliders {
                     mask &= ~syntheticGroupBit
                 }
 
@@ -393,7 +393,7 @@ internal struct ComposedSpringBoneLayout {
                 }
 
                 var mask = ownMask | hostMaskForAttachment
-                if (spring.name ?? "").lowercased().contains("bust") {
+                if !spring.allowsSyntheticColliders {
                     mask &= ~syntheticGroupBit
                 }
 

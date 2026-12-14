@@ -195,8 +195,7 @@ enum SpringBoneSkirtRingDetector {
             if let mask = chainSyntheticEnabled, currentChainIndex < mask.count {
                 syntheticEnabled = mask[currentChainIndex]
             } else {
-                // Mirror SpringBoneComputeSystem's bust exclusion when called standalone.
-                syntheticEnabled = !(spring.name ?? "").lowercased().contains("bust")
+                syntheticEnabled = spring.allowsSyntheticColliders
             }
 
             let excludedByAncestor = descendsFrom(node: rootNode, in: excludedNodes)

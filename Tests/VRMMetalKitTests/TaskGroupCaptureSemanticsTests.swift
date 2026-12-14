@@ -39,13 +39,14 @@ final class TaskGroupCaptureSemanticsTests: XCTestCase {
     func testWeakSelfInTaskGroupSurvivesDeallocation() async {
         var item: WorkItem? = WorkItem(Array(0..<100))
         weak let weakItem = item
+        let (droppedStream, droppedContinuation) = AsyncStream<Void>.makeStream()
 
         let results = await withTaskGroup(of: Int?.self) { group -> [Int] in
             // Child task captures [weak item] — the fix pattern
             group.addTask { [weak item] in
-                // Yield to let the parent run first and drop the reference
-                await Task.yield()
-                await Task.yield()
+                // Wait deterministically until the parent has dropped its strong reference.
+                var iterator = droppedStream.makeAsyncIterator()
+                _ = await iterator.next()
                 guard let item else { return nil }
                 return item.payload.count
             }
@@ -55,6 +56,8 @@ final class TaskGroupCaptureSemanticsTests: XCTestCase {
             // With [weak self], the child task returns nil.
             item = nil
             XCTAssertNil(weakItem, "WorkItem should be deallocated after strong ref dropped")
+            droppedContinuation.yield()
+            droppedContinuation.finish()
 
             var collected: [Int] = []
             for await result in group {

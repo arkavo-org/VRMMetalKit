@@ -100,7 +100,7 @@ final class DebugVisualizationRegressionTests: XCTestCase {
         }
 
         let expected = renderer.specializedMToonPipelineState(
-            isSkinned: false, features: featureKey(on: renderer, material: mtoon, debug: true))
+            isSkinned: false, features: debugFeatureKey(on: renderer, material: mtoon))
         XCTAssertTrue(resolved === expected,
             "The A2C MASK draw must bind the debug-fragment PSO for its feature key.")
     }
@@ -132,43 +132,41 @@ final class DebugVisualizationRegressionTests: XCTestCase {
     func testProductionFragmentModeKeepsTheShadedPipeline() throws {
         let mtoon = MToonMaterialUniforms()
         let renderer = VRMRenderer(device: device, config: RendererConfig())
-        renderer.debugUVs = 11
-
-        guard let resolved = renderer.specializedMToonPipelineIfAvailable(
-            isSkinned: false, materialAlphaMode: .opaque, mtoonUniforms: mtoon
-        ) else {
-            throw XCTSkip("MToon specialization unavailable on this device")
+        func pipeline(for mode: Int32) -> MTLRenderPipelineState? {
+            renderer.debugUVs = mode
+            return renderer.specializedMToonPipelineIfAvailable(
+                isSkinned: false, materialAlphaMode: .opaque, mtoonUniforms: mtoon)
         }
 
-        let production = renderer.specializedMToonPipelineState(
-            isSkinned: false, features: featureKey(on: renderer, material: mtoon, debug: false))
-        let debug = renderer.specializedMToonPipelineState(
-            isSkinned: false, features: featureKey(on: renderer, material: mtoon, debug: true))
-
-        XCTAssertNotNil(production)
-        XCTAssertFalse(production === debug,
-            "Control: debugVisualization is folded into the cache key, so the two variants " +
-            "must be distinct objects — otherwise the assertions below prove nothing.")
-        XCTAssertTrue(resolved === production,
-            "Mode 11 must stay on the production fragment; the debug fragment has no case for it.")
-        XCTAssertFalse(resolved === debug,
-            "Mode 11 resolved to mtoon_fragment_debug, which renders the 'unknown mode' magenta.")
+        let debug = try XCTUnwrap(renderer.specializedMToonPipelineState(
+            isSkinned: false, features: debugFeatureKey(on: renderer, material: mtoon)))
+        // Mode 0 includes the device's production specializations. Exercise both
+        // derivative policies even when the test host only uses one by default.
+        for preserveQuads in [false, true] {
+            renderer.preserveSingleSampleQuadDerivatives = preserveQuads
+            let production = try XCTUnwrap(pipeline(for: 0))
+            XCTAssertFalse(production === debug, "Shaded and debug fragments must use distinct pipelines.")
+            for mode: Int32 in [11, 35] {
+                let resolved = try XCTUnwrap(pipeline(for: mode))
+                XCTAssertTrue(resolved === production,
+                    "Mode \(mode) must keep the shaded pipeline with preserveQuads=\(preserveQuads).")
+                XCTAssertFalse(resolved === debug, "The debug fragment has no case for mode \(mode).")
+            }
+        }
     }
 
-    /// The feature key `specializedMToonPipelineIfAvailable` builds internally,
-    /// so tests can resolve the exact PSO a draw should have bound.
-    private func featureKey(
+    private func debugFeatureKey(
         on renderer: VRMRenderer,
-        material: MToonMaterialUniforms,
-        debug: Bool
+        material: MToonMaterialUniforms
     ) -> MToonFunctionConstantKey {
         var features = MToonFunctionConstantKey(material: material)
+        features.enableMaterialization = renderer.config.enableMaterialization
         features.lightCount = MToonLightSpecialization.count(
             keyIntensity: renderer.uniforms.lightColor_packed.w,
             fillIntensity: renderer.uniforms.light1Color_packed.w,
             rimIntensity: renderer.uniforms.light2Color_packed.w
         )
-        features.debugVisualization = debug
+        features.debugVisualization = true
         return features
     }
 

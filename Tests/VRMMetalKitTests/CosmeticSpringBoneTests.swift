@@ -491,6 +491,7 @@ final class CosmeticSpringBoneTests: XCTestCase {
         try renderer.commitSpringBoneChanges(warmupNewChainSteps: 6)
 
         XCTAssertEqual(host.springBoneBuffers?.numBones, 3)
+        XCTAssertEqual(renderer.latestSpringBoneSolverSnapshot.count, 1)
         // Host synthetic colliders were synthesized and cached once from host-only skeleton
         XCTAssertNotNil(host.cachedHostSyntheticColliders)
 
@@ -498,6 +499,7 @@ final class CosmeticSpringBoneTests: XCTestCase {
         host.detach(handle)
         try renderer.commitSpringBoneChanges(warmupNewChainSteps: 0)
         XCTAssertNil(host.springBoneBuffers)
+        XCTAssertTrue(renderer.latestSpringBoneSolverSnapshot.isEmpty)
     }
 
     // MARK: - 8. PR Review Regression: Cache Refresh Before Dynamic Rebuild

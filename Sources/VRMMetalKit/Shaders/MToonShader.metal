@@ -105,6 +105,14 @@ constant bool fc_finishMapTexture [[function_constant(16)]];
 constant bool fc_hasFinishMapTexture = is_function_constant_defined(fc_finishMapTexture)
     ? fc_finishMapTexture : false;
 
+// Retains per-triangle 2x2 pixel-quad derivatives on single-sample opaque passes
+// when running on virtualized/simulator GPUs where Apple TBDR cross-triangle HSR
+// quad merging is non-deterministic across otherwise-identical passes.
+// Dead-stripped to zero cost when false.
+constant bool fc_preserveTriangleQuadDerivatives [[function_constant(17)]];
+constant bool fc_hasPreserveTriangleQuadDerivatives = is_function_constant_defined(fc_preserveTriangleQuadDerivatives)
+    ? fc_preserveTriangleQuadDerivatives : false;
+
 static inline uint mtoonEffectiveLightCount() {
     return fc_useMaterialFlags ? 3u : max(1u, min(fc_lightCount, 3u));
 }
@@ -1246,6 +1254,12 @@ fragment float4 mtoon_fragment_v2(VertexOut in [[stage_in]],
  // already rejects opposite-facing primitives before fragment shading. Avoiding redundant
  // runtime `discard_fragment()` here keeps specialized OPAQUE PSOs free of discard instructions
  // so Apple TBDR GPUs retain full Hardware Early-Z / Hidden Surface Removal (HSR).
+ // On virtualized/simulator single-sample targets, `fc_hasPreserveTriangleQuadDerivatives`
+ // retains a statically reachable (never-taken) discard so TBDR shades each triangle in
+ // its own 2x2 quad deterministically.
+ if (fc_hasPreserveTriangleQuadDerivatives && uniforms.viewportSize.x < 0.0f) {
+     discard_fragment();
+ }
  if (in.instanceId == 1u) {
      float3 outlineColor = float3(material.outlineColorR, material.outlineColorG, material.outlineColorB);
      if (material.outlineLightingMixFactor < 1.0) {

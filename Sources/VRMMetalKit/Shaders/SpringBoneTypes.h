@@ -88,6 +88,38 @@ struct CenterDeltaRecord {
     float4x4 delta;
 };
 
+static inline float4 springQuatMul(float4 a, float4 b) {
+    return float4(
+        a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+        a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+        a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
+        a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z
+    );
+}
+
+static inline float4 springQuatFromTo(float3 vFrom, float3 vTo) {
+    float r = dot(vFrom, vTo) + 1.0f;
+    float4 q;
+    if (r < 1e-6f) {
+        if (abs(vFrom.x) > abs(vFrom.z)) {
+            q = float4(-vFrom.y, vFrom.x, 0.0f, 0.0f);
+        } else {
+            q = float4(0.0f, -vFrom.z, vFrom.y, 0.0f);
+        }
+    } else {
+        float3 c = cross(vFrom, vTo);
+        q = float4(c.x, c.y, c.z, r);
+    }
+    float len = length(q);
+    return (len > 1e-7f) ? (q / len) : float4(0.0f, 0.0f, 0.0f, 1.0f);
+}
+
+struct TravelLimitChainDesc {
+    float4 rootParentRotation;
+    uint boneStart;
+    uint boneCount;
+};
+
 // VRMC_springBone 1.0 reference integration payload types.
 // Layouts must match the Swift *GPU mirrors in SpringBoneComputeSystem.swift.
 struct ReferenceStepParams {
@@ -129,7 +161,7 @@ struct ReferenceJointDesc {
     float angleLimit;             // offset 112
     uint traceHeaderIndex;        // offset 116
     uint traceTailOffset;         // offset 120
-    uint _pad0;                   // offset 124
+    float maxDisplacement;        // offset 124
     float4x4 initialLocalMatrix;  // offset 128 (64 bytes -> 192)
     float4x4 childRelativePrefix; // offset 192 (64 bytes -> 256)
 };                                // stride 256
