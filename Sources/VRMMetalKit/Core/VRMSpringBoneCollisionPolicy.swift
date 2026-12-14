@@ -34,6 +34,12 @@ import Foundation
 /// `VRMLoadingOptions(augmentSpringBoneColliders: false)` keep their load-time
 /// opt-out (no synthetic colliders are generated on demand) and log a one-time
 /// diagnostic warning when evaluated under ``enhanced``.
+///
+/// To keep hair and garment protection while excluding an internal deformation
+/// chain, set ``VRMSpring/excludeSyntheticColliders`` before renderer warmup.
+/// ```swift
+/// model.springBone?.springs[tissueIndex].excludeSyntheticColliders = true
+/// ```
 public enum VRMSpringBoneCollisionPolicy: String, Sendable, Equatable, Codable, CaseIterable {
     /// Uses the default collision policy for the active ``VRMSpringBoneIntegrationMode``:
     /// ``enhanced`` for ``VRMSpringBoneIntegrationMode/pbd`` and ``standard`` for

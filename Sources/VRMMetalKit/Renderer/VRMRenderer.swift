@@ -838,8 +838,8 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
     /// When `true` and ``springBoneIntegrationMode`` uses the reference solver
     /// (``VRMSpringBoneIntegrationMode/vrm1Reference`` or
     /// ``VRMSpringBoneIntegrationMode/vrm1Fixed60``), captures per-segment
-    /// length-projected tail positions before collision and after each collider
-    /// into ``latestSpringBoneReferenceTrace``.
+    /// tail positions before collision, after each authored collider, and after
+    /// all protection passes in ``latestSpringBoneReferenceTrace``.
     public var captureSpringBoneReferenceTrace: Bool = false
 
     /// Most recently captured per-segment reference step trace when

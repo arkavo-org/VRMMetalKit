@@ -131,6 +131,7 @@ final class SpringBoneReferenceState: @unchecked Sendable {
     struct SegmentMeta: Sendable {
         let chainIndex: Int
         let segmentIndex: Int
+        let tailBoneIndex: Int
         let colliderCount: Int
         let tailOffset: Int
     }
@@ -324,11 +325,19 @@ extension SpringBoneComputeSystem {
     /// has completed (`cb.waitUntilCompleted()` or `waitForPendingFrame()`).
     func readReferenceStepTraceNow() -> [VRMSpringBoneReferenceSegmentTrace] {
         let slot = referenceState.lastDispatchedFrameSlot % SpringBoneBuffers.maxBufferedFrames
+        let numBones = referenceState.baseJointDescs.count
+        let offset = slot * referenceState.outTailSnapshotStride
+        let bytes = numBones * MemoryLayout<SIMD3<Float>>.stride
+        guard let snapshot = referenceState.outTailSnapshotBuffer, numBones > 0,
+              offset + 4 * bytes <= snapshot.length else { return [] }
+        let worldCurr = snapshot.contents().advanced(by: offset + 3 * bytes)
+            .bindMemory(to: SIMD3<Float>.self, capacity: numBones)
         return Self.decodeReferenceTrace(
             headersBuffer: referenceState.traceHeadersBuffer,
             headersOffset: slot * referenceState.traceHeadersStride,
             tailsBuffer: referenceState.traceTailsBuffer,
             tailsOffset: slot * referenceState.traceTailsStride,
+            worldPositions: UnsafeBufferPointer(start: worldCurr, count: numBones),
             segmentMeta: referenceState.segmentMeta,
             totalTailEntries: referenceState.totalTraceTailEntries
         )
@@ -737,6 +746,7 @@ extension SpringBoneComputeSystem {
                     segmentMeta.append(SpringBoneReferenceState.SegmentMeta(
                         chainIndex: chainIdx,
                         segmentIndex: j,
+                        tailBoneIndex: boneCursor + 1,
                         colliderCount: colliderCount,
                         tailOffset: traceTailCursor
                     ))
@@ -1982,6 +1992,7 @@ extension SpringBoneComputeSystem {
                 headersOffset: traceHeadersOffset,
                 tailsBuffer: traceTails,
                 tailsOffset: traceTailsOffset,
+                worldPositions: UnsafeBufferPointer(start: worldCurrPtr, count: numBones),
                 segmentMeta: segmentMeta,
                 totalTailEntries: totalTailEntries
             )
@@ -2045,6 +2056,7 @@ extension SpringBoneComputeSystem {
         headersOffset: Int,
         tailsBuffer: MTLBuffer?,
         tailsOffset: Int,
+        worldPositions: UnsafeBufferPointer<SIMD3<Float>>,
         segmentMeta: [SpringBoneReferenceState.SegmentMeta],
         totalTailEntries: Int
     ) -> [VRMSpringBoneReferenceSegmentTrace] {
@@ -2074,7 +2086,9 @@ extension SpringBoneComputeSystem {
             let hdr = headerPtr[i]
             let base = Int(hdr.tailOffset)
             let count = Int(hdr.colliderCount)
-            guard base >= 0, base + count < totalTailEntries else { continue }
+            guard base == meta.tailOffset, count == meta.colliderCount,
+                  base + count < totalTailEntries,
+                  worldPositions.indices.contains(meta.tailBoneIndex) else { continue }
             let before = tailPtr[base]
             var after: [SIMD3<Float>] = []
             after.reserveCapacity(count)
@@ -2089,7 +2103,8 @@ extension SpringBoneComputeSystem {
                 boneLength: hdr.boneLength,
                 tailBeforeColliders: before,
                 tailsAfterEachCollider: after,
-                finalTail: finalTail
+                finalTail: finalTail,
+                postProtectionTail: worldPositions[meta.tailBoneIndex]
             ))
         }
         return result

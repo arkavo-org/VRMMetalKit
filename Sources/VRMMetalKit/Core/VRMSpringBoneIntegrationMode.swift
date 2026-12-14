@@ -64,6 +64,7 @@ public enum VRMSpringBoneIntegrationMode: String, Sendable, Equatable, Codable, 
 
 /// Per-chain travel limit enforced on the final SpringBone pose after collision
 /// resolution and length projection across all ``VRMSpringBoneIntegrationMode`` modes.
+/// Reference modes also apply the limit during collision resolution.
 ///
 /// Both angular (cone half-angle around each segment's bind direction) and linear
 /// (chordal tail displacement on the bone sphere relative to the segment's bind-pose
@@ -76,7 +77,8 @@ public struct VRMSpringBoneChainTravelLimit: Sendable, Equatable, Hashable, Coda
 
     /// Maximum chordal displacement in metres from each segment's bind-pose tail
     /// target on its bone sphere. Converted per segment into the length-preserving
-    /// cone half-angle `2 * asin(clamp(d / (2 * L), 0, 1))`.
+    /// cone half-angle `2 * asin(clamp(d / (2 * L), 0, 1))`. PBD uses the bind
+    /// length for `L`. Reference modes use the live, scaled projection radius.
     /// Non-positive or `nil` values leave linear travel unconstrained.
     public var maxDisplacementMeters: Float?
 
@@ -281,8 +283,12 @@ public struct VRMSpringBoneReferenceSegmentTrace: Sendable, Equatable {
     /// Length-projected world-space tail position after each collider assigned
     /// to this chain, in exact authored evaluation order.
     public var tailsAfterEachCollider: [SIMD3<Float>]
-    /// Final length-projected world-space tail position after all colliders.
+    /// World-space tail after the last authored collider, or ``tailBeforeColliders``
+    /// when the chain has no authored colliders.
     public var finalTail: SIMD3<Float>
+    /// World-space solver output after enhanced contacts, ring corrections and
+    /// travel limits. Compare with ``finalTail`` to measure their net correction.
+    public var postProtectionTail: SIMD3<Float>
 
     public init(
         chainIndex: Int,
@@ -291,7 +297,8 @@ public struct VRMSpringBoneReferenceSegmentTrace: Sendable, Equatable {
         boneLength: Float,
         tailBeforeColliders: SIMD3<Float>,
         tailsAfterEachCollider: [SIMD3<Float>],
-        finalTail: SIMD3<Float>
+        finalTail: SIMD3<Float>,
+        postProtectionTail: SIMD3<Float>? = nil
     ) {
         self.chainIndex = chainIndex
         self.segmentIndex = segmentIndex
@@ -300,5 +307,6 @@ public struct VRMSpringBoneReferenceSegmentTrace: Sendable, Equatable {
         self.tailBeforeColliders = tailBeforeColliders
         self.tailsAfterEachCollider = tailsAfterEachCollider
         self.finalTail = finalTail
+        self.postProtectionTail = postProtectionTail ?? finalTail
     }
 }

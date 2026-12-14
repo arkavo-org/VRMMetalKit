@@ -1039,8 +1039,18 @@ public struct VRMSpring: Sendable {
     public var joints: [VRMSpringJoint] = []
     /// Indices into ``VRMSpringBone/colliderGroups`` evaluated against this chain.
     public var colliderGroups: [Int] = []
+    /// Skip generated body colliders for this chain while preserving its authored
+    /// collider groups and their order. Set before loading the model into the
+    /// renderer to apply the exclusion during warmup. This is a runtime setting
+    /// and is not serialized into `VRMC_springBone`.
+    public var excludeSyntheticColliders: Bool = false
     /// Optional node whose transform serves as the inertia-compensation reference (typically the hips).
     public var center: Int?
+
+    /// Preserve the default exclusion for legacy bust chains.
+    var allowsSyntheticColliders: Bool {
+        !excludeSyntheticColliders && !(name ?? "").lowercased().contains("bust")
+    }
 
     /// Creates a spring chain.
     public init(name: String? = nil) {
