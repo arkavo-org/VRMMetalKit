@@ -556,6 +556,26 @@ final class SpringBoneHandSkirtCollisionTests: XCTestCase {
         // Stitched edge (chain 0 bone 1 <-> chain 1 bone 3) MUST link.
         XCTAssertTrue(result.aux[3].ringLeft == 1 || result.aux[3].ringRight == 1,
                       "Stitched cape seam (chain 0 <-> chain 1) must be linked")
+        XCTAssertTrue(result.garmentMasks.isEmpty, "Upper-body sheets must not receive thigh protection")
+
+        // Reuse the stitched panels at the hips. A hip-weighted waistband is
+        // connected to the panels, while the bare skin shares only the stream.
+        humanoid.humanBones[.upperChest] = nil
+        humanoid.humanBones[.hips] = VRMHumanoid.VRMHumanBone(node: 0)
+        skin.joints.append(upperChest)
+        skin.inverseBindMatrices.append(simd_inverse(upperChest.worldMatrix))
+        var hipVertex = verts[0]
+        hipVertex.joints = SIMD4(4, 0, 0, 0)
+        let waist = UInt16(verts.count)
+        verts += [hipVertex, hipVertex, hipVertex, hipVertex]
+        indices += [0, 1, waist, waist + 1, waist + 2, waist + 3]
+        prim.uploadVertices(verts, device: device)
+        prim.uploadIndices(indices, device: device)
+        let skirt = SpringBoneSkirtRingDetector.buildCollisionAux(model: model, hasSyntheticColliders: true)
+        let mask = try XCTUnwrap(skirt.garmentMasks.values.first)
+        XCTAssertEqual(Array(mask.suffix(4)), [1, 0, 0, 0])
+        let disabled = SpringBoneSkirtRingDetector.buildCollisionAux(model: model, hasSyntheticColliders: false)
+        XCTAssertTrue(disabled.garmentMasks.isEmpty)
     }
 
     func testMeshFitHandlesOver128BustSpringsWithoutOverflow() throws {

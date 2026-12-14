@@ -184,7 +184,7 @@ extension VRMRenderer {
         }
 
         let renderSpecs = makeWarmupRenderSpecs(library: library, config: config)
-        let computeFunctions = makeWarmupComputeFunctionNames(config: config)
+        let computeFunctions = warmupComputeFunctionNames
 
         await withTaskGroup(of: Void.self) { group in
             for spec in renderSpecs {
@@ -212,18 +212,13 @@ extension VRMRenderer {
         let descriptor: MTLRenderPipelineDescriptor
     }
 
-    private static func makeWarmupComputeFunctionNames(config: RendererConfig) -> [String] {
-        var names = [
-            "morph_accumulate_positions",
-            "morph_accumulate_positions_block_sparse",
-            "springBoneReferenceStep",
-            "springBoneReferenceRingChords",
-        ]
-        if config.enableComputePreSkinning {
-            names.append("skinned_deform_stream")
-        }
-        return names
-    }
+    private static let warmupComputeFunctionNames = [
+        "morph_accumulate_positions",
+        "morph_accumulate_positions_block_sparse",
+        "springBoneReferenceStep",
+        "springBoneReferenceRingChords",
+        "skinned_deform_stream",
+    ]
 
     private static func makeWarmupRenderSpecs(
         library: MTLLibrary,
@@ -982,12 +977,10 @@ extension VRMRenderer {
                 vrmLog("[SKINNED PSO] Created skinned depth-prepass pipeline successfully")
             }
 
-            if config.enableComputePreSkinning {
-                skinnedDeformPipelineState = try? VRMPipelineCache.shared.getComputePipelineState(
-                    device: device,
-                    functionName: "skinned_deform_stream"
-                )
-            }
+            skinnedDeformPipelineState = try? VRMPipelineCache.shared.getComputePipelineState(
+                device: device,
+                functionName: "skinned_deform_stream"
+            )
         } catch {
             vrmLogError(
                 "[VRMRenderer] Skinned MToon pipeline setup failed — skinned meshes will not draw. " +

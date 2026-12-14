@@ -72,6 +72,29 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
     let referenceState = SpringBoneReferenceState()
 
     private var ringChainComponents: [[Int]] = []
+    private(set) var garmentMasks: [VRMRenderer.PreSkinStreamKey: MTLBuffer] = [:]
+    private var garmentThighs: [VRMCollider] = []
+
+    /// Use the same generated thighs as the solver, including the load-time opt-out.
+    func garmentContacts(model: VRMModel) -> [SIMD4<Float>] {
+        guard !garmentMasks.isEmpty, let rig = model.humanoid,
+              let hip = rig.getBoneNode(.hips).flatMap({ model.nodes[safe: $0] }),
+              let head = rig.getBoneNode(.head).flatMap({ model.nodes[safe: $0] }) else { return [] }
+        let down = simd_normalize(hip.worldPosition - head.worldPosition)
+        var contacts: [SIMD4<Float>] = []
+        for thigh in garmentThighs {
+            guard let c = SpringBoneContactColliderSet.worldCapsule(thigh, model: model) else { continue }
+            // Ease in between 26° and 50° of flexion relative to the torso.
+            // Hanging fabric retains the original vertex-stage path at rest.
+            let cosine = simd_dot(down, simd_normalize(c.p1 - c.p0))
+            guard cosine < 0.90 else { continue }
+            let weight = simd_clamp((0.90 - cosine) / 0.25, 0, 1)
+            contacts.append(SIMD4(c.p0, c.radius * weight))
+            contacts.append(SIMD4(c.p1, 0))
+        }
+        return contacts
+    }
+
     /// Reserved collider-group index for cross-avatar FOREIGN colliders (design
     /// §7). Distinct from the synthetic group so foreign colliders stay OUT of
     /// the synthetic group's swept-CCD scoping (foreign contact is discrete).
@@ -79,6 +102,7 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
     /// model has too many authored collider groups to safely reserve the slot
     /// (see the aliasing guard in `populateSpringBoneData`).
     private var foreignColliderGroupIndex: UInt32 = 0xFFFFFFFF
+    var hasForeignColliderGroup: Bool { foreignColliderGroupIndex != 0xFFFFFFFF }
     enum IgnoredCrowdReason: Hashable {
         case standardPolicy
         case noReservedGroup
@@ -92,6 +116,7 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
     /// replace-or-clear contract is total over frames: every frame either
     /// replaces (non-empty) or clears (empty). Never accumulates (design §4.1).
     var pendingForeignSnapshot: ForeignColliderSnapshot = ForeignColliderSnapshot()
+    private(set) var peerArmContacts: [PeerArmContact] = []
     /// This frame's EXTERNAL colliders (rigid-body props, external physics), set by
     /// `setExternalColliders`. An independent second foreign source: unioned with
     /// `pendingForeignSnapshot` at upload so an avatar can feel both
@@ -369,7 +394,8 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
     /// snapshot to clear (a departed partner leaves no ghost). Clamps to the
     /// per-source capacity and logs any drop — never silently truncates
     /// (design §4.1, §6).
-    func setForeignColliders(_ snapshot: ForeignColliderSnapshot) {
+    func setForeignColliders(_ snapshot: ForeignColliderSnapshot, arms: [PeerArmContact] = []) {
+        peerArmContacts = arms
         pendingForeignSnapshot = snapshot
     }
 
@@ -383,7 +409,7 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
     }
     private var ignoredCrowdReason: IgnoredCrowdReason? {
         if effectiveCollisionPolicy == .standard { return .standardPolicy }
-        return foreignColliderGroupIndex == 0xFFFFFFFF ? .noReservedGroup : nil
+        return hasForeignColliderGroup ? nil : .noReservedGroup
     }
 
     private func warnIfCrowdIgnored() {
@@ -968,14 +994,14 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
     private var cachedContactLocalColliders: [VRMCollider] = []
 
     /// Pure world-space snapshot of this avatar's skeleton-derived body contact
-    /// set (torso + upper arms + head + thigh capsules, plus up to 8 authored
+    /// set (torso + arms + hands + head + thigh capsules, plus up to 8 authored
     /// body colliders). Reuses the world-transform idiom of
     /// `appendSyntheticColliders` but mutates NOTHING — it does not read or write
     /// the interpolation mirror, so the coordinator can call it before this
     /// system's integrate without perturbing the subsequent frame (design §2.2).
     /// `groupMask` is left 0 (untagged); the receiving sink assigns the foreign
     /// group bit.
-    func contactColliderSnapshot(model: VRMModel) -> ForeignColliderSnapshot {
+    func contactColliderSnapshot(model: VRMModel, arms: [PeerArmContact] = []) -> ForeignColliderSnapshot {
         let modelID = ObjectIdentifier(model)
         let hierarchyRev = VRMNode.parentHierarchyRevision.load(ordering: .relaxed)
         if cachedContactModelID != modelID
@@ -989,24 +1015,50 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
         var spheres: [SphereCollider] = []
         var capsules: [CapsuleCollider] = []
         spheres.reserveCapacity(cachedContactLocalColliders.count)
-        capsules.reserveCapacity(cachedContactLocalColliders.count)
+        capsules.reserveCapacity(cachedContactLocalColliders.count + SpringBoneContactColliderSet.arms.count)
+
+        // Authored shapes can be anchored to any finger. The nearest
+        // corrected ancestor determines whether the elbow swing applies.
+        func correction(for node: VRMNode) -> (pose: PeerArmContact, joint: Int)? {
+            guard !arms.isEmpty else { return nil }
+            var ancestor: VRMNode? = node
+            while let joint = ancestor {
+                if let pose = arms.first(where: { $0.lower == joint.index || $0.upper == joint.index }) {
+                    return (pose, joint.index)
+                }
+                ancestor = joint.parent
+            }
+            return nil
+        }
+        func append(_ capsule: CapsuleCollider, at node: VRMNode) {
+            var c = capsule
+            if let (pose, joint) = correction(for: node) {
+                c.p0 = pose.transform(c.p0, node: joint)
+                c.p1 = pose.transform(c.p1, node: joint)
+            }
+            capsules.append(c)
+        }
         for collider in cachedContactLocalColliders {
             guard let node = model.nodes[safe: collider.node] else { continue }
-            let wm = node.worldMatrix
-            let rot = simd_float3x3(
-                SIMD3<Float>(wm[0][0], wm[0][1], wm[0][2]),
-                SIMD3<Float>(wm[1][0], wm[1][1], wm[1][2]),
-                SIMD3<Float>(wm[2][0], wm[2][1], wm[2][2]))
             switch collider.shape {
             case .sphere(let offset, let radius):
-                spheres.append(SphereCollider(center: node.worldPosition + rot * offset,
-                                              radius: radius, groupMask: 0))
+                var center = node.worldPosition + SpringBoneBoneGeometry.upperLeft3x3(node.worldMatrix) * offset
+                if let (pose, joint) = correction(for: node) {
+                    center = pose.transform(center, node: joint)
+                }
+                spheres.append(SphereCollider(center: center, radius: radius, groupMask: 0))
             case .capsule:
                 if let c = SpringBoneContactColliderSet.worldCapsule(collider, model: model) {
-                    capsules.append(c)
+                    append(c, at: node)
                 }
             default:
                 continue
+            }
+        }
+        for arm in SpringBoneContactColliderSet.arms {
+            if let palm = SpringBoneContactColliderSet.handCapsule(arm, model: model),
+               let wrist = model.humanoid?.getBoneNode(arm.hand).flatMap({ model.nodes[safe: $0] }) {
+                append(palm, at: wrist)
             }
         }
         return ForeignColliderSnapshot(spheres: spheres, capsules: capsules)
@@ -1084,6 +1136,9 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
         snapshotLock.unlock()
 
         solverGeometry = SpringBoneSolverGeometry()
+        peerArmContacts.removeAll()
+        garmentMasks.removeAll()
+        garmentThighs.removeAll()
         activeLayout = nil
         committedLayout = nil
         chainRanges = []
@@ -1295,6 +1350,7 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
             warnedAugmentationOptOut = false
             warnedCrowdReasons.removeAll()
             previousCollisionPolicyForSleep = nil
+            peerArmContacts = []
             pendingForeignSnapshot = ForeignColliderSnapshot()
             pendingExternalColliders = ForeignColliderSnapshot()
             previousForeignForSleep = ForeignColliderSnapshot()
@@ -1339,6 +1395,16 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
         let auxUploaded = buffers.updateCollisionAux(combinedAux)
         let hasRingNeighbors = auxUploaded && ringDetection.hasRingNeighbors
         ringChainComponents = hasRingNeighbors ? ringDetection.ringChainComponents : []
+        let thighs = [VRMHumanoidBone.leftUpperLeg, .rightUpperLeg].compactMap { model.humanoid?.getBoneNode($0) }
+        garmentThighs = thighs.compactMap { node in
+            model.springBone?.syntheticColliders.first {
+                if case .capsule = $0.shape { return $0.node == node }
+                return false
+            }
+        }
+        garmentMasks = garmentThighs.isEmpty ? [:] : ringDetection.garmentMasks.compactMapValues {
+            device.makeBuffer(bytes: $0, length: $0.count, options: .storageModeShared)
+        }
         cachedModelScale = calculateModelScaleFromRestLengths()
         var restoredAsleep = [Bool](repeating: false, count: chainRanges.count)
         var restoredCounters = [Int](repeating: 0, count: chainRanges.count)

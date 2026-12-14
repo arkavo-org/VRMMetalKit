@@ -66,6 +66,8 @@ Update all characters' poses and body responses, then call `group.exchange()` on
 
 All integration modes accept neighbor spheres and capsules with `.enhanced`. Only generated colliders on the wearer use swept collision. Neighbor contacts are discrete, so changing nearest partners cannot sweep an old partner across the scene. The reference modes sample one neighbor snapshot per presentation frame, including when multiple fixed ticks are due. `.standard` ignores the group. External props also use discrete contact. Body-level spacing remains the host’s responsibility.
 
+Neighbor contact includes the forearms and hands. Hand capsules follow the current finger pose. During a close pass, enhanced protection can rotate a hanging arm forward to clear a nearby avatar, including a fitted sleeve with no cloth springs. The solver limits the rotation if it would push the hand into a neighboring torso. The same correction applies to authored finger colliders, skinned meshes and rigid objects held in the hand. The renderer restores the animation pose after encoding each pass. The response follows each neighbor's firmness and clears on the next exchange after separation.
+
 Set `excludeSyntheticColliders` on internal springs before warmup to retain authored collisions and skip generated and foreign bodies. VRMAuthorKit exports with `extras.adultMotion.chains` do this automatically when the spring name, first joint pair and tissue region agree. Motion from the animated parent still drives the spring. Hair and garment chains retain protection.
 
 An excluded spring, including a legacy spring whose name contains `bust`, uses only its listed local collider groups. An empty list contributes no authored contacts. For a cosmetic, ``VRMCosmeticColliderBinding`` independently selects authored host contacts. Use ``VRMCosmeticColliderBinding/cosmeticOnly`` to omit those as well.
@@ -99,6 +101,8 @@ let model = try await VRMModel.load(from: url, device: device, options: options)
 ### Contact scope
 
 Only the wearer’s generated sphere and capsule colliders use continuous collision detection. Authored colliders retain discrete projection. Enhanced garment contact can also test spans between adjacent joints and chords between neighboring skirt chains. When protection makes no correction, it leaves the reference trajectory and velocity history unchanged.
+
+During thigh flexion, enhanced protection also checks skinned vertices on connected lower-body panels and their waistband against generated thigh capsules. The renderer runs compute skinning on affected streams even when general compute skinning is disabled. This correction affects rendered positions only. Hanging skirts and `.standard` playback retain their original skinning path.
 
 ### Known limitation
 

@@ -83,16 +83,16 @@ final class CrowdAuthoredColliderTests: XCTestCase {
             humanoidNodes: SpringBoneContactColliderSet.humanoidNodeIndices(humanoid),
             cap: SpringBoneContactColliderSet.maxAuthoredContactColliders)
 
-        // Skeleton (up to 5) + the authored body colliders.
-        XCTAssertGreaterThanOrEqual(set.count, expectedAuthored.count,
-            "contact set includes the authored body colliders")
+        let skeleton = SpringBoneContactColliderSet.synthesize(model: model, includeAuthored: false)
+        XCTAssertEqual(set.count, skeleton.count + expectedAuthored.count)
         // Each authored body collider's anchor node appears in the set.
         for authored in expectedAuthored {
             XCTAssertTrue(set.contains { $0.node == authored.node },
                 "authored body collider on node \(authored.node) is folded into the contact set")
         }
         // Bounded and clean: no containment/plane shapes ever reach the contact set.
-        XCTAssertLessThanOrEqual(set.count, 7 + SpringBoneContactColliderSet.maxAuthoredContactColliders)
+        // Eight fixed skeleton capsules and a skull sphere. The two hands are dynamic.
+        XCTAssertLessThanOrEqual(set.count, 9 + SpringBoneContactColliderSet.maxAuthoredContactColliders)
         for c in set {
             switch c.shape {
             case .insideSphere, .insideCapsule, .plane:

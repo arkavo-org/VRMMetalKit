@@ -18,7 +18,7 @@ import Foundation
 import simd
 
 /// Skeleton-derived body contact set for cross-avatar collision (design §5):
-/// the huggable surfaces a partner's spring bones yield to — torso, upper arms,
+/// the huggable surfaces a partner's spring bones yield to — torso, arms, hands,
 /// head, and thigh capsules, plus up to 8 authored body colliders (subsystem 3).
 /// A *second caller* of the shared bone->capsule geometry
 /// (`SpringBoneBoneGeometry`), independent of the #309 augmentor's trigger and
@@ -52,9 +52,14 @@ enum SpringBoneContactColliderSet {
     /// authored colliders win when capped.
     static let maxAuthoredContactColliders: Int = 8
 
-    /// Builds the contact set. `includeAuthored` (default true) folds in the
-    /// avatar's own authored body colliders (subsystem 3); pass false for the
-    /// pure skeleton-derived set (torso + arms + head).
+    typealias Arm = (upper: VRMHumanoidBone, lower: VRMHumanoidBone, hand: VRMHumanoidBone, finger: VRMHumanoidBone)
+    static let arms: [Arm] = [
+        (.leftUpperArm, .leftLowerArm, .leftHand, .leftMiddleDistal),
+        (.rightUpperArm, .rightLowerArm, .rightHand, .rightMiddleDistal)
+    ]
+
+    /// Builds the cacheable part of the contact set. Hand endpoints span
+    /// independently animated joints and are evaluated at snapshot time.
     static func synthesize(model: VRMModel, includeAuthored: Bool = true) -> [VRMCollider] {
         guard let humanoid = model.humanoid else { return [] }
         let ratios = SpringBoneColliderAugmentor.Ratios()
@@ -96,6 +101,14 @@ enum SpringBoneContactColliderSet {
             out.append(skull)
         }
 
+        for arm in arms {
+            if let forearm = SpringBoneBoneGeometry.limbCapsule(
+                fromBone: arm.lower, toBone: arm.hand, radiusFraction: 0.20,
+                humanoid: humanoid, model: model) {
+                out.append(forearm)
+            }
+        }
+
         // Subsystem 3: fold in the avatar's own AUTHORED body colliders for
         // precision around custom clothing/proportions the standard capsules
         // miss. Appended AFTER the skeleton set so, if ever clamped, the reliable
@@ -107,6 +120,20 @@ enum SpringBoneContactColliderSet {
                 cap: maxAuthoredContactColliders))
         }
         return out
+    }
+
+    /// A fist and an open hand have different reach. Rigs without fingers
+    /// use the live forearm axis, independent of the initial wrist pose.
+    static func handCapsule(_ arm: Arm, model: VRMModel) -> CapsuleCollider? {
+        guard let rig = model.humanoid,
+              let elbow = rig.getBoneNode(arm.lower).flatMap({ model.nodes[safe: $0] }),
+              let wrist = rig.getBoneNode(arm.hand).flatMap({ model.nodes[safe: $0] }) else { return nil }
+        let forearm = wrist.worldPosition - elbow.worldPosition
+        let length = simd_length(forearm)
+        guard length > 1e-4 else { return nil }
+        let tip = rig.getBoneNode(arm.finger).flatMap { model.nodes[safe: $0]?.worldPosition }
+            ?? wrist.worldPosition + forearm * 0.58
+        return CapsuleCollider(p0: wrist.worldPosition, p1: tip, radius: length * 0.17, groupMask: 0)
     }
 
     /// The avatar's torso capsule: spine -> (upperChest ?? chest ?? neck), a
