@@ -570,15 +570,13 @@ final class SpringBoneReferenceIntegrationTests: XCTestCase {
         }
     }
 
-    /// Finding 2: Ignored PBD-only inputs (wind, externalVelocity, foreign/external colliders)
-    /// emit one-time warnings in `.vrm1Reference` mode, while runtime sphere radius overrides apply.
+    /// Standard reference playback warns about ignored inputs and applies sphere radius overrides.
     func testReferenceModeWarnsOnIgnoredInputsAndAppliesSphereRadiusOverride() throws {
         let rig = try makeCalibrationRig(gravityPower: 0.0, useCenter: true, includeColliders: true)
         let system = try SpringBoneComputeSystem(device: device)
         system.integrationMode = .vrm1Reference
         try system.populateSpringBoneData(model: rig.model)
 
-        // Feed PBD-only inputs.
         rig.model.springBoneGlobalParams?.windAmplitude = 2.0
         rig.model.springBoneGlobalParams?.externalVelocity = SIMD3<Float>(1.0, 0, 0)
         system.setForeignColliders(ForeignColliderSnapshot(
@@ -589,11 +587,8 @@ final class SpringBoneReferenceIntegrationTests: XCTestCase {
         system.update(model: rig.model, deltaTime: 1.0 / 60.0, commandBuffer: nil)
         system.waitForPendingFrame()
 
-        XCTAssertEqual(
-            system.referenceState.warnedIgnoredInputs,
-            [.wind, .externalVelocity, .foreignColliders, .externalColliders],
-            "All four PBD-only inputs must record a one-time diagnostic warning in .vrm1Reference mode"
-        )
+        XCTAssertEqual(system.referenceState.warnedIgnoredInputs, [.wind, .externalVelocity, .externalColliders])
+        XCTAssertEqual(system.warnedCrowdReasons, [.standardPolicy])
 
         // Verify runtime sphere collider radius override takes effect in .vrm1Reference mode.
         let baseRig = try makeCalibrationRig(gravityPower: 0.0, useCenter: false, includeColliders: true)

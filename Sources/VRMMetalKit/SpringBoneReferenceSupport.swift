@@ -106,7 +106,6 @@ final class SpringBoneReferenceState: @unchecked Sendable {
     enum IgnoredInputKind: String, Hashable, Sendable {
         case wind
         case externalVelocity
-        case foreignColliders
         case externalColliders
     }
 
@@ -1521,14 +1520,6 @@ extension SpringBoneComputeSystem {
             vrmLogPhysics(
                 "⚠️ [SpringBone] characterVelocity / externalVelocity is ignored in .vrm1Reference mode " +
                 "(use a VRMC_springBone center node or world-space root motion instead)."
-            )
-        }
-        if effectiveCollisionPolicy == .standard,
-           (!pendingForeignSnapshot.spheres.isEmpty || !pendingForeignSnapshot.capsules.isEmpty),
-           referenceState.warnedIgnoredInputs.insert(.foreignColliders).inserted {
-            vrmLogPhysics(
-                "⚠️ [SpringBone] Cross-avatar colliders are ignored with standard reference collisions " +
-                "(only authored VRMC_springBone colliders are evaluated)."
             )
         }
         if (!pendingExternalColliders.spheres.isEmpty || !pendingExternalColliders.capsules.isEmpty),

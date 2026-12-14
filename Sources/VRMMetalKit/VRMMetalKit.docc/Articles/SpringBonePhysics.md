@@ -55,6 +55,10 @@ All integration modes accept neighbor spheres and capsules with `.enhanced`. Onl
 
 Set `excludeSyntheticColliders` on internal springs before warmup to retain authored collisions and skip generated and foreign bodies. VRMAuthorKit exports with `extras.adultMotion.chains` do this automatically when the spring name, first joint pair and tissue region agree. Motion from the animated parent still drives the spring. Hair and garment chains retain protection.
 
+An excluded spring, including a legacy spring whose name contains `bust`, uses only its listed local collider groups. An empty list means no local contacts in either solver. This disables PBD's usual fallback to all local groups. For a cosmetic, ``VRMCosmeticColliderBinding`` independently selects authored host contacts. Use ``VRMCosmeticColliderBinding/cosmeticOnly`` to omit those as well.
+
+When a nonempty crowd snapshot cannot be applied, the solver logs one warning per reason per model. Standard collision policy disables crowd contact. Enhanced contact requires a free group slot, which layouts with 30 or more authored groups cannot reserve.
+
 ## Procedural collider augmentation (#309)
 
 VRM files rarely include colliders for every body part that animated geometry can reach, which leads to hair sinking into the forehead, skirt panels clipping through thighs, or sleeves passing through arms. To close the most common gaps, the loader can synthesize additional colliders at load time from bone positions and a stored head-radius estimate.
