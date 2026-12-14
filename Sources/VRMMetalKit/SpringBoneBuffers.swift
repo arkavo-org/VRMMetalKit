@@ -125,6 +125,7 @@ public final class SpringBoneBuffers: @unchecked Sendable {
 /// Ring neighbors and segment-contact metadata for each joint.
 struct SpringBoneCollisionAux: Sendable, Equatable {
     static let segmentContact: UInt32 = 1 << 1
+    static let headAttached: UInt32 = 1 << 2
 
     /// Left adjacent skirt ring neighbor bone index, or `0xFFFFFFFF` if none.
     var ringLeft: UInt32
@@ -133,7 +134,7 @@ struct SpringBoneCollisionAux: Sendable, Equatable {
     /// Effective bone collision radius against synthetic colliders (inherits
     /// parent `hitRadius` when a VRM 1.0 terminal cloth joint omits `hitRadius`).
     var syntheticRadius: Float
-    /// Bitflags (bit 0 = skirt ring chord, bit 1 = spring span contact).
+    /// Bitflags for skirt ring chords, spring span contact and head attachment.
     var flags: UInt32
 
     init(

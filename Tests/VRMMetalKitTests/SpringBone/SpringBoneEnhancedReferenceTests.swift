@@ -112,6 +112,7 @@ final class SpringBoneEnhancedReferenceTests: XCTestCase {
 
         XCTAssertEqual(MemoryLayout<ReferenceSyntheticColliderGPU>.stride, 80)
         XCTAssertEqual(MemoryLayout<ReferenceSyntheticColliderGPU>.alignment, 16)
+        XCTAssertEqual(MemoryLayout<ReferenceSyntheticColliderGPU>.offset(of: \.isUpperArm), 76)
     }
 
     // MARK: - 2. Phase B & C: Length-Preserving Swept Breast-Twin Protection
@@ -1348,6 +1349,97 @@ final class SpringBoneEnhancedReferenceTests: XCTestCase {
     }
 
     // MARK: - 7. Phase D Real-Avatar Torso, Upper-Arm, Sleeve & Skirt Validation
+
+    func testHairRecoversAfterJumpWithUpperArmProtection() async throws {
+        let avatar = getTestModelPath("AvatarSample_H_1.0.vrm")
+        let motion = getTestModelPath("VRMA_Avatar_Mega_Pack/Action_Jump.vrma")
+        try requireFixture(avatar, hint: "AvatarSample H")
+        try requireFixture(motion, hint: "Action_Jump")
+
+        func replay(_ policy: VRMSpringBoneCollisionPolicy) async throws -> [SIMD3<Float>] {
+            let model = try await VRMModel.load(
+                from: URL(fileURLWithPath: avatar), device: device,
+                options: .init(augmentSpringBoneColliders: true))
+            let springBone = try XCTUnwrap(model.springBone)
+            let chain = try XCTUnwrap(springBone.springs.firstIndex { spring in
+                guard let tip = spring.joints.last else { return false }
+                return model.nodes[tip.node].name == "J_Sec_Hair6_09_end"
+            })
+            let armNode = try XCTUnwrap(model.humanoid?.getBoneNode(.rightUpperArm))
+            let arm = try XCTUnwrap(springBone.syntheticColliders.first {
+                if case .capsule = $0.shape { return $0.node == armNode }
+                return false
+            })
+
+            let player = AnimationPlayer()
+            player.load(try VRMAnimationLoader.loadVRMA(from: URL(fileURLWithPath: motion), model: model))
+            player.applyRootMotion = true
+            player.isLooping = false
+            player.update(deltaTime: 0, model: model)
+            let renderer = VRMRenderer(device: device, config: .init(synchronousSpringBone: true))
+            renderer.springBoneIntegrationMode = .vrm1Fixed60
+            renderer.springBoneCollisionPolicy = policy
+            renderer.simulationDeltaTime = 1.0 / 60
+            renderer.captureSpringBoneReferenceTrace = true
+            renderer.loadModel(model)
+            renderer.enableSpringBone = true
+
+            var tips: [SIMD3<Float>] = []
+            var minSpan = Float.infinity
+            var minTail = Float.infinity
+            var maxCorrection: Float = 0
+            var maxLengthError: Float = 0
+            for frame in 0..<900 {
+                player.update(deltaTime: frame < 40 ? 0 : 1.0 / 60, model: model)
+                model.updateNodeTransforms()
+                let capsule = try XCTUnwrap(SpringBoneContactColliderSet.worldCapsule(arm, model: model))
+                let cb = try XCTUnwrap(commandQueue.makeCommandBuffer())
+                renderer.advanceSimulation(commandBuffer: cb)
+                cb.commit()
+                while cb.status != .completed && cb.status != .error { await Task.yield() }
+                if let error = cb.error { throw error }
+
+                let links = renderer.latestSpringBoneReferenceTrace.filter { $0.chainIndex == chain }
+                XCTAssertEqual(links.count, 6)
+                for link in links {
+                    let tail = link.postProtectionTail
+                    let head = link.headPosition
+                    let span = CrowdContactClamp.segmentDistance(head, tail, capsule.p0, capsule.p1) - capsule.radius
+                    let clearance = pointSegmentDistance(tail, capsule.p0, capsule.p1) - capsule.radius
+                    let correction = simd_distance(link.finalTail, tail)
+                    let lengthError = abs(simd_distance(head, tail) - link.boneLength)
+                    XCTAssertTrue(span.isFinite && clearance.isFinite && correction.isFinite && lengthError.isFinite)
+                    minSpan = min(minSpan, span)
+                    minTail = min(minTail, clearance)
+                    maxCorrection = max(maxCorrection, correction)
+                    maxLengthError = max(maxLengthError, lengthError)
+                }
+                tips.append(try XCTUnwrap(links.last).postProtectionTail)
+            }
+            XCTAssertTrue(player.isFinished)
+            print("[H jump \(policy)] arm span=\(minSpan * 1000) mm, endpoint=\(minTail * 1000) mm, "
+                + "peak correction=\(maxCorrection * 1000) mm, length error=\(maxLengthError * 1000) mm")
+            XCTAssertLessThan(maxLengthError, 1e-5)
+            if policy == .enhanced {
+                XCTAssertGreaterThanOrEqual(minSpan, -0.0001)
+                XCTAssertGreaterThanOrEqual(minTail, 0.010, "Retain the strand's 10.8 mm endpoint margin")
+                XCTAssertLessThan(maxCorrection, 0.050, "Recovery must not snap a whole link across the arm")
+            } else {
+                XCTAssertLessThan(minSpan, -0.010, "The unprotected jump must cross the arm")
+            }
+            return tips
+        }
+
+        let standard = try await replay(.standard)
+        let enhanced = try await replay(.enhanced)
+        let offsets = zip(standard, enhanced).map { simd_distance($0, $1) }
+        let peak = try XCTUnwrap(offsets.max())
+        print("[H jump] separation in mm at rest, peak, frame 299 and 899",
+              offsets[39] * 1000, peak * 1000, offsets[299] * 1000, offsets[899] * 1000)
+        XCTAssertLessThan(try XCTUnwrap(offsets[299...].max()), 0.025,
+                          "The strand must return near its authored position and stay there for ten seconds")
+        XCTAssertEqual(offsets[899], offsets[39], accuracy: 0.002)
+    }
 
     func testAvatarSampleHWalkTorsoAndUpperArmHairProtectionInEnhancedReference() async throws {
         let modelPath = getTestModelPath("AvatarSample_H_1.0.vrm")

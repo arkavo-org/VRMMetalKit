@@ -166,6 +166,7 @@ enum SpringBoneSkirtRingDetector {
 
         let allHumanoidNodes = humanoidNodeSet(model: model, bones: Array(VRMHumanoidBone.allCases))
         let excludedNodes = humanoidNodeSet(model: model, bones: excludedAncestorBones)
+        let headNodes = humanoidNodeSet(model: model, bones: [.head])
         let lowerBodyNodes = humanoidNodeSet(model: model, bones: lowerBodyAncestorBones)
         let hasHumanoid = model.humanoid != nil
 
@@ -199,6 +200,7 @@ enum SpringBoneSkirtRingDetector {
             }
 
             let excludedByAncestor = descendsFrom(node: rootNode, in: excludedNodes)
+            let headAttached = syntheticEnabled && descendsFrom(node: rootNode, in: headNodes)
             let isLowerBody = nearestHumanoidAncestorIn(
                 node: rootNode,
                 humanoidNodes: allHumanoidNodes,
@@ -238,7 +240,7 @@ enum SpringBoneSkirtRingDetector {
                     ringLeft: noNeighbor,
                     ringRight: noNeighbor,
                     syntheticRadius: spring.joints[settingsIdx].hitRadius,
-                    flags: 0
+                    flags: headAttached ? SpringBoneCollisionAux.headAttached : 0
                 ))
                 boneIndex += 1
             }

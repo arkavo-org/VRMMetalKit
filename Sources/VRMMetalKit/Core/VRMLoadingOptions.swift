@@ -321,6 +321,9 @@ public struct VRMLoadingOptions: Sendable {
     public let augmentSpringBoneColliders: Bool
 
     /// Test the spans between host spring joints against outside spheres and capsules.
+    /// Enhanced playback always protects the centerline of head-attached strands
+    /// against generated upper arms. This option extends span tests to the full
+    /// hit radius and other eligible host chains and colliders.
     public let enableSpringBoneSegmentCollision: Bool
 
     /// Memory and structural quotas enforced during model loading.

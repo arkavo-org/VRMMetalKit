@@ -76,13 +76,14 @@ remote_has_tag "$VMK_ROOT" "$VERSION" \
 PACKAGES=(
     "${PROJECTS_ROOT}/MuseCore/Package.swift"
     "${PROJECTS_ROOT}/GameOfMods/SynthNPCKit/Package.swift"
-    "${PROJECTS_ROOT}/GameOfMods/VRMAuthorKit/Package.swift"
+    "${PROJECTS_ROOT}/VRMAuthorKit/Package.swift"
 )
 PBXPROJ="${PROJECTS_ROOT}/GameOfMods/GameOfMods.xcodeproj/project.pbxproj"
 
 PIN_TOOL="$(mktemp -t vmk_pins.XXXXXX)"
 trap 'rm -f "$PIN_TOOL"' EXIT
 cat >"$PIN_TOOL" <<'PY'
+import json
 import re
 import sys
 from pathlib import Path
@@ -110,6 +111,8 @@ for name, pattern, version in edits:
     if len(matches) != 1:
         raise SystemExit(f"error: expected one exact {name} pin in {path}, found {len(matches)}")
     print(f"  {path}: {name} {matches[0][1]} -> {version}")
+    if kind == "xcode" and not re.fullmatch(r"[0-9.]+", version):
+        version = json.dumps(version)
     text = pattern.sub(lambda m: m.group(1) + version + m.group(3), text)
 if action == "apply":
     Path(path).write_text(text)
