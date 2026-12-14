@@ -19,6 +19,9 @@ jobs:
     - name: Checkout
       uses: actions/checkout@v4
 
+    - name: Test consumer release pins
+      run: python3 scripts/test_sync_consumer_pins.py
+
     - name: Check for merge conflict markers
       run: |
         if grep -r "<<<<<<< HEAD" --include="*.swift" --include="*.metal" .; then
