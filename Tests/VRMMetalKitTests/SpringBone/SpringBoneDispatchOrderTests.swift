@@ -19,19 +19,8 @@ import Metal
 import simd
 @testable import VRMMetalKit
 
-/// Guard for #452: a spring-bone substep must not depend on the order in
-/// which the GPU runs the threads of one dispatch.
-///
-/// The per-bone kernels read the parent joint's state. A GPU runs the 32
-/// lanes of a SIMD group in lockstep, but it may run separate SIMD groups in
-/// any order. If a child reads a slot that its parent's thread rewrites in
-/// the same dispatch, the child sees the old value on some runs and the new
-/// one on others. That only shows up at SIMD-group boundaries, and only when
-/// the GPU is busy, so a serial render never catches it.
-///
-/// `testSerializeBoneDispatches` forces the worst-case order every time: one
-/// dispatch per bone, parent first. A race-free kernel gives the same bits
-/// as the normal single dispatch.
+/// Independent chains in the same level must produce identical results
+/// whether encoded as one dispatch or as separate serialized dispatches.
 final class SpringBoneDispatchOrderTests: XCTestCase {
 
     private var device: MTLDevice!
@@ -58,16 +47,32 @@ final class SpringBoneDispatchOrderTests: XCTestCase {
 
     // MARK: - Helpers
 
-    /// Builds a fresh chain, displaces every joint from its bind pose so the
-    /// stiffness, inertia and distance terms all move each parent, and runs
-    /// one synchronous frame (two 120 Hz substeps).
     private func simulate(serialized: Bool) throws -> (curr: [SIMD3<Float>], prev: [SIMD3<Float>]) {
-        let boneCount = 8
-        let model = try SpringBoneTestFixtures.makeVerticalChain(device: device, boneCount: boneCount)
-        var spring = VRMSpring(name: "OrderChain")
-        spring.joints = (0..<boneCount).map { SpringBoneTestFixtures.defaultJoint(node: $0) }
+        let chainLength = 8
+        let chainCount = 35
+        let boneCount = chainLength * chainCount
+        let model = try SpringBoneTestFixtures.makeVerticalChain(device: device, boneCount: chainLength)
         var springBone = VRMSpringBone()
-        springBone.springs = [spring]
+        for index in 0..<chainCount {
+            let start = index * chainLength
+            if index > 0 {
+                for joint in 0..<chainLength {
+                    let gltf = try SpringBoneTestFixtures.makeGLTFNode(
+                        name: "chain_\(index)_joint_\(joint)",
+                        translation: joint == 0 ? [Float(index), 1, 0] : [0, -0.1, 0])
+                    let node = VRMNode(index: start + joint, gltfNode: gltf)
+                    if joint > 0 {
+                        node.parent = model.nodes.last
+                        model.nodes.last?.children.append(node)
+                    }
+                    model.nodes.append(node)
+                }
+                model.nodes[start].updateWorldTransform()
+            }
+            var spring = VRMSpring(name: "OrderChain_\(index)")
+            spring.joints = (start..<(start + chainLength)).map { SpringBoneTestFixtures.defaultJoint(node: $0) }
+            springBone.springs.append(spring)
+        }
         model.springBone = springBone
 
         let buffers = SpringBoneBuffers(device: device)
@@ -79,17 +84,19 @@ final class SpringBoneDispatchOrderTests: XCTestCase {
         try system.populateSpringBoneData(model: model)
         system.testSerializeBoneDispatches = serialized
 
-        for bone in 1..<boneCount {
+        for bone in 1..<boneCount where bone % chainLength != 0 {
             let rest = SpringBoneTestFixtures.readBonePosition(model: model, boneIndex: bone)
-            let swing = SIMD3<Float>(0.03 * Float(bone), 0.01, -0.02 * Float(bone))
-            SpringBoneTestFixtures.seedBonePosition(buffers: buffers, boneIndex: bone,
+            let swing = SIMD3<Float>(0.03 * Float(bone % chainLength), 0.01, -0.02 * Float(bone % chainLength))
+            try SpringBoneTestFixtures.seedBonePosition(system: system, buffers: buffers, boneIndex: bone,
                                                    curr: rest + swing,
                                                    prev: rest + swing * 0.5)
         }
 
-        system.update(model: model, deltaTime: 1.0 / 60.0, commandBuffer: nil)
+        system.update(model: model, deltaTime: 1.0 / 30.0, commandBuffer: nil)
         system.waitForPendingFrame()
 
+        XCTAssertEqual(system.lastExecutedSubstepCount, 2)
+        XCTAssertEqual(system.referenceState.chainMeta.count, chainCount)
         let prevBuffer = try XCTUnwrap(buffers.bonePosPrev)
         let prevPointer = prevBuffer.contents().bindMemory(to: SIMD3<Float>.self, capacity: boneCount)
         return (SpringBoneTestFixtures.readBonePositions(model: model),

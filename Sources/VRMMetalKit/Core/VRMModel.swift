@@ -259,15 +259,8 @@ public final class VRMModel: VRMSceneContent, @unchecked Sendable {
         if let sb = springBoneBuffers {
             appendIfNew(sb.bonePosPrev)
             appendIfNew(sb.bonePosCurr)
-            appendIfNew(sb.parentPosPrev)
             appendIfNew(sb.parentPosCurr)
-            appendIfNew(sb.boneParams)
             appendIfNew(sb.collisionAux)
-            appendIfNew(sb.restLengths)
-            appendIfNew(sb.bindDirections)
-            appendIfNew(sb.sphereColliders)
-            appendIfNew(sb.capsuleColliders)
-            appendIfNew(sb.planeColliders)
         }
 
         return resources
@@ -436,15 +429,8 @@ public final class VRMModel: VRMSceneContent, @unchecked Sendable {
     /// GPU buffers for spring bone physics simulation.
     public var springBoneBuffers: SpringBoneBuffers?
 
-    /// Global parameters for spring bone physics (gravity, wind, substeps).
+    /// Global parameters for spring bone physics (gravity, wind and inertia).
     public var springBoneGlobalParams: SpringBoneGlobalParams?
-
-    /// Production toggle: when true, `initializeSpringBoneGPUSystem` reserves the
-    /// cross-avatar foreign-collider tail. Defaults to true so production reserves
-    /// the tail by default once contact groups are wired; the capacity test flips
-    /// it to false to compare reserved vs. unreserved without a coordinator
-    /// (design §8.1).
-    public var reservesForeignColliderTail: Bool = true
 
     /// Texture indices used as outline-width mask (linear R8, not sRGB).
     public var outlineWidthMaskTextureIndices: Set<Int> = []
@@ -1371,7 +1357,7 @@ public final class VRMModel: VRMSceneContent, @unchecked Sendable {
             }
         }.count
 
-        let totalPlanes = allColliders.filter {
+        let totalPlanes = runtimeFloorPlanes.count + allColliders.filter {
             switch $0.shape {
             case .plane: return true
             default: return false
@@ -1379,45 +1365,26 @@ public final class VRMModel: VRMSceneContent, @unchecked Sendable {
         }.count
 
         // Initialize buffers
-        // The reserved tail holds two independent foreign sources unioned at write
-        // time (SpringBoneComputeSystem.writeForeignTail): the cross-avatar crowd
-        // (nearest-K partners) and external rigid-body props. Each gets its own
-        // budget so props never contend with a full crowd for tail slots.
-        let reserve = reservesForeignColliderTail
-        let foreignSphereSlots = reserve
-            ? VRMConstants.Physics.maxContactPartners * VRMConstants.Physics.foreignSphereSlotsPerPartner
-                + VRMConstants.Physics.externalColliderSphereSlots
-            : 0
-        let foreignCapsuleSlots = reserve
-            ? VRMConstants.Physics.maxContactPartners * VRMConstants.Physics.foreignCapsuleSlotsPerPartner
-                + VRMConstants.Physics.externalColliderCapsuleSlots
-            : 0
         springBoneBuffers = SpringBoneBuffers(device: device)
         try springBoneBuffers?.allocateBuffers(
             numBones: totalBones,
             numSpheres: totalSpheres,
             numCapsules: totalCapsules,
             numPlanes: totalPlanes,
-            foreignSphereSlots: foreignSphereSlots,
-            foreignCapsuleSlots: foreignCapsuleSlots,
             limits: limits
         )
 
         // Initialize global parameters
-        // settlingFrames: 120 frames (~1 second) to let bones settle with gravity before enabling inertia compensation
         springBoneGlobalParams = SpringBoneGlobalParams(
             gravity: VRMConstants.Physics.defaultGravity, // Additive external force; zero so per-joint gravityPower is the sole gravity source (#324)
-            dtSub: 1.0 / 120.0, // 120Hz fixed substeps
             windAmplitude: 0.0,
             windFrequency: 1.0,
             windPhase: 0.0,
             windDirection: SIMD3<Float>(1, 0, 0),
-            substeps: 2,
             numBones: UInt32(totalBones),
             numSpheres: UInt32(totalSpheres),
             numCapsules: UInt32(totalCapsules),
-            numPlanes: UInt32(totalPlanes),
-            settlingFrames: 120
+            numPlanes: UInt32(totalPlanes)
         )
 
         // Bone parameters, rest lengths, and collider data are populated
@@ -1442,9 +1409,7 @@ public final class VRMModel: VRMSceneContent, @unchecked Sendable {
     /// ```
     public func setFloorPlane(at floorY: Float) {
         let floor = PlaneCollider(floorY: floorY, groupMask: 1)
-        runtimeFloorPlanes = [floor]
-        springBoneBuffers?.setPlaneColliders([floor])
-        springBoneGlobalParams?.numPlanes = 1
+        updateFloor([floor])
     }
 
     /// Adds a floor plane collider from an ARKit plane anchor transform.
@@ -1455,18 +1420,21 @@ public final class VRMModel: VRMSceneContent, @unchecked Sendable {
     /// - Parameter transform: The `ARPlaneAnchor.transform` matrix.
     public func setFloorPlane(arkitTransform transform: simd_float4x4) {
         let floor = PlaneCollider(arkitTransform: transform, groupMask: 1)
-        runtimeFloorPlanes = [floor]
-        springBoneBuffers?.setPlaneColliders([floor])
-        springBoneGlobalParams?.numPlanes = 1
+        updateFloor([floor])
     }
 
     /// Removes the floor plane collider.
     ///
     /// Call this when the avatar is no longer grounded (e.g., jumping, flying).
     public func removeFloorPlane() {
-        runtimeFloorPlanes = []
-        springBoneBuffers?.setPlaneColliders([])
-        springBoneGlobalParams?.numPlanes = 0
+        updateFloor([])
+    }
+
+    private func updateFloor(_ planes: [PlaneCollider]) {
+        let authoredCount = max(0, (springBoneBuffers?.numPlanes ?? 0) - runtimeFloorPlanes.count)
+        runtimeFloorPlanes = planes
+        springBoneBuffers?.numPlanes = authoredCount + planes.count
+        springBoneGlobalParams?.numPlanes = UInt32(authoredCount + planes.count)
     }
 
     private var cachedTopoNodes: ContiguousArray<VRMNode> = []
@@ -1587,7 +1555,6 @@ public final class VRMModel: VRMSceneContent, @unchecked Sendable {
         clone.firstPerson = firstPerson
         clone.lookAt = lookAt
         clone.expressions = expressions
-        clone.reservesForeignColliderTail = reservesForeignColliderTail
         clone.cachedHostSyntheticColliders = cachedHostSyntheticColliders
 
         var textureMap: [ObjectIdentifier: VRMTexture] = [:]

@@ -216,14 +216,8 @@ extension VRMRenderer {
         var names = [
             "morph_accumulate_positions",
             "morph_accumulate_positions_block_sparse",
-            "springBoneKinematic",
-            "springBoneCopyParentPositions",
-            "springBonePredict",
-            "springBoneDistance",
-            "springBoneCollideSpheres",
-            "springBoneCollideCapsules",
-            "springBoneCollidePlanes",
-            "springBoneApplyCenterDelta",
+            "springBoneReferenceStep",
+            "springBoneReferenceRingChords",
         ]
         if config.enableComputePreSkinning {
             names.append("skinned_deform_stream")

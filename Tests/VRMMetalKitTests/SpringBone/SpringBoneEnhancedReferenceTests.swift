@@ -78,29 +78,23 @@ final class SpringBoneEnhancedReferenceTests: XCTestCase {
         return out
     }
 
-    private func maxBoneLengthDrift(model: VRMModel) -> Float {
-        guard let sb = model.springBone,
-              let buffers = model.springBoneBuffers,
-              let currBuf = buffers.bonePosCurr,
-              let restBuf = buffers.restLengths else {
-            return 0
-        }
-        let numBones = buffers.numBones
-        let currPtr = currBuf.contents().bindMemory(to: SIMD3<Float>.self, capacity: numBones)
-        let restPtr = restBuf.contents().bindMemory(to: Float.self, capacity: numBones)
+    private func maxBoneLengthDrift(model: VRMModel, renderer: VRMRenderer) throws -> Float {
+        let buffers = try XCTUnwrap(model.springBoneBuffers)
+        let current = try XCTUnwrap(buffers.bonePosCurr)
+        let geometry = try XCTUnwrap(renderer.springBoneComputeSystem).solverGeometry
+        let count = buffers.numBones
+        XCTAssertFalse(geometry.ranges.isEmpty)
+        XCTAssertEqual(geometry.restLengths.count, count)
+        guard geometry.restLengths.count == count else { return .infinity }
+        let positions = current.contents().bindMemory(to: SIMD3<Float>.self, capacity: count)
         var maxDrift: Float = 0
-        var cursor = 0
-        for spring in sb.springs {
-            guard !spring.joints.isEmpty else { continue }
-            for j in 0..<spring.joints.count {
-                if j > 0 && cursor < numBones {
-                    let expected = restPtr[cursor]
-                    if expected > 1e-5 {
-                        let actual = simd_length(currPtr[cursor] - currPtr[cursor - 1])
-                        maxDrift = max(maxDrift, abs(actual - expected))
-                    }
+        for range in geometry.ranges {
+            for index in range.dropFirst() {
+                let expected = geometry.restLengths[index]
+                if expected > 1e-5 {
+                    let actual = simd_distance(positions[index], positions[index - 1])
+                    maxDrift = max(maxDrift, abs(actual - expected))
                 }
-                cursor += 1
             }
         }
         return maxDrift
@@ -109,7 +103,7 @@ final class SpringBoneEnhancedReferenceTests: XCTestCase {
     // MARK: - 1. Metal ABI Layout Parity
 
     func testEnhancedReferenceStructLayoutsMatchMetalHeader() {
-        XCTAssertEqual(MemoryLayout<ReferenceChainDescGPU>.stride, 320)
+        XCTAssertEqual(MemoryLayout<ReferenceChainDescGPU>.stride, 336)
         XCTAssertEqual(MemoryLayout<ReferenceChainDescGPU>.alignment, 16)
 
         XCTAssertEqual(MemoryLayout<ReferenceEnhancedParamsGPU>.stride, 16)
@@ -231,8 +225,7 @@ final class SpringBoneEnhancedReferenceTests: XCTestCase {
     }
 
     func testUnreachableTeleportStressCasePreservesExactStrandLength() throws {
-        // Mirrors the extreme 130 mm single-step root teleport from HairChestFrontPierceTests
-        // where S(head, 40 mm) is completely disjoint from S(center, 35 mm).
+        // After this 130 mm root teleport the two constraint spheres are disjoint.
         let model = try VRMBuilder().setSkeleton(.defaultHumanoid).build()
         model.device = device
         let humanoid = try XCTUnwrap(model.humanoid)
@@ -828,14 +821,13 @@ final class SpringBoneEnhancedReferenceTests: XCTestCase {
     }
 
     func testNeighborContactProtectsHairAndSleevesWithoutPushingTissue() throws {
-        for mode in [VRMSpringBoneIntegrationMode.pbd, .vrm1Reference, .vrm1Fixed60] {
+        for mode in [VRMSpringBoneIntegrationMode.vrm1Reference, .vrm1Fixed60] {
             for policy in [VRMSpringBoneCollisionPolicy.standard, .enhanced] {
                 let context = "\(mode) \(policy)"
                 let model = try VRMBuilder().setSkeleton(.defaultHumanoid).build()
                 model.device = device
                 var sb = VRMSpringBone()
-                // This authored group is deliberately unassigned. Internal chains
-                // with no groups must not inherit the PBD all-groups fallback.
+                // Internal chains without assigned groups must ignore this authored sphere.
                 let anchor = try makeSyntheticNode(
                     index: model.nodes.count, name: "Anchor", translation: [0, 1, 0], parent: nil)
                 model.nodes.append(anchor)
@@ -865,7 +857,6 @@ final class SpringBoneEnhancedReferenceTests: XCTestCase {
                 system.collisionPolicy = policy
                 system.captureReferenceTrace = true
                 try system.populateSpringBoneData(model: model)
-                model.springBoneGlobalParams?.settlingFrames = 0
                 var ghost = SphereCollider(center: [0.475, 0.92, 0], radius: 0.05)
                 ghost.responseScale = 0
                 let neighbor = ForeignColliderSnapshot(
@@ -901,14 +892,12 @@ final class SpringBoneEnhancedReferenceTests: XCTestCase {
                         XCTAssertLessThan(chains[i].tipDisplacementFromRest, 1e-5, "\(context) \(i)")
                     }
                 }
-                if mode.usesReferenceSolver {
-                    let trace = system.latestReferenceStepTrace
-                    XCTAssertEqual(trace.count, 5)
-                    for (i, sample) in trace.enumerated() {
-                        XCTAssertEqual(sample.finalTail, sample.tailBeforeColliders)
-                        XCTAssertEqual(sample.postProtectionTail != sample.finalTail,
-                                       policy == .enhanced && [1, 2].contains(i), "\(context) \(i)")
-                    }
+                let trace = system.latestReferenceStepTrace
+                XCTAssertEqual(trace.count, 5)
+                for (i, sample) in trace.enumerated() {
+                    XCTAssertEqual(sample.finalTail, sample.tailBeforeColliders)
+                    XCTAssertEqual(sample.postProtectionTail != sample.finalTail,
+                                   policy == .enhanced && [1, 2].contains(i), "\(context) \(i)")
                 }
                 if mode == .vrm1Fixed60 && policy == .enhanced {
                     for rate in [30, 60, 90, 120] {
@@ -932,7 +921,7 @@ final class SpringBoneEnhancedReferenceTests: XCTestCase {
     }
 
     func testChainExclusionPreservesRestPoseHairProtectionAndAuthoredOrder() throws {
-        for mode in [VRMSpringBoneIntegrationMode.pbd, .vrm1Reference, .vrm1Fixed60] {
+        for mode in [VRMSpringBoneIntegrationMode.vrm1Reference, .vrm1Fixed60] {
             for policy in [VRMSpringBoneCollisionPolicy.standard, .enhanced] {
                 let context = "\(mode) \(policy)"
                 let model = try VRMBuilder().setSkeleton(.defaultHumanoid).build()
@@ -976,7 +965,6 @@ final class SpringBoneEnhancedReferenceTests: XCTestCase {
                 system.collisionPolicy = policy
                 system.captureReferenceTrace = true
                 try system.populateSpringBoneData(model: model)
-                model.springBoneGlobalParams?.settlingFrames = 0
                 system.setForeignColliders(ForeignColliderSnapshot(
                     spheres: [SphereCollider(center: [0.30, 0.92, 0], radius: 0.06)]))
                 system.update(model: model, deltaTime: 1.0 / 60.0)
@@ -995,7 +983,6 @@ final class SpringBoneEnhancedReferenceTests: XCTestCase {
                     XCTAssertLessThan(chains[1].tipDisplacementFromRest, 1e-5, context)
                 }
 
-                guard mode.usesReferenceSolver else { continue }
                 let trace = system.latestReferenceStepTrace
                 XCTAssertEqual(trace, system.readReferenceStepTraceNow(), context)
                 XCTAssertEqual(trace.map(\.postProtectionTail), chains.map { $0.worldPositions[1] }, context)
@@ -1236,7 +1223,7 @@ final class SpringBoneEnhancedReferenceTests: XCTestCase {
             while cb.status != .completed && cb.status != .error { await Task.yield() }
             XCTAssertEqual(cb.status, .completed)
 
-            let drift = maxBoneLengthDrift(model: model) * 1000.0
+            let drift = try maxBoneLengthDrift(model: model, renderer: renderer) * 1000.0
             if drift > metrics.maxLengthDriftMm { metrics.maxLengthDriftMm = drift }
 
             var worldSpheres: [(center: SIMD3<Float>, r: Float)] = []
@@ -1273,8 +1260,8 @@ final class SpringBoneEnhancedReferenceTests: XCTestCase {
         try requireFixture(getTestModelPath(emote), hint: emote)
         try requireFixture(getTestModelPath(testVRM10Filename), hint: testVRM10Filename)
 
-        print("\n=== AvatarSample_A Action_Greeting: Reference Standard vs Enhanced vs PBD ===")
-        print("FPS | Ref-Std deep (worst mm, drift mm) | Ref-Enh deep (worst mm, drift mm) | PBD-Enh deep (drift mm)")
+        print("\n=== AvatarSample_A Action_Greeting: Reference Standard vs Enhanced vs Fixed 60 Hz Enhanced ===")
+        print("FPS | Ref-Std deep (worst mm, drift mm) | Ref-Enh deep (worst mm, drift mm) | Fixed-Enh deep (drift mm)")
         for fps in [30.0, 60.0, 90.0, 120.0] {
             let duration = 200.0 / 30.0  // 6.67 s full greeting clip
             let refStd = try await measureAvatarGreeting(
@@ -1283,23 +1270,25 @@ final class SpringBoneEnhancedReferenceTests: XCTestCase {
             let refEnh = try await measureAvatarGreeting(
                 modelFile: testVRM10Filename, vrmaRelPath: emote, fps: fps,
                 durationSeconds: duration, mode: .vrm1Reference, policy: .enhanced)
-            let pbdEnh = try await measureAvatarGreeting(
+            let fixedEnh = try await measureAvatarGreeting(
                 modelFile: testVRM10Filename, vrmaRelPath: emote, fps: fps,
-                durationSeconds: duration, mode: .pbd, policy: .enhanced)
+                durationSeconds: duration, mode: .vrm1Fixed60, policy: .enhanced)
 
             print(String(
                 format: "%3.0f | %4d (%5.1f mm, %5.2f mm)        | %4d (%5.1f mm, %5.2f mm)        | %4d (%5.2f mm)",
                 fps,
                 refStd.deepHairChest, refStd.worstDepthMm, refStd.maxLengthDriftMm,
                 refEnh.deepHairChest, refEnh.worstDepthMm, refEnh.maxLengthDriftMm,
-                pbdEnh.deepHairChest, pbdEnh.maxLengthDriftMm
+                fixedEnh.deepHairChest, fixedEnh.maxLengthDriftMm
             ))
 
-            XCTAssertEqual(refEnh.nanCount, 0, "\(fps) FPS: zero NaNs allowed")
-            XCTAssertEqual(refEnh.deepHairChest, 0,
-                "\(fps) FPS: enhanced reference must achieve 0 deep hair penetrations on AvatarSample_A greeting")
-            XCTAssertLessThan(refEnh.maxLengthDriftMm, 0.25,
-                "\(fps) FPS: enhanced reference must preserve bone length within 0.25 mm")
+            for (mode, metrics) in [("raw", refEnh), ("fixed 60 Hz", fixedEnh)] {
+                let context = "\(mode) enhanced at \(fps) FPS"
+                XCTAssertGreaterThan(metrics.totalSamples, 0, context)
+                XCTAssertEqual(metrics.nanCount, 0, context)
+                XCTAssertEqual(metrics.deepHairChest, 0, "\(context) must avoid deep hair penetrations")
+                XCTAssertLessThan(metrics.maxLengthDriftMm, 0.25, "\(context) must preserve bone length")
+            }
         }
     }
 
@@ -1324,7 +1313,7 @@ final class SpringBoneEnhancedReferenceTests: XCTestCase {
         }
 
         print("\n=== Phase F AvatarSample Corpus @ 30 FPS (Action_Greeting, 120 frames) ===")
-        print("Avatar                      | Ref-Std deep | Ref-Enh deep | Ref-Enh drift (mm) | Ref-Enh ms/f | PBD-Enh drift (mm) | PBD-Enh ms/f")
+        print("Avatar                      | Ref-Std deep | Ref-Enh deep | Ref-Enh drift (mm) | Ref-Enh ms/f | Fixed-Enh drift (mm) | Fixed-Enh ms/f")
         for file in available {
             let refStd = try await measureAvatarGreeting(
                 modelFile: file, vrmaRelPath: emote, fps: 30.0,
@@ -1332,9 +1321,9 @@ final class SpringBoneEnhancedReferenceTests: XCTestCase {
             let refEnh = try await measureAvatarGreeting(
                 modelFile: file, vrmaRelPath: emote, fps: 30.0,
                 durationSeconds: 4.0, mode: .vrm1Reference, policy: .enhanced)
-            let pbdEnh = try await measureAvatarGreeting(
+            let fixedEnh = try await measureAvatarGreeting(
                 modelFile: file, vrmaRelPath: emote, fps: 30.0,
-                durationSeconds: 4.0, mode: .pbd, policy: .enhanced)
+                durationSeconds: 4.0, mode: .vrm1Fixed60, policy: .enhanced)
 
             print(String(
                 format: "%-27s | %12d | %12d | %18.3f | %12.3f | %18.3f | %12.3f",
@@ -1343,13 +1332,16 @@ final class SpringBoneEnhancedReferenceTests: XCTestCase {
                 refEnh.deepHairChest,
                 refEnh.maxLengthDriftMm,
                 refEnh.avgStepMs,
-                pbdEnh.maxLengthDriftMm,
-                pbdEnh.avgStepMs
+                fixedEnh.maxLengthDriftMm,
+                fixedEnh.avgStepMs
             ))
 
-            XCTAssertEqual(refEnh.nanCount, 0, "\(file): zero NaNs")
-            XCTAssertLessThan(refEnh.maxLengthDriftMm, 0.25,
-                "\(file): enhanced reference must preserve bone length across every spring link")
+            for (mode, metrics) in [("raw", refEnh), ("fixed 60 Hz", fixedEnh)] {
+                let context = "\(file) \(mode) enhanced"
+                XCTAssertGreaterThan(metrics.totalSamples, 0, context)
+                XCTAssertEqual(metrics.nanCount, 0, context)
+                XCTAssertLessThan(metrics.maxLengthDriftMm, 0.25, "\(context) must preserve bone length")
+            }
             XCTAssertLessThanOrEqual(refEnh.deepHairChest, refStd.deepHairChest,
                 "\(file): enhanced reference must not regress deep hair-chest penetrations vs standard")
         }
@@ -1411,7 +1403,7 @@ final class SpringBoneEnhancedReferenceTests: XCTestCase {
                 while cb.status != .completed && cb.status != .error { await Task.yield() }
                 XCTAssertEqual(cb.status, .completed)
 
-                driftMm = max(driftMm, maxBoneLengthDrift(model: model) * 1000.0)
+                driftMm = max(driftMm, try maxBoneLengthDrift(model: model, renderer: renderer) * 1000.0)
                 var worldCaps: [(SIMD3<Float>, SIMD3<Float>, Float)] = []
                 for c in oracleCapsules {
                     guard case let .capsule(off, r, tail) = c.shape, c.node < model.nodes.count else { continue }
@@ -1483,7 +1475,7 @@ final class SpringBoneEnhancedReferenceTests: XCTestCase {
                 while cb.status != .completed && cb.status != .error { await Task.yield() }
                 XCTAssertEqual(cb.status, .completed)
 
-                maxDriftMm = max(maxDriftMm, maxBoneLengthDrift(model: model) * 1000.0)
+                maxDriftMm = max(maxDriftMm, try maxBoneLengthDrift(model: model, renderer: renderer) * 1000.0)
                 if let sb = model.springBone {
                     for sp in sb.springs {
                         for j in sp.joints where j.node < model.nodes.count {

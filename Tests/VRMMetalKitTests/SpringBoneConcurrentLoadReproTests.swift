@@ -229,14 +229,9 @@ final class SpringBoneConcurrentLoadReproTests: XCTestCase {
         let buffers = model.springBoneBuffers
         let frameBones = readBones(buffers?.bonePosCurr, count: buffers?.numBones ?? 0)
         let snapshotBones = springJointWorldPositions(model: model)
-        var parents: [UInt32] = []
-        if let params = buffers?.boneParams, let n = buffers?.numBones, n > 0 {
-            let p = params.contents().bindMemory(to: BoneParams.self, capacity: n)
-            parents = (0..<n).map { p[$0].parentIndex }
-        }
-        let roots = parents.indices.filter { parents[$0] == UInt32.max }
-        let ranges = roots.indices.map { i in
-            roots[i]..<(i + 1 < roots.count ? roots[i + 1] : parents.count)
+        let ranges = try XCTUnwrap(renderer.springBoneComputeSystem).chainRanges
+        let parents = ranges.flatMap { range in
+            range.map { $0 == range.lowerBound ? UInt32.max : UInt32($0 - 1) }
         }
         let names = (model.springBone?.springs ?? []).filter { !$0.joints.isEmpty }.map { spring in
             (spring.joints.first.flatMap { model.nodes[safe: $0.node]?.name }) ?? "?"

@@ -13,33 +13,11 @@ import Metal
 import simd
 @testable import VRMMetalKit
 
-/// Reproduction gate for #309: hair/cloth SpringBone joints clip through the
-/// avatar's body under static stress poses because the shipped colliders are
-/// too coarse.
-///
-/// Two complementary reproductions, both asserting penetration of the frozen
-/// skin-reference ORACLE (`SkinReferenceOracle`) with `augment: false` (today's
-/// coarse colliders):
-///
-///  1. `testLookUp` — AvatarSample_A held in a static look-up pose
-///     (`StressPoseFactory`), measured via `measurePenetrationRate` over a
-///     settle window with deterministic 35 ms pacing. Reproduces the PERSISTENT
-///     hair→forehead sink (#309 manifestation 1).
-///  2. `testU_armSwing` / `testU_legMarch` — AvatarSample_U driven through fast
-///     oscillating limb motion (`DynamicPoseFactory`) on a fixed `1/60 s`
-///     timestep (`simulationDeltaTime`, no wall-clock pacing), measured via
-///     `measurePeakLimbPenetration` for PEAK penetration of the LIMB-ONLY
-///     oracle shapes across the whole motion. Reproduces the MOTION-TRANSIENT
-///     sleeve/hair→arm and skirt→leg clipping (#309 manifestations 2/3) that
-///     static poses cannot surface.
-///
-/// The augmentation generator (Tasks 6–8) does not exist yet, so `augment:
-/// true` currently yields the same coarse colliders; these tests pin the
-/// coarse-collider bug and must keep passing (`augment: false` is wired so they
-/// stay valid once augmentation ships default-on).
+/// Measures cloth joints against the frozen skin oracle with authored-only
+/// playback and with generated body protection. The static head pose measures
+/// settled penetration, while the limb clips capture transient contact.
 final class SpringBoneStressPosePenetrationTests: XCTestCase {
 
-    private static let minFrameIntervalNanos: UInt64 = 35_000_000
     private static let frameCount = 150
     private static let fps: Float = 30
     private static let penetrationTolerance: Float = 0.005   // 5 mm
@@ -111,6 +89,8 @@ final class SpringBoneStressPosePenetrationTests: XCTestCase {
         config.strict = .off
         config.synchronousSpringBone = true
         let renderer = VRMRenderer(device: device, config: config)
+        renderer.simulationDeltaTime = 1.0 / Double(Self.fps)
+        if !augment { renderer.springBoneCollisionPolicy = .standard }
         renderer.loadModel(model)
         renderer.enableSpringBone = true
         renderer.viewMatrix = matrix_identity_float4x4
@@ -143,13 +123,6 @@ final class SpringBoneStressPosePenetrationTests: XCTestCase {
         var worstPenetration: Float = 0
 
         for frameIndex in 0..<Self.frameCount {
-            // Pin the renderer's wall-clock spring deltaTime to its 1/30 s
-            // clamp by holding ≥ 35 ms before each render. Skipped on frame 0
-            // (renderer uses its 1/60 s default when lastUpdateTime is zero).
-            if frameIndex > 0 {
-                try await Task.sleep(nanoseconds: Self.minFrameIntervalNanos)
-            }
-
             player.update(deltaTime: dt, model: model)
 
             guard let cb = queue.makeCommandBuffer() else {
@@ -169,7 +142,8 @@ final class SpringBoneStressPosePenetrationTests: XCTestCase {
                 to: colorTex, depth: depthTex,
                 commandBuffer: cb, renderPassDescriptor: rpd)
             cb.commit()
-            while cb.status != .completed && cb.status != .error { await Task.yield() }
+            await cb.completed()
+            XCTAssertEqual(cb.status, .completed)
 
             // Only measure after the pose has settled (second half).
             guard frameIndex >= measureFromFrame else { continue }
@@ -194,23 +168,23 @@ final class SpringBoneStressPosePenetrationTests: XCTestCase {
 
     // MARK: - Dynamic peak-penetration harness (#309 motion-transient repro)
 
-    /// Drives a fast OSCILLATING clip through the SpringBone simulation and, on
-    /// EVERY frame across the whole motion, measures how far cloth joints
-    /// (hair/skirt/hood/sleeve, root joints exempt) penetrate the LIMB-ONLY
-    /// oracle. Returns the global peak depth, the count of frames in which any
-    /// cloth joint penetrated > 5 mm, and the total frame count.
-    ///
-    /// Determinism: uses the renderer's fixed-timestep path. With
-    /// `synchronousSpringBone = true` and an explicit `simulationDeltaTime`, the
-    /// integrator gets the same delta every render call regardless of wall clock
-    /// (see DeterministicRendering.docc), so NO `Task.sleep` pacing is needed.
+    private struct LimbMeasurement {
+        var peak: Float = 0
+        var penetratingFrames = 0
+        var sleevePenetratingFrames = 0
+        var sleeveSamples: [SIMD3<UInt32>] = []
+    }
+
+    private static let motionFrames = 180
+
     @MainActor
     private func measurePeakLimbPenetration(
         modelPath: String,
         oracleName: String,
         clip: AnimationClip,
-        augment: Bool
-    ) async throws -> (peak: Float, penetratingFrames: Int, totalFrames: Int) {
+        augment: Bool,
+        mode: VRMSpringBoneIntegrationMode? = nil
+    ) async throws -> LimbMeasurement {
         try requireFixture(modelPath, hint: (modelPath as NSString).lastPathComponent)
 
         let options = VRMLoadingOptions(augmentSpringBoneColliders: augment)
@@ -231,15 +205,18 @@ final class SpringBoneStressPosePenetrationTests: XCTestCase {
         config.strict = .off
         config.synchronousSpringBone = true
         let renderer = VRMRenderer(device: device, config: config)
+        if let mode { renderer.springBoneIntegrationMode = mode }
+        if !augment { renderer.springBoneCollisionPolicy = .standard }
+        renderer.simulationDeltaTime = 1.0 / 60.0
         renderer.loadModel(model)
         renderer.enableSpringBone = true
         renderer.viewMatrix = matrix_identity_float4x4
         renderer.projectionMatrix = matrix_identity_float4x4
 
-        // Fixed 1/60 s timestep, fed identically to physics and animation. No
-        // wall-clock sleep — fully deterministic under fast motion.
-        let dt: Float = 1.0 / 60.0
-        renderer.simulationDeltaTime = TimeInterval(dt)
+        let sleeves = try XCTUnwrap(model.springBone).springs.filter { $0.name == "Sleeve" }
+        XCTAssertFalse(sleeves.isEmpty)
+        XCTAssertTrue(sleeves.allSatisfy { $0.colliderGroups.isEmpty })
+        let sleeveJoints = Set(sleeves.flatMap { $0.joints.dropFirst().map(\.node) })
 
         let clothJoints = clothJointNodeIndices(model)
         XCTAssertFalse(clothJoints.isEmpty,
@@ -259,13 +236,9 @@ final class SpringBoneStressPosePenetrationTests: XCTestCase {
             throw XCTSkip("Could not allocate Metal resources")
         }
 
-        let totalFrames = 180   // 3 s at 60 fps
-        var peak: Float = 0
-        var closest = Float.greatestFiniteMagnitude
-        var penetratingFrames = 0
-
-        for frameIndex in 0..<totalFrames {
-            player.update(deltaTime: dt, model: model)
+        var result = LimbMeasurement()
+        for frameIndex in 0..<Self.motionFrames {
+            player.update(deltaTime: 1.0 / 60.0, model: model)
 
             guard let cb = queue.makeCommandBuffer() else {
                 XCTFail("Could not create command buffer at frame \(frameIndex)")
@@ -284,32 +257,31 @@ final class SpringBoneStressPosePenetrationTests: XCTestCase {
                 to: colorTex, depth: depthTex,
                 commandBuffer: cb, renderPassDescriptor: rpd)
             cb.commit()
-            while cb.status != .completed && cb.status != .error { await Task.yield() }
+            await cb.completed()
+            XCTAssertEqual(cb.status, .completed)
 
             let shapes = oracle.resolveLimbWorldShapes(model: model)
-            guard !shapes.isEmpty else { continue }
+            XCTAssertFalse(shapes.isEmpty)
             var framePenetrated = false
+            var sleevePenetrated = false
             for nodeIdx in clothJoints {
-                guard nodeIdx >= 0, nodeIdx < model.nodes.count else { continue }
                 let p = model.nodes[nodeIdx].worldPosition
                 let pen = SkinReferenceOracle.worstPenetration(of: p, shapes: shapes)
-                if pen > peak { peak = pen }
+                result.peak = max(result.peak, pen)
                 if pen > Self.penetrationTolerance { framePenetrated = true }
-                if pen <= 0 {
-                    let near = SkinReferenceOracle.closestApproach(of: p, shapes: shapes)
-                    if near < closest { closest = near }
+                if sleeveJoints.contains(nodeIdx) {
+                    result.sleeveSamples.append([p.x.bitPattern, p.y.bitPattern, p.z.bitPattern])
+                    if pen > Self.penetrationTolerance { sleevePenetrated = true }
                 }
             }
-            if framePenetrated { penetratingFrames += 1 }
+            if framePenetrated { result.penetratingFrames += 1 }
+            if sleevePenetrated { result.sleevePenetratingFrames += 1 }
         }
-
-        if peak <= Self.penetrationTolerance, closest < Float.greatestFiniteMagnitude {
-            print("[#309 repro] closest cloth→limb approach=\(closest)m (no >5mm penetration)")
-        }
-        return (peak, penetratingFrames, totalFrames)
+        XCTAssertEqual(result.sleeveSamples.count, sleeveJoints.count * Self.motionFrames)
+        return result
     }
 
-    // MARK: - Reproduction tests (RED gate; pin augment:false = coarse)
+    // MARK: - Authored and protected playback
 
     /// AvatarSample_A head reproduction: the short head-hugging Hair/Hood chains
     /// clip into the skull/brow oracle when the head tips back. A has no
@@ -328,169 +300,71 @@ final class SpringBoneStressPosePenetrationTests: XCTestCase {
 
     // MARK: - Dynamic U limb reproduction (#309 motion-transient manifestations)
 
-    /// AvatarSample_U sleeve/hair vs ARM oracle under a fast oscillating arm
-    /// swing. U's Sleeve chain is parented to the limb it covers, so a STATIC
-    /// pose lets it settle OUTSIDE the arm capsule (nearest +0.022 m). A fast
-    /// swing makes the trailing spring-bone cloth LAG and transiently dip into
-    /// the arm for a few frames before recovering — manifestation 2 of #309.
-    ///
-    /// NOT FIXED BY THIS PR. This test stays RED on purpose: it guards that the
-    /// sleeve→arm manifestation (#309 #2) still reproduces. Arm capsules were
-    /// DROPPED — a frequency sweep proved they cannot be validated as an
-    /// improvement: the synthetic capsule deflects U's stiff 3-joint `Sleeve`
-    /// whip and the augmented peak is non-monotonic in frequency, frequently
-    /// WORSE than coarse (root cause is PBD-without-CCD, not geometry). Closing
-    /// this residual is a CCD/substep follow-up tracked on #309.
+    /// The Sleeve chains have no authored collider groups. Without generated
+    /// protection, both clocks must reproduce the same sleeve trajectory.
     @MainActor
-    func testU_armSwing_currentColliders_penetrateArm() async throws {
-        let (peak, frames, total) = try await measurePeakLimbPenetration(
+    func testU_armSwing_unassignedSleevesMatchRawReference() async throws {
+        let path = getTestModelPath("AvatarSample_U_1.0.vrm.glb")
+        let clip = DynamicPoseFactory.armSwingFast()
+        let raw = try await measurePeakLimbPenetration(
+            modelPath: path, oracleName: "avatar_u_skin_reference",
+            clip: clip, augment: false, mode: .vrm1Reference)
+        let fixed = try await measurePeakLimbPenetration(
+            modelPath: path, oracleName: "avatar_u_skin_reference",
+            clip: clip, augment: false, mode: .vrm1Fixed60)
+
+        XCTAssertGreaterThan(raw.peak, Self.penetrationTolerance)
+        XCTAssertEqual(raw.penetratingFrames, 55)
+        XCTAssertEqual(raw.sleevePenetratingFrames, 55)
+        XCTAssertEqual(fixed.penetratingFrames, raw.penetratingFrames)
+        XCTAssertEqual(fixed.sleevePenetratingFrames, raw.sleevePenetratingFrames)
+        XCTAssertEqual(fixed.sleeveSamples.count, raw.sleeveSamples.count)
+        for (index, pair) in zip(fixed.sleeveSamples, raw.sleeveSamples).enumerated() where pair.0 != pair.1 {
+            XCTFail("Sleeve sample \(index) differs at the bit level. Fixed \(pair.0), raw \(pair.1)")
+            break
+        }
+    }
+
+    /// The #313 re-entry budget applies to playback with body protection.
+    @MainActor
+    func testU_armSwing_protectedReentryStaysBounded() async throws {
+        let result = try await measurePeakLimbPenetration(
             modelPath: getTestModelPath("AvatarSample_U_1.0.vrm.glb"),
             oracleName: "avatar_u_skin_reference",
-            clip: DynamicPoseFactory.armSwingFast(), augment: false)
-        print("[#309 repro] U armSwing current-collider LIMB peak=\(peak)m frames=\(frames)/\(total)")
-        XCTAssertGreaterThan(peak, 0.005,
-            "Expected sleeve/hair to transiently penetrate the ARM oracle during a fast arm swing with coarse colliders (peak \(peak)m over \(frames)/\(total) frames).")
+            clip: DynamicPoseFactory.armSwingFast(), augment: true)
+        XCTAssertLessThanOrEqual(result.penetratingFrames, 19,
+            "Fast arm swings must stay within 19 penetrating frames per 180-frame clip")
+        XCTAssertEqual(result.penetratingFrames, 0, "Default playback must keep all 180 frames clear")
+        XCTAssertLessThan(result.peak, 0.035,
+            "Synthetic arm colliders must keep peak penetration below 35 mm (#321)")
     }
 
-    /// Behavioral guard for the #313 post-collision velocity correction. The
-    /// collision kernels now bleed the INWARD component of a joint's implicit
-    /// Verlet velocity when a collider pushes it out (`applyVelocityCorrection`
-    /// in `SpringBoneCollision.metal`), so a cloth joint that whips into the
-    /// body during a fast arm swing no longer carries momentum straight back in
-    /// next substep. This does NOT change the arm PEAK (the arm itself has no
-    /// collider — see `testU_armSwing_currentColliders_penetrateArm`), but it
-    /// measurably reduces the number of frames the swinging sleeve/hair
-    /// re-penetrates the LIMB oracle by shedding the re-entry momentum against
-    /// the authored torso/body colliders it does touch.
-    ///
-    /// BASELINE RE-DERIVED FOR #396/#397. Before per-substep buffer segmentation
-    /// the floor here was 13/180 (against 18/180 with the correction disabled).
-    /// It is now 19/180, and the bound moved 16 → 19 to match. That is a real
-    /// shift in this configuration, not a slipped guard, and the measurements
-    /// behind it are on #397:
-    ///
-    /// - The correction still engages. On post-#396 code, stubbing
-    ///   `applyVelocityCorrection` to an early return gives 23/180 against
-    ///   19/180 with it intact — a 4-frame benefit, versus 5 frames before.
-    /// - This test runs `augment: false`, so no synthetic colliders and no swept
-    ///   CCD (CLAUDE.md §4). It is the coarse-collider repro configuration, not
-    ///   the one #309/#313 shipped. On the augmented path
-    ///   (`testU_armSwing_armColliders_catapultStaysBounded`) the same change
-    ///   took re-entry from 24–27 frames to a flat 9, peak unchanged.
-    /// - Why coarse got worse: the pre-#396 collapse had every substep read the
-    ///   collider at its END-of-frame position, which during a fast swing put it
-    ///   ahead of its true mid-frame location and caught cloth early — an
-    ///   accidental, crude CCD. Correct per-substep interpolation removes that,
-    ///   exposing the ordinary discrete tunneling the synthetic colliders exist
-    ///   to fix.
-    ///
-    /// So a floor of 19 here reflects this configuration losing an accidental
-    /// mitigation it was never supposed to depend on, while the configuration
-    /// that replaced it improved ~3x.
-    ///
-    /// CONTENTION ROBUSTNESS: the min-over-3 below predates #396, when this
-    /// measurement was GPU-nondeterministic and the single-run count flickered
-    /// 13↔18. Segmenting removed the substep race (#394) and the metric is now
-    /// bit-identical run to run — 19/180 with the same peak on every serial run
-    /// measured. The min is kept because it costs little and has not been
-    /// re-validated under `--num-workers 14` contention; if it proves redundant
-    /// there, collapsing this to a single run is a safe simplification.
-    ///
-    /// A genuine regression still raises the floor (the value was 24+ when swept
-    /// CCD wrongly engaged on authored colliders), so the min still trips the
-    /// bound: if the floor regresses to ≥20 the inward-velocity bleed has
-    /// stopped engaging.
-    @MainActor
-    func testU_armSwing_velocityCorrection_reducesReentryFrames() async throws {
-        var minFrames = Int.max
-        var peakAtMin: Float = 0
-        let total = 180
-        for _ in 0..<3 {
-            let (peak, frames, _) = try await measurePeakLimbPenetration(
-                modelPath: getTestModelPath("AvatarSample_U_1.0.vrm.glb"),
-                oracleName: "avatar_u_skin_reference",
-                clip: DynamicPoseFactory.armSwingFast(), augment: false)
-            if frames < minFrames { minFrames = frames; peakAtMin = peak }
-        }
-        print("[#313 guard] U armSwing velocity-correction LIMB min frames=\(minFrames)/\(total) peak@min=\(peakAtMin)m")
-        XCTAssertLessThanOrEqual(minFrames, 19,
-            "Post-collision velocity correction (#313) must keep the contention-free floor of sleeve/hair arm re-entry frames at or below the 19/180 post-#396 baseline (min over 3 runs was \(minFrames)/\(total)). A regression here means the inward-velocity bleed stopped engaging — check it against the 23/180 correction-disabled figure on #397 before re-baselining again.")
-    }
-
-    /// AvatarSample_U skirt vs LEG oracle under a fast oscillating knee-raise
-    /// march. Manifestation 3 of #309. See the report: the skirt hangs well
-    /// outside the tight leg capsule even when the thigh drives up into it, so
-    /// this may NOT reproduce; the harness prints the closest approach.
     @MainActor
     func testU_legMarch_currentColliders_penetrateLeg() async throws {
-        let (peak, frames, total) = try await measurePeakLimbPenetration(
+        let coarse = try await measurePeakLimbPenetration(
             modelPath: getTestModelPath("AvatarSample_U_1.0.vrm.glb"),
             oracleName: "avatar_u_skin_reference",
             clip: DynamicPoseFactory.legMarchFast(), augment: false)
-        print("[#309 repro] U legMarch current-collider LIMB peak=\(peak)m frames=\(frames)/\(total)")
-        XCTAssertGreaterThan(peak, 0.005,
-            "Expected skirt to transiently penetrate the LEG oracle during a fast leg march with coarse colliders (peak \(peak)m over \(frames)/\(total) frames).")
+        XCTAssertGreaterThan(coarse.peak, 0.005,
+            "The unprotected march must exercise the leg penetration oracle")
     }
 
-    // MARK: - GREEN gate (augment:true = synthetic leg capsules close the gap)
-
-    /// With augmentation on, the end-to-end LEG capsule (Task 7) drives skirt→leg
-    /// penetration during the fast march from the coarse-collider peak (~23 mm
-    /// over ~5–6 frames) down to a single-frame transient (~10 mm, 1/180) —
-    /// manifestation 3 of #309 substantially mitigated.
-    ///
-    /// HONEST GATE (not a strict zero). The remaining residual is a single-frame
-    /// transient of the same PBD-without-CCD / collider-solver-order class as the
-    /// deferred sleeve→arm case (#309 CCD follow-up): the synthetic leg colliders
-    /// share one group and the solver applies their corrections in buffer-index
-    /// order, so the converged skirt position carries a sub-15 mm transient that a
-    /// plausibly-sized capsule cannot eliminate. A radius sweep confirmed this is
-    /// not a geometry gap — the metric is non-monotonic in radius (0.24→9.9 mm,
-    /// 0.28→10.5 mm) and only reaches 0 mm once the calf radius is inflated past
-    /// ~0.13 m, which is physically implausible (a ~27 cm-diameter calf) and shoves
-    /// the capsule into the contralateral leg. So this gate asserts the real,
-    /// achieved win — a large reduction vs coarse that NEVER worsens — rather than
-    /// a strict zero. Closing the residual needs CCD/substep work, tracked on #309.
-    ///
-    /// The augmented peak is deterministic when run serially (~9.94 mm), but the
-    /// GPU XPBD compute path jitters a couple mm under heavy parallel scheduling
-    /// (`--parallel --num-workers`), so the absolute bound is set to 15 mm with
-    /// margin while staying comfortably below the ~23 mm coarse baseline.
-    @MainActor func testU_legMarch_augmented_noPenetration() async throws {
+    @MainActor
+    func testU_legMarch_augmented_noPenetration() async throws {
         let path = getTestModelPath("AvatarSample_U_1.0.vrm.glb")
-        let (coarsePeak, coarseFrames, _) = try await measurePeakLimbPenetration(
+        let coarse = try await measurePeakLimbPenetration(
             modelPath: path, oracleName: "avatar_u_skin_reference",
             clip: DynamicPoseFactory.legMarchFast(), augment: false)
-        let (peak, frames, total) = try await measurePeakLimbPenetration(
+        let protected = try await measurePeakLimbPenetration(
             modelPath: path, oracleName: "avatar_u_skin_reference",
             clip: DynamicPoseFactory.legMarchFast(), augment: true)
-        print("[#309 green] U legMarch augmented LIMB peak=\(peak)m frames=\(frames)/\(total) (coarse \(coarsePeak)m over \(coarseFrames) frames)")
-        XCTAssertLessThan(peak, coarsePeak * 0.6,
-            "Augmented leg capsules must substantially reduce skirt→leg penetration vs coarse (augmented \(peak)m vs coarse \(coarsePeak)m)")
-        XCTAssertLessThan(peak, 0.015,
-            "Residual leg penetration must be a bounded single-frame transient (peak \(peak)m, \(frames)/\(total) frames)")
-        XCTAssertLessThanOrEqual(frames, 1,
-            "Augmented leg residual must be a single-frame transient, not sustained (\(frames)/\(total) frames)")
+        XCTAssertLessThan(protected.peak, coarse.peak * 0.6)
+        XCTAssertLessThan(protected.peak, 0.015)
+        XCTAssertLessThanOrEqual(protected.penetratingFrames, 1)
     }
 
-    /// AvatarSample_A look-up GREEN gate: with augmentation on, the synthetic
-    /// forward head/brow CAPSULE (Task 8) catches the FRONT head-hugging hair
-    /// chains (the `J_Sec_Hair3` strands) before they sink into the forehead/brow,
-    /// AND the lateral skull SPHERE (#309 follow-up) catches the SIDE-bang temple
-    /// strand (`J_Sec_Hair2_03`, head-local x≈+0.087, ~9 cm off the midline) that
-    /// the midline capsule physically cannot reach. Together they resolve the
-    /// persistent hair→forehead sink AND the lateral temple residual (#309
-    /// manifestation 1, reproduced RED by `testLookUp_currentColliders_penetrate`).
-    ///
-    /// The coarse reproduction has THREE penetrating joints: two FRONT-hair joints
-    /// (`J_Sec_Hair3_02` / `_02_end`) sunk into the brow — eliminated by the
-    /// forward capsule — plus the lateral side-bang strand resting ~5.9 mm inside
-    /// the skull sphere — eliminated by the lateral skull sphere. The sphere is
-    /// sized oracle-blind to the author's own skull estimate (centre +1.0×rHead,
-    /// radius 1.0×rHead), so it reproduces the authored cranium and pushes the
-    /// temple strand cleanly out without floating other hair (the neutral
-    /// regression baseline shifts only the four temple `J_Sec_Hair*_03` strands by
-    /// ≤5 mm). The augmented result is a clean zero on AvatarSample_A.
+    /// A forward brow capsule protects the front strands, and a lateral
+    /// skull sphere reaches the side bang at the temple.
     @MainActor func testLookUp_augmented_noForeheadPenetration() async throws {
         let path = getTestVRM10ModelPath()
         let (coarseRate, coarseWorst) = try await measurePenetrationRate(
@@ -511,29 +385,5 @@ final class SpringBoneStressPosePenetrationTests: XCTestCase {
         // practice; the bound carries margin for GPU parallel-scheduling jitter).
         XCTAssertLessThan(worst, 0.002,
             "Lateral skull sphere must close the temple residual (worst \(worst)m)")
-    }
-
-    // MARK: - #321 hand/arm collider guards (ADR-007 amendment)
-
-    /// ADR-007 bounded-catapult guard for the #321 arm/hand colliders. ADR-007
-    /// (amended) documents that a synthetic arm capsule deflects AvatarSample_U's
-    /// stiff 3-joint sleeve a few mm DEEPER than coarse at the production 120 Hz —
-    /// observed ~26 mm augmented vs ~20–24 mm coarse. That small worsening is
-    /// WITHIN the documented solver-class envelope (UniVRM single-steps coarser
-    /// and catapults at least as hard), so we deliberately do NOT require
-    /// augmented ≤ coarse — that comparison is also GPU-nondeterministic because
-    /// the coarse peak jitters run-to-run. This guard instead pins that the
-    /// catapult stays a BOUNDED transient and never runs away into a deep launch;
-    /// the higher-substep lever (reserved, not required) would remove even this
-    /// residual. A regression here means the synthetic capsule is LAUNCHING the
-    /// sleeve, not merely deflecting it.
-    @MainActor func testU_armSwing_armColliders_catapultStaysBounded() async throws {
-        let path = getTestModelPath("AvatarSample_U_1.0.vrm.glb")
-        let (peak, frames, total) = try await measurePeakLimbPenetration(
-            modelPath: path, oracleName: "avatar_u_skin_reference",
-            clip: DynamicPoseFactory.armSwingFast(), augment: true)
-        print("[#321 catapult] U armSwing augmented LIMB peak=\(peak)m frames=\(frames)/\(total)")
-        XCTAssertLessThan(peak, 0.035,
-            "U sleeve catapult with the synthetic arm colliders must stay a bounded transient (peak \(peak)m over \(frames)/\(total) frames). A runaway here means the capsule is launching the stiff sleeve, not just deflecting it — escalate to the ADR-007 substep lever.")
     }
 }

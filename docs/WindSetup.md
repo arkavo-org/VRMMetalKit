@@ -1,217 +1,60 @@
-# Wind Setup Guide
+# SpringBone wind setup
 
-This guide explains how to configure wind effects for VRM spring bones in apps using VRMMetalKit.
+Wind runs in `.vrm1Fixed60`, the production default, with either collision policy. Raw `.vrm1Reference` playback always sends zero wind to the solver. Changing the collision policy alone cannot enable wind in raw playback.
 
-## Overview
+## Configure and animate wind
 
-VRMMetalKit's wind system provides natural, directional wind that affects hair and clothing spring bones. The system features:
-
-- **Steady directional wind** with organic gust variations (not back-and-forth oscillation)
-- **Per-bone wind influence** to exclude body physics from wind effects
-- **Automatic detection** of body springs (breast/bosom) that shouldn't be affected by wind
-
----
-
-## Basic Setup
-
-### 1. Configure Wind Parameters
-
-After loading a VRM model, configure wind through `springBoneGlobalParams`:
+Enable SpringBone on the renderer. After loading a model, set its wind parameters before the first simulation step. The following example uses a 0.3 m/s wind in the positive world X direction, as in the [directional drift test](../Tests/VRMMetalKitTests/SpringBoneWindBehaviorTests.swift).
 
 ```swift
-guard var params = model.springBoneGlobalParams else { return }
+import VRMMetalKit
 
-// Enable wind
-params.windAmplitude = 60.0      // Strength (scaled for physics)
-params.windFrequency = 2.0       // Gust variation speed
-params.windDirection = simd_normalize(SIMD3<Float>(1, 0, 0.3))  // Direction
-params.windPhase = 0.0           // Time accumulator (update each frame)
+func configureWind(renderer: VRMRenderer, model: VRMModel) {
+    renderer.enableSpringBone = true
+    renderer.springBoneIntegrationMode = .vrm1Fixed60
+    guard var params = model.springBoneGlobalParams else { return }
+    params.windAmplitude = 0.3
+    params.windDirection = SIMD3<Float>(1, 0, 0)
+    params.windFrequency = 1
+    params.windPhase = 0
+    model.springBoneGlobalParams = params
+}
 
-model.springBoneGlobalParams = params
-```
-
-### 2. Update Wind Phase Every Frame
-
-**Critical**: You must increment `windPhase` each frame in your render loop. If `windPhase` stays at zero, `sin(0) = 0` and wind force will be zero.
-
-```swift
-// In your draw/render method
-func draw(in view: MTKView) {
-    let delta = Float(1.0 / 60.0)  // Or actual frame delta time
-
-    if windEnabled, var params = model.springBoneGlobalParams {
-        windTime += delta
-        params.windPhase = windTime
-        model.springBoneGlobalParams = params
-    }
-
-    // ... rest of rendering
+func advanceWind(model: VRMModel, elapsedSeconds: Float) {
+    model.springBoneGlobalParams?.windPhase += elapsedSeconds
 }
 ```
 
----
+Call `advanceWind` once per presented pose before drawing or advancing the simulation. Pass the time since the previous pose, including frames with no physics tick. For offline playback, use the same interval as `renderer.simulationDeltaTime`. The solver interpolates phase at each fixed tick. At 30 fps it samples two ticks per frame.
 
-## Parameter Reference
+- Use a unit vector for `windDirection`. Normalize nonzero inputs before assigning them.
+- Set `windAmplitude` to zero to turn wind off. Hold `windPhase` constant for a steady wind. At phase zero the gust factor is **0.85**.
+- Increase `windFrequency` for faster gusts. It scales the phase of two sine terms, so it does not specify a single cycle rate in Hz.
 
-| Parameter | Type | Description | Typical Range |
-|-----------|------|-------------|---------------|
-| `windAmplitude` | Float | Wind force strength | 40-120 (after scaling) |
-| `windFrequency` | Float | Gust variation speed | 1.5-3.0 |
-| `windPhase` | Float | Time accumulator | Increment by `delta` each frame |
-| `windDirection` | SIMD3<Float> | Normalized wind direction | Unit vector, e.g. `(1, 0, 0)` |
+## How much wind reaches a joint?
 
-### Wind Direction Examples
+[SpringBoneReferenceSupport.swift](../Sources/VRMMetalKit/SpringBoneReferenceSupport.swift) evaluates the gust on the CPU using the interpolated phase for the current tick.
 
 ```swift
-// Wind from the left (character's perspective)
-params.windDirection = simd_normalize(SIMD3<Float>(1, 0, 0))
-
-// Wind from behind with slight leftward angle
-params.windDirection = simd_normalize(SIMD3<Float>(0.3, 0, 1))
-
-// Wind from front-right
-params.windDirection = simd_normalize(SIMD3<Float>(-0.7, 0, -0.7))
+let windTime = globalParams.windFrequency * phase
+let gust = 0.85 + 0.15 * sin(0.5 * windTime) + 0.045 * sin(1.3 * windTime)
+let wind = globalParams.windDirection * (globalParams.windAmplitude * gust)
 ```
 
----
+The gust factor stays within 0.655–1.045, so gusts preserve the direction of a positive wind. [SpringBoneReference.metal](../Sources/VRMMetalKit/Shaders/SpringBoneReference.metal) weights this vector using `smoothstep(0.15, 0.35, joint.dragForce)`. Exposure depends on authored drag, independently of temporary braking, chain names and collision exclusions.
 
-## Amplitude Scaling
+| Authored `dragForce` | Wind exposure |
+| --- | --- |
+| ≤ 0.15 | None |
+| 0.25 | Half |
+| ≥ 0.35 | Full |
 
-The physics shader multiplies wind force by `dtSub²` (approximately 0.00007 at 120Hz substeps). This means raw amplitude values need to be scaled up significantly for visible effects.
+The shader adds `exposure × wind × deltaTime` to the predicted tail **once per 1/60 s tick** before length projection and contacts. At phase zero, the example contributes 4.25 mm per tick at full exposure before constraints. Actual displacement also depends on inertia, stiffness, length, travel limits and contacts.
 
-### Recommended Scaling
-
-Map user-friendly UI values (1-10) to physics values (20-200):
-
-```swift
-// UI slider value (1-10 range)
-let uiWindStrength: Float = 5.0
-
-// Scale for physics engine
-let physicsAmplitude = uiWindStrength * 20.0
-params.windAmplitude = physicsAmplitude
-```
-
-| UI Value | Physics Amplitude | Effect |
-|----------|-------------------|--------|
-| 1 | 20 | Light breeze |
-| 3 | 60 | Gentle wind |
-| 5 | 100 | Moderate wind |
-| 7 | 140 | Strong wind |
-| 10 | 200 | Very strong wind |
-
----
-
-## Wind Behavior
-
-### Natural Gusts
-
-The shader uses a multi-frequency sine combination for organic wind variation:
-
-```metal
-float gust1 = sin(frequency * time);
-float gust2 = sin(frequency * time * 1.7 + 1.3);
-float gust3 = sin(frequency * time * 0.5 + 2.7);
-float gustFactor = 0.6 + 0.25 * gust1 + 0.1 * gust2 + 0.15 * gust3;
-```
-
-This produces:
-- Wind always blowing in the configured direction (no reversal)
-- Intensity varying between ~30% and ~120% of amplitude
-- Natural, non-repetitive gust patterns
-
-### Per-Bone Wind Influence
-
-Each spring bone has a `windInfluence` factor (0.0 to 1.0):
-- `1.0` = Full wind effect (hair, clothing, accessories)
-- `0.0` = No wind effect (body physics)
-
-### Automatic Body Physics Detection
-
-VRMMetalKit derives `windInfluence` from each joint's `dragForce` property (a VRM standard field):
-
-| dragForce | windInfluence | Example |
-|-----------|---------------|---------|
-| < 0.15 | 0.0 | Body physics (breast ~0.05) |
-| 0.15 - 0.35 | 0.0 - 1.0 | Gradual transition |
-| > 0.35 | 1.0 | Hair (~0.40), clothing |
-
-This approach uses physics properties rather than spring names, making it:
-- **Reliable**: Works with any VRM regardless of naming conventions
-- **Physically correct**: `dragForce` represents air resistance - high drag catches wind, low drag doesn't
-- **Smooth**: Gradual transition prevents harsh cutoffs
-
----
-
-## Complete Implementation Example
-
-```swift
-class Renderer: NSObject, MTKViewDelegate {
-    var model: VRMModel?
-
-    // Wind state
-    var windEnabled = false
-    var windStrength: Float = 3.0  // UI value (1-10)
-    var windDirection = SIMD3<Float>(1, 0, 0.3)
-    private var windTime: Float = 0
-
-    /// Call when wind settings change
-    func updateWind() {
-        guard let model = model,
-              var params = model.springBoneGlobalParams else { return }
-
-        if windEnabled {
-            params.windAmplitude = windStrength * 20.0  // Scale for physics
-            params.windDirection = simd_normalize(windDirection)
-            params.windFrequency = 2.0
-            params.windPhase = windTime
-        } else {
-            params.windAmplitude = 0
-            windTime = 0  // Reset phase when disabled
-        }
-
-        model.springBoneGlobalParams = params
-    }
-
-    func draw(in view: MTKView) {
-        guard let model = model else { return }
-
-        let delta: Float = 1.0 / 60.0  // Or compute actual delta
-
-        // Update wind phase each frame (critical!)
-        if windEnabled, var params = model.springBoneGlobalParams {
-            windTime += delta
-            params.windPhase = windTime
-            model.springBoneGlobalParams = params
-        }
-
-        // ... animation updates, rendering, etc.
-    }
-}
-```
-
----
+Set amplitude directly in m/s. Remove any inverse-timestep or presentation-rate scaling from older integrations. Tune against the intended model and pose with an otherwise identical zero-wind run.
 
 ## Troubleshooting
 
-### Wind Has No Effect
+If a chain stays still, check the integration mode, `enableSpringBone`, active quality tier, model spring data, direction, amplitude and authored drag. For a low-drag joint, raising amplitude cannot overcome zero exposure. If gusts vary with frame rate, verify that the host advances phase only once per pose using actual elapsed time.
 
-1. **Check `windPhase` is updating**: Must increment each frame
-2. **Check `windAmplitude`**: Should be 40+ after scaling
-3. **Check model has spring bones**: Not all VRM models have physics
-4. **Verify `windInfluence`**: Body springs have 0.0 by design
-
-### Wind Oscillates Back and Forth
-
-This was the old behavior (pre-0.6.1). Update to latest VRMMetalKit for steady directional wind with gusts.
-
-### Body Parts Affected by Wind
-
-Wind influence is derived from `dragForce`. Body physics typically have low drag (~0.05) and are automatically excluded. If a spring is incorrectly affected by wind, check its `dragForce` value in the VRM file - values below 0.15 will have zero wind influence.
-
----
-
-## Version History
-
-- **0.6.1**: Natural gust pattern, per-bone wind influence, automatic body physics exclusion
-- **0.6.0**: Basic wind support with sine oscillation
+For temporary gusts and other runtime inputs, see the [SpringBone physics article](../Sources/VRMMetalKit/VRMMetalKit.docc/Articles/SpringBonePhysics.md#runtime-controls) and the [2.0 migration guide](MIGRATING_TO_2_0.md#springbone).

@@ -30,10 +30,7 @@ import simd
 ///
 /// Metric: a (frame × non-root hair joint) sample counts as penetration when the
 /// joint center is MORE THAN 5 mm inside a capsule (distance to the capsule axis
-/// < radius − 5 mm). The raw `d < radius` metric is NOT gated: the XPBD solver
-/// parks resting contact a hair's breadth under the surface, so shallow `d < r`
-/// samples persist even in fully-protected runs (augment-on raw rates measure
-/// 0.3–5.3%). Depth past 5 mm is what reads as clip-through.
+/// < radius − 5 mm). Shallow resting contacts can lie just inside the surface.
 ///
 /// Measured on this tree (Walk.vrma, 150 frames):
 ///   H (AvatarSample_H_1.0.vrm):  off 7.82% (worst 83 mm)  →  on 0.00% (0/8850)

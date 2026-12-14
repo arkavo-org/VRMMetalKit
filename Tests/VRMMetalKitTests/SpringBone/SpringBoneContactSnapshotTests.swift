@@ -75,14 +75,14 @@ final class SpringBoneContactSnapshotTests: XCTestCase {
         // Advance one frame.
         system.update(model: model, deltaTime: 1.0 / 60.0, commandBuffer: nil)
         system.waitForPendingFrame()
-        let before = model.springBoneBuffers?.getCurrentPositions() ?? []
+        let before = system.latestSolverSnapshot()
+        let frame = system.latestCompletedFrame
         XCTAssertFalse(before.isEmpty)  // guard: purity must not pass vacuously as 0==0
         // Calling snapshot repeatedly must not change sim state.
         for _ in 0..<5 { _ = system.contactColliderSnapshot(model: model) }
-        let after = model.springBoneBuffers?.getCurrentPositions() ?? []
+        let after = system.latestSolverSnapshot()
+        XCTAssertEqual(system.latestCompletedFrame, frame)
         XCTAssertEqual(before.count, after.count)
-        for i in before.indices {
-            XCTAssertEqual(before[i], after[i], "snapshot must not perturb bone positions")
-        }
+        XCTAssertEqual(before, after, "snapshot must not perturb a completed solver frame")
     }
 }

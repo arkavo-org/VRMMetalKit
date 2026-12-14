@@ -32,17 +32,7 @@ final class SpringBoneCollisionGroupTests: XCTestCase {
         self.commandQueue = queue
     }
 
-    /// Run `frameCount` frames using a host-owned `MTLCommandBuffer` per
-    /// frame so each frame's GPU work is deterministically complete
-    /// before the next CPU read. Replaces the previous
-    /// `for { update(...) } Thread.sleep(0.2); writeBonesToNodes(...)`
-    /// pattern, which produced flaky tests under load and read
-    /// `bonePosCurr` after a wall-clock guess.
-    ///
-    /// The collision tests only ever inspect `bonePosCurr` (via
-    /// `readBonePositions(model:)`), so `writeBonesToNodes(...)` is no
-    /// longer called here — the bone positions are read straight from
-    /// the GPU buffer after `waitUntilCompleted()`.
+    /// Complete each frame before reading the shared solver outputs.
     private func runSimulation(system: SpringBoneComputeSystem, model: VRMModel,
                                frames: Int, deltaTime: TimeInterval = 1.0 / 60.0) throws {
         for _ in 0..<frames {
@@ -52,7 +42,22 @@ final class SpringBoneCollisionGroupTests: XCTestCase {
             system.update(model: model, deltaTime: deltaTime, commandBuffer: cb)
             cb.commit()
             cb.waitUntilCompleted()
+            XCTAssertNil(cb.error)
         }
+        let springBone = try XCTUnwrap(model.springBone)
+        let spring = try XCTUnwrap(springBone.springs.first)
+        XCTAssertEqual(system.latestSolverSnapshot().first?.worldPositions.count, spring.joints.count)
+        let expected = spring.colliderGroups.flatMap { springBone.colliderGroups[$0].colliders }
+        XCTAssertEqual(try uploadedColliderIndices(system), expected.map(UInt32.init))
+    }
+
+    private func uploadedColliderIndices(_ system: SpringBoneComputeSystem) throws -> [UInt32] {
+        let state = system.referenceState
+        let descriptor = try XCTUnwrap(state.chainDescsBuffer).contents().load(as: ReferenceChainDescGPU.self)
+        let indices = try XCTUnwrap(state.chainColliderIndicesBuffer).contents()
+            .assumingMemoryBound(to: UInt32.self)
+        return Array(UnsafeBufferPointer(start: indices + Int(descriptor.colliderStart),
+                                         count: Int(descriptor.colliderCount)))
     }
 
     // MARK: - Collision Group Filtering Tests
@@ -84,7 +89,7 @@ final class SpringBoneCollisionGroupTests: XCTestCase {
         let model = try buildModelWithColliders(
             boneCount: 3,
             spheres: [
-                (center: SIMD3<Float>(0, 0.8, 0), radius: 0.2, group: 0)
+                (center: SIMD3<Float>(0.04, 0.85, 0), radius: 0.15, group: 0)
             ],
             capsules: [],
             planes: [],
@@ -96,6 +101,9 @@ final class SpringBoneCollisionGroupTests: XCTestCase {
 
         try runSimulation(system: system, model: model, frames: 60)
 
+        for position in readBonePositions(model: model) {
+            XCTAssertEqual(position.x, 0, accuracy: 1e-6)
+        }
         verifyNoNaNPositions(model: model)
     }
 
@@ -164,14 +172,12 @@ final class SpringBoneCollisionGroupTests: XCTestCase {
 
     // MARK: - Sphere Collider Tests
 
-    /// Test sphere collider affects bone positions during simulation
-    /// Note: Due to soft physics and constraint relaxation, bones may not be pushed
-    /// completely outside the collider - this test verifies the collider has an effect
+    /// An off-axis overlap must deflect the chain even with a fixed segment length.
     func testSphereColliderPushesOutPenetratingBone() throws {
         let model = try buildModelWithColliders(
             boneCount: 3,
             spheres: [
-                (center: SIMD3<Float>(0, 0.85, 0), radius: 0.15, group: 0)
+                (center: SIMD3<Float>(0.04, 0.85, 0), radius: 0.15, group: 0)
             ],
             capsules: [],
             planes: [],
@@ -188,6 +194,7 @@ final class SpringBoneCollisionGroupTests: XCTestCase {
         verifyNoNaNPositions(model: model)
 
         XCTAssertFalse(positions.isEmpty, "Should have bone positions")
+        XCTAssertTrue(positions.contains { $0.x < -0.001 }, "The sphere must deflect at least one joint")
         for pos in positions {
             XCTAssertLessThan(simd_length(pos), 100.0, "Bone position should be reasonable")
         }
@@ -588,10 +595,15 @@ final class SpringBoneCollisionGroupTests: XCTestCase {
         var vrmColliders: [VRMCollider] = []
         var groupToColliders: [UInt32: [Int]] = [:]
 
+        // The fixture specifies world positions. Anchor shapes to an identity node.
+        let anchor = try createGLTFNode(name: "colliderAnchor", translation: .zero)
+        model.nodes.append(VRMNode(index: boneCount, gltfNode: anchor))
+        model.nodes[boneCount].updateWorldTransform()
+
         for sphere in spheres {
             let colliderIndex = vrmColliders.count
             vrmColliders.append(VRMCollider(
-                node: 0,
+                node: boneCount,
                 shape: .sphere(offset: sphere.center, radius: sphere.radius)
             ))
             groupToColliders[sphere.group, default: []].append(colliderIndex)
@@ -600,7 +612,7 @@ final class SpringBoneCollisionGroupTests: XCTestCase {
         for capsule in capsules {
             let colliderIndex = vrmColliders.count
             vrmColliders.append(VRMCollider(
-                node: 0,
+                node: boneCount,
                 shape: .capsule(offset: capsule.p0, radius: capsule.radius, tail: capsule.p1)
             ))
             groupToColliders[capsule.group, default: []].append(colliderIndex)
@@ -609,20 +621,15 @@ final class SpringBoneCollisionGroupTests: XCTestCase {
         for plane in planes {
             let colliderIndex = vrmColliders.count
             vrmColliders.append(VRMCollider(
-                node: 0,
+                node: boneCount,
                 shape: .plane(offset: plane.point, normal: plane.normal)
             ))
             groupToColliders[plane.group, default: []].append(colliderIndex)
         }
 
-        var vrmColliderGroups: [VRMColliderGroup] = []
-        let sortedGroups = groupToColliders.keys.sorted()
-        var groupIndexMap: [UInt32: Int] = [:]
-
-        for (idx, groupId) in sortedGroups.enumerated() {
-            let colliders = groupToColliders[groupId] ?? []
-            vrmColliderGroups.append(VRMColliderGroup(name: "Group\(groupId)", colliders: colliders))
-            groupIndexMap[groupId] = idx
+        let groupCount = groupToColliders.keys.max().map { Int($0) + 1 } ?? 0
+        let vrmColliderGroups = (0..<groupCount).map { index in
+            VRMColliderGroup(name: "Group\(index)", colliders: groupToColliders[UInt32(index)] ?? [])
         }
 
         var joints: [VRMSpringJoint] = []
@@ -643,49 +650,13 @@ final class SpringBoneCollisionGroupTests: XCTestCase {
         var spring = VRMSpring(name: "TestSpring")
         spring.joints = joints
 
-        var colliderGroupIndices: [Int] = []
-        for bit in 0..<32 {
-            if (boneColliderGroupMask & (1 << bit)) != 0 {
-                if let idx = groupIndexMap[UInt32(bit)] {
-                    colliderGroupIndices.append(idx)
-                }
-            }
-        }
-
-        if boneColliderGroupMask == 0xFFFFFFFF {
-            colliderGroupIndices = Array(0..<vrmColliderGroups.count)
-        }
-
-        spring.colliderGroups = colliderGroupIndices
+        spring.colliderGroups = vrmColliderGroups.indices.filter { boneColliderGroupMask & (1 << $0) != 0 }
         springBone.springs = [spring]
         model.springBone = springBone
 
         model.device = device
-
-        let buffers = SpringBoneBuffers(device: device)
-        buffers.allocateBuffers(
-            numBones: boneCount,
-            numSpheres: spheres.count,
-            numCapsules: capsules.count,
-            numPlanes: planes.count
-        )
-        model.springBoneBuffers = buffers
-
-        let globalParams = SpringBoneGlobalParams(
-            gravity: SIMD3<Float>(0, -9.8, 0),
-            dtSub: Float(1.0 / 120.0),
-            windAmplitude: 0.0,
-            windFrequency: 0.0,
-            windPhase: 0.0,
-            windDirection: SIMD3<Float>(1, 0, 0),
-            substeps: 1,
-            numBones: UInt32(boneCount),
-            numSpheres: UInt32(spheres.count),
-            numCapsules: UInt32(capsules.count),
-            numPlanes: UInt32(planes.count)
-        )
-        model.springBoneGlobalParams = globalParams
-
+        try model.initializeSpringBoneGPUSystem(device: device, augmentColliders: false)
+        model.springBoneGlobalParams?.gravity = SIMD3<Float>(0, -9.8, 0)
         return model
     }
 
@@ -746,26 +717,8 @@ final class SpringBoneCollisionGroupTests: XCTestCase {
         model.springBone = springBone
 
         model.device = device
-
-        let buffers = SpringBoneBuffers(device: device)
-        buffers.allocateBuffers(numBones: 3, numSpheres: 0, numCapsules: 1, numPlanes: 0)
-        model.springBoneBuffers = buffers
-
-        let globalParams = SpringBoneGlobalParams(
-            gravity: SIMD3<Float>(0, -9.8, 0),
-            dtSub: Float(1.0 / 120.0),
-            windAmplitude: 0.0,
-            windFrequency: 0.0,
-            windPhase: 0.0,
-            windDirection: SIMD3<Float>(1, 0, 0),
-            substeps: 1,
-            numBones: 3,
-            numSpheres: 0,
-            numCapsules: 1,
-            numPlanes: 0
-        )
-        model.springBoneGlobalParams = globalParams
-
+        try model.initializeSpringBoneGPUSystem(device: device, augmentColliders: false)
+        model.springBoneGlobalParams?.gravity = SIMD3<Float>(0, -9.8, 0)
         return model
     }
 
@@ -796,15 +749,10 @@ final class SpringBoneCollisionGroupTests: XCTestCase {
     // MARK: - Multi-group collider membership mask (32-bit groupMask)
 
     /// Builds a minimal 3-joint chain with two sphere colliders and five collider
-    /// groups, laid out so group INDICES are exact (no sorted-remap like
-    /// `buildModelWithColliders`):
+    /// groups, with one collider shared between two of the groups.
     ///   - collider 0 ("shared") is a member of group 1 AND group 4
     ///   - collider 1 ("single") is a member of group 2 only
-    ///   - the one spring chain references ONLY group 4
-    /// Under the pre-fix first-group-only upload, collider 0 would carry just bit
-    /// 1 and the chain (mask bit 4) could never collide with it; the 32-bit
-    /// `groupMask` must carry the OR of ALL memberships.
-    private func buildModelWithMultiGroupColliders() throws -> VRMModel {
+    private func buildModelWithMultiGroupColliders(groups: [Int]) throws -> VRMModel {
         let builder = VRMBuilder()
         let model = try builder.setSkeleton(.defaultHumanoid).build()
 
@@ -850,79 +798,49 @@ final class SpringBoneCollisionGroupTests: XCTestCase {
         }
         var spring = VRMSpring(name: "TestSpring")
         spring.joints = joints
-        spring.colliderGroups = [4]   // references ONLY group 4
+        spring.colliderGroups = groups
         springBone.springs = [spring]
         model.springBone = springBone
 
         model.device = device
-
-        let buffers = SpringBoneBuffers(device: device)
-        buffers.allocateBuffers(numBones: 3, numSpheres: 2, numCapsules: 0, numPlanes: 0)
-        model.springBoneBuffers = buffers
-
-        model.springBoneGlobalParams = SpringBoneGlobalParams(
-            gravity: SIMD3<Float>(0, -9.8, 0),
-            dtSub: Float(1.0 / 120.0),
-            windAmplitude: 0.0,
-            windFrequency: 0.0,
-            windPhase: 0.0,
-            windDirection: SIMD3<Float>(1, 0, 0),
-            substeps: 1,
-            numBones: 3,
-            numSpheres: 2,
-            numCapsules: 0,
-            numPlanes: 0
-        )
+        try model.initializeSpringBoneGPUSystem(device: device, augmentColliders: false)
+        model.springBoneGlobalParams?.gravity = SIMD3<Float>(0, -9.8, 0)
         return model
     }
 
-    private func readUploadedSpheres(model: VRMModel) throws -> [SphereCollider] {
-        let buffers = try XCTUnwrap(model.springBoneBuffers)
-        let buffer = try XCTUnwrap(buffers.sphereColliders)
-        XCTAssertEqual(buffers.numSpheres, 2)
-        let ptr = buffer.contents().bindMemory(to: SphereCollider.self, capacity: buffers.numSpheres)
-        return Array(UnsafeBufferPointer(start: ptr, count: buffers.numSpheres))
-    }
-
-    /// A collider shared by groups 1 and 4 must upload with
-    /// `groupMask == (1<<1) | (1<<4)` — the OR of ALL its memberships — so a
-    /// spring referencing only group 4 still collides with it (the shader
-    /// filters on `(boneMask & collider.groupMask) != 0`).
+    /// Group masks drive sleep and wake. The solver uses an ordered index span.
     func testSharedColliderUploadsOROfGroupMembershipMasks() throws {
-        let model = try buildModelWithMultiGroupColliders()
+        let model = try buildModelWithMultiGroupColliders(groups: [4])
         let system = try SpringBoneComputeSystem(device: device)
         try system.populateSpringBoneData(model: model)
+        try runSimulation(system: system, model: model, frames: 1)
 
-        let spheres = try readUploadedSpheres(model: model)
-        // Both colliders are spheres, so buffer slots match collider indices.
-        XCTAssertEqual(spheres[0].groupMask, UInt32(1 << 1) | UInt32(1 << 4),
-            "shared collider must carry the OR of its group memberships (bits 1 and 4); "
-            + "first-group-only upload would leave just bit 1 and hide it from group-4 springs")
-
-        // The spring references only group 4: its bone mask must have bit 4 set
-        // and bit 1 clear — so the ONLY way the shader matches collider 0 is via
-        // the collider's own bit 4. (The mask also ORs the reserved foreign bit,
-        // which is intentionally not asserted — an unrelated design detail.)
-        let buffers = try XCTUnwrap(model.springBoneBuffers)
-        let paramsBuffer = try XCTUnwrap(buffers.boneParams)
-        let params = paramsBuffer.contents().bindMemory(to: BoneParams.self, capacity: buffers.numBones)
-        for i in 0..<buffers.numBones {
-            XCTAssertNotEqual(params[i].colliderGroupMask & UInt32(1 << 4), 0,
-                "bone \(i): spring references group 4, so bit 4 must be set")
-            XCTAssertEqual(params[i].colliderGroupMask & UInt32(1 << 1), 0,
-                "bone \(i): spring does not reference group 1, so bit 1 must be clear")
-        }
+        let colliders = try XCTUnwrap(system.activeLayout?.authoredColliders)
+        XCTAssertEqual(colliders.count, 2)
+        XCTAssertEqual(colliders.first?.groupMask, UInt32(1 << 1) | UInt32(1 << 4))
+        let mask = try XCTUnwrap(system.testChainColliderMasks.first)
+        XCTAssertNotEqual(mask & UInt32(1 << 4), 0)
+        XCTAssertEqual(mask & UInt32(1 << 1), 0)
+        XCTAssertEqual(try uploadedColliderIndices(system), [0])
     }
 
-    /// Equivalence for the common case: a collider in exactly one group keeps
-    /// exactly that group's bit in the uploaded buffer.
     func testSingleGroupColliderUploadsExactlyItsGroupBit() throws {
-        let model = try buildModelWithMultiGroupColliders()
+        let model = try buildModelWithMultiGroupColliders(groups: [2])
         let system = try SpringBoneComputeSystem(device: device)
         try system.populateSpringBoneData(model: model)
+        try runSimulation(system: system, model: model, frames: 1)
 
-        let spheres = try readUploadedSpheres(model: model)
-        XCTAssertEqual(spheres[1].groupMask, UInt32(1 << 2),
-            "single-group collider must carry exactly its one membership bit")
+        let colliders = try XCTUnwrap(system.activeLayout?.authoredColliders)
+        XCTAssertEqual(colliders.count, 2)
+        XCTAssertEqual(colliders.last?.groupMask, UInt32(1 << 2))
+        XCTAssertEqual(try uploadedColliderIndices(system), [1])
+    }
+
+    func testSharedColliderPreservesAuthoredGroupOrderAndRepetition() throws {
+        let model = try buildModelWithMultiGroupColliders(groups: [4, 2, 1])
+        let system = try SpringBoneComputeSystem(device: device)
+        try system.populateSpringBoneData(model: model)
+        try runSimulation(system: system, model: model, frames: 1)
+        XCTAssertEqual(try uploadedColliderIndices(system), [0, 1, 0])
     }
 }

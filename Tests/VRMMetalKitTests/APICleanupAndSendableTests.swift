@@ -190,14 +190,15 @@ final class APICleanupAndSendableTests: XCTestCase {
         _ = assertSendable(VRMAnimationState.BoneTransform())
         _ = assertSendable(MToonMaterialUniforms())
         _ = assertSendable(PlaneCollider(floorY: 0))
-        _ = assertSendable(BoneParams(
-            stiffness: 1, drag: 0.4, radius: 0.05, parentIndex: 0xFFFFFFFF,
-            gravityPower: 0, colliderGroupMask: 1, gravityDir: [0, -1, 0], angleLimit: 0
+        _ = assertSendable(VRMSpringBoneIntegrationMode.vrm1Fixed60)
+        _ = assertSendable(ReferenceStepParamsGPU(
+            externalForce: .zero, deltaTime: 1 / 60, numChains: 1, traceEnabled: 0,
+            numBones: 2, wind: .zero, dragMultiplier: 1
         ))
         _ = assertSendable(SpringBoneGlobalParams(
-            gravity: .zero, dtSub: 1.0 / 120.0, windAmplitude: 0, windFrequency: 1,
-            windPhase: 0, windDirection: [1, 0, 0], substeps: 2,
-            numBones: 0, numSpheres: 0, numCapsules: 0, numPlanes: 0, settlingFrames: 0
+            gravity: .zero, windAmplitude: 0, windFrequency: 1,
+            windPhase: 0, windDirection: [1, 0, 0],
+            numBones: 0, numSpheres: 0, numCapsules: 0, numPlanes: 0
         ))
     }
 }

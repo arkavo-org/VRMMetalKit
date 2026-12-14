@@ -15,6 +15,7 @@
 //
 
 import XCTest
+import Metal
 import simd
 import CoreGraphics
 import ImageIO
@@ -240,111 +241,74 @@ final class LoaderFuzzTests: XCTestCase {
         XCTAssertEqual(positions.count, 0, "Zero-bone buffer should return empty positions")
     }
 
-    /// Bone 0's parent = Bone 1, Bone 1's parent = Bone 0. A degenerate VRM
-    /// shouldn't crash the parameter upload path. (Whether the GPU shader
-    /// converges is a separate concern — that's the regression gate in #162.)
-    func testFuzzSpringBone_CircularParentChain() throws {
-        guard let device = device else { throw XCTSkip("Metal device not available") }
-
-        let buffers = SpringBoneBuffers(device: device)
-        buffers.allocateBuffers(numBones: 2, numSpheres: 0, numCapsules: 0, numPlanes: 0)
-
-        let circularParams: [BoneParams] = [
-            BoneParams(stiffness: 1.0, drag: 0.5, radius: 0.02, parentIndex: 1,
-                       gravityPower: 1.0, colliderGroupMask: 0xFFFFFFFF,
-                       gravityDir: SIMD3<Float>(0, -1, 0)),
-            BoneParams(stiffness: 1.0, drag: 0.5, radius: 0.02, parentIndex: 0,
-                       gravityPower: 1.0, colliderGroupMask: 0xFFFFFFFF,
-                       gravityDir: SIMD3<Float>(0, -1, 0)),
-        ]
-        buffers.updateBoneParameters(circularParams)
-        // No crash on parameter upload is the pass.
-    }
-
-    /// Bone N's parent = N (self-referential). Same invariant as above.
-    func testFuzzSpringBone_SelfReferencingParent() throws {
-        guard let device = device else { throw XCTSkip("Metal device not available") }
-
-        let buffers = SpringBoneBuffers(device: device)
-        buffers.allocateBuffers(numBones: 3, numSpheres: 0, numCapsules: 0, numPlanes: 0)
-
-        let selfRefParams = (0..<3).map { i in
-            BoneParams(stiffness: 1.0, drag: 0.5, radius: 0.02, parentIndex: UInt32(i),
-                       gravityPower: 1.0, colliderGroupMask: 0xFFFFFFFF,
-                       gravityDir: SIMD3<Float>(0, -1, 0))
+    private func uploadedParentIndices(_ chains: [[Int]]) throws -> [UInt32] {
+        guard let device else { throw XCTSkip("Metal device not available") }
+        let model = try SpringBoneTestFixtures.makeVerticalChain(device: device, boneCount: 4)
+        var springBone = VRMSpringBone()
+        springBone.springs = chains.enumerated().map { i, nodes in
+            var spring = VRMSpring(name: "Chain \(i)")
+            spring.joints = nodes.map { VRMSpringJoint(node: $0) }
+            return spring
         }
-        buffers.updateBoneParameters(selfRefParams)
+        model.springBone = springBone
+        try model.initializeSpringBoneGPUSystem(device: device, augmentColliders: false)
+        let system = try SpringBoneComputeSystem(device: device)
+        try system.populateSpringBoneData(model: model)
+        let queue = try XCTUnwrap(device.makeCommandQueue())
+        let cb = try SpringBoneTestFixtures.runFrame(system: system, model: model, commandQueue: queue)
+        XCTAssertNil(cb.error)
+        let buffer = try XCTUnwrap(system.referenceState.chainDescsBuffer)
+        let uploaded = buffer.contents().assumingMemoryBound(to: ReferenceChainDescGPU.self)
+        return system.referenceState.chainMeta.indices.map { uploaded[$0].parentDepBoneIndex }
     }
 
-    /// Parent index that wraps around past UInt32.max (interpreted from a
-    /// negative Int in JSON via overflow). Must not crash collider/joint upload.
+    func testFuzzSpringBone_CircularParentChain() throws {
+        // In a 0→1→2→3 hierarchy, each spring owns the parent of the other
+        // spring's root. The solver must break the cycle before dispatch.
+        XCTAssertEqual(try uploadedParentIndices([[1, 2], [3, 0]]), [.max, 1])
+    }
+
+    func testFuzzSpringBone_SelfReferencingParent() throws {
+        XCTAssertEqual(try uploadedParentIndices([[1, 0]]), [.max])
+    }
+
     func testFuzzSpringBone_ParentIndexOverflow() throws {
-        guard let device = device else { throw XCTSkip("Metal device not available") }
-
-        let buffers = SpringBoneBuffers(device: device)
-        buffers.allocateBuffers(numBones: 2, numSpheres: 0, numCapsules: 0, numPlanes: 0)
-
-        let overflowParams = [
-            BoneParams(stiffness: 1.0, drag: 0.5, radius: 0.02, parentIndex: UInt32.max,
-                       gravityPower: 1.0, colliderGroupMask: 0xFFFFFFFF,
-                       gravityDir: SIMD3<Float>(0, -1, 0)),
-            BoneParams(stiffness: 1.0, drag: 0.5, radius: 0.02, parentIndex: UInt32.max - 1,
-                       gravityPower: 1.0, colliderGroupMask: 0xFFFFFFFF,
-                       gravityDir: SIMD3<Float>(0, -1, 0)),
-        ]
-        // The "no parent" sentinel is 0xFFFFFFFF (see SpringBonePredict.metal:62),
-        // so UInt32.max is actually the legitimate "root" — but UInt32.max - 1
-        // is a bogus reference. Must not crash either way.
-        buffers.updateBoneParameters(overflowParams)
+        let invalid = [Int(UInt32.max), Int(UInt32.max - 1)]
+        XCTAssertEqual(try uploadedParentIndices([invalid]), [.max])
     }
 
-    /// NaN/Inf in sphere colliders, capsule colliders, AND plane colliders.
-    /// Existing test in FuzzingTests covers sphere only.
     func testFuzzSpringBone_NaNCollidersAllShapes() throws {
-        guard let device = device else { throw XCTSkip("Metal device not available") }
-
-        let buffers = SpringBoneBuffers(device: device)
-        buffers.allocateBuffers(numBones: 1, numSpheres: 2, numCapsules: 2, numPlanes: 2)
-
-        let nanSpheres = [
-            SphereCollider(center: SIMD3<Float>(.nan, .nan, .nan), radius: 1.0, groupMask: 1),
-            SphereCollider(center: SIMD3<Float>(.infinity, 0, 0), radius: .nan, groupMask: 1),
+        guard let device else { throw XCTSkip("Metal device not available") }
+        let shapes: [VRMColliderShape] = [
+            .sphere(offset: [.nan, .nan, .nan], radius: 1),
+            .sphere(offset: [.infinity, 0, 0], radius: .nan),
+            .capsule(offset: [.nan, 0, 0], radius: 1, tail: [0, .nan, 0]),
+            .capsule(offset: .zero, radius: -1, tail: [.infinity, 0, 0]),
+            .plane(offset: [.nan, .nan, .nan], normal: [0, 1, 0]),
+            .plane(offset: .zero, normal: [.nan, .nan, .nan])
         ]
-        let nanCapsules = [
-            CapsuleCollider(p0: SIMD3<Float>(.nan, 0, 0),
-                            p1: SIMD3<Float>(0, .nan, 0),
-                            radius: 1.0, groupMask: 1),
-            CapsuleCollider(p0: .zero, p1: SIMD3<Float>(.infinity, 0, 0),
-                            radius: -1.0, groupMask: 1),
-        ]
-        let nanPlanes = [
-            PlaneCollider(point: SIMD3<Float>(.nan, .nan, .nan),
-                          normal: SIMD3<Float>(0, 1, 0), groupMask: 1),
-            PlaneCollider(point: .zero,
-                          normal: SIMD3<Float>(.nan, .nan, .nan), groupMask: 1),
-        ]
-
-        buffers.updateSphereColliders(nanSpheres)
-        buffers.updateCapsuleColliders(nanCapsules)
-        buffers.updatePlaneColliders(nanPlanes)
-        // No crash on upload = pass.
+        let uploaded = try uploadedFuzzColliders(device: device, shapes: shapes)
+        XCTAssertEqual(uploaded.map(\.shapeType), [0, 0, 2, 2, 4, 4])
+        guard uploaded.count == shapes.count else { return }
+        XCTAssertTrue(uploaded[0].p0.x.isNaN)
+        XCTAssertTrue(uploaded[1].radius.isNaN)
+        XCTAssertTrue(uploaded[2].p0.x.isNaN)
+        XCTAssertTrue(uploaded[2].p1.y.isNaN)
+        XCTAssertEqual(uploaded[3].radius, -1)
+        XCTAssertTrue(uploaded[4].p0.x.isNaN)
+        XCTAssertEqual(uploaded[5].p1, [0, 1, 0])
     }
 
-    /// Many bones (1024+) with all-zero bind directions. Tests bind-direction
-    /// normalization fallback path under stress.
     func testFuzzSpringBone_ZeroBindDirectionsAtScale() throws {
-        guard let device = device else { throw XCTSkip("Metal device not available") }
-
-        let bones = 1024
-        let buffers = SpringBoneBuffers(device: device)
-        buffers.allocateBuffers(numBones: bones, numSpheres: 0, numCapsules: 0, numPlanes: 0)
-
-        let zeroDirs = Array(repeating: SIMD3<Float>.zero, count: bones)
-        buffers.updateBindDirections(zeroDirs)
-
-        // The implementation should substitute a default for zero-length dirs.
-        // We don't assert on the exact substituted value — just that the upload
-        // returned without crashing the test process.
+        guard let device else { throw XCTSkip("Metal device not available") }
+        let joints = (0..<1024).map { VRMSpringJoint(node: $0) }
+        let (_, system) = try SpringBoneTestFixtures.makePopulatedSystem(
+            device: device, joints: joints, boneOffset: .zero)
+        let buffer = try XCTUnwrap(system.referenceState.jointDescsBuffer)
+        let uploaded = buffer.contents().assumingMemoryBound(to: ReferenceJointDescGPU.self)
+        for i in joints.indices {
+            XCTAssertEqual(uploaded[i].boneAxis, [0, -1, 0])
+        }
     }
 
     // MARK: - Helpers

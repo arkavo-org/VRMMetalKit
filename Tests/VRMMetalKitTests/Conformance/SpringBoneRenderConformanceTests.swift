@@ -51,12 +51,6 @@ final class SpringBoneRenderConformanceTests: XCTestCase {
 
     /// VMK#240 closed: all four stiffness sweep fixtures
     /// (`{0, 0.2, 0.8, 1}`) now render with **distinct** SHA256 hashes.
-    /// The fix was at the warmup boundary, not in the PBD math — warmup
-    /// now consumes the `settlingFrames` counter, so the post-warmup
-    /// animation runs with stiffness fully engaged instead of scaled to
-    /// zero by the lingering settling damping. Pre-fix all four collapsed
-    /// to one SHA because `1 - smoothstep(0, 60, settlingFrames)` zeroed
-    /// the stiffness contribution for the entire 0.25 s swing window.
     func testStiffnessSweepRendersFourDistinctHashes() async throws {
         guard let device = MTLCreateSystemDefaultDevice() else {
             throw XCTSkip("No Metal device available (CI without GPU)")
@@ -113,9 +107,7 @@ final class SpringBoneRenderConformanceTests: XCTestCase {
         XCTAssertEqual(unique.count, 4,
             "Stiffness sweep should produce 4 distinct hashes; got \(unique.count). " +
             "Per-fixture hashes: \(hashes.map { "\($0.key) → \($0.value.prefix(8))" }.joined(separator: ", ")). " +
-            "Regression of VMK#240 — most likely cause is that warmupPhysics " +
-            "stopped decrementing `settlingFrames`, so the post-warmup animation " +
-            "is running with the lingering settling damping zeroing stiffness.")
+            "Check that warmup preserves authored stiffness.")
     }
 
     /// VMK#292 — same stiffness sweep on the `synchronousSpringBone` branch
@@ -188,11 +180,7 @@ final class SpringBoneRenderConformanceTests: XCTestCase {
             "synchronousSpringBone fallback branch too, not just when " +
             "simulationDeltaTime is set explicitly. Got \(unique.count). " +
             "Per-fixture hashes: \(hashes.map { "\($0.key) → \($0.value.prefix(8))" }.joined(separator: ", ")). " +
-            "Collision on this branch means warmupPhysics isn't fully draining " +
-            "settlingFrames; the post-warmup animation runs through the " +
-            "`1 - smoothstep(0, 60, settlingFrames)` gate while still inside " +
-            "the warmup band, zeroing the stiffness contribution for the " +
-            "entire swing window — exact regression signature of VMK#240.")
+            "The fallback timestep must preserve authored stiffness.")
     }
 
     // MARK: - Render harness

@@ -26,48 +26,15 @@ import simd
 /// feel both other avatars' bodies and rigid props in the same frame, and it
 /// works standalone with no contact group.
 final class SpringBoneExternalColliderTests: XCTestCase {
-    @MainActor private func loadedSystem(_ device: MTLDevice) async throws -> (VRMModel, SpringBoneComputeSystem) {
-        let path = getTestVRM10ModelPath(); try requireFixture(path, hint: testVRM10Filename)
-        let model = try await VRMModel.load(from: URL(fileURLWithPath: path), device: device,
-            options: VRMLoadingOptions(augmentSpringBoneColliders: true))
-        model.updateNodeTransforms()
-        try model.initializeSpringBoneGPUSystem(device: device)
-        let system = try SpringBoneComputeSystem(device: device)
-        try system.populateSpringBoneData(model: model)
-        return (model, system)
-    }
-
-    /// An external sphere overlapping a hair joint must push it (external
-    /// colliders actually collide once injected — the channel-2 acceptance case).
     @MainActor func testInjectedExternalSpherePushesBones() async throws {
-        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("No Metal device") }
-        let (model, system) = try await loadedSystem(device)
-        for _ in 0..<10 {
-            system.setExternalColliders(ForeignColliderSnapshot())
-            system.update(model: model, deltaTime: 1.0 / 60.0, commandBuffer: nil)
-            system.waitForPendingFrame()
-        }
-        let settled = model.springBoneBuffers?.getCurrentPositions() ?? []
-        let centroid = settled.reduce(SIMD3<Float>(0, 0, 0), +) / Float(max(settled.count, 1))
-        let big = SphereCollider(center: centroid, radius: 0.5, groupMask: 0)
-        for _ in 0..<20 {
-            system.setExternalColliders(ForeignColliderSnapshot(spheres: [big], capsules: []))
-            system.update(model: model, deltaTime: 1.0 / 60.0, commandBuffer: nil)
-            system.waitForPendingFrame()
-        }
-        let pushed = model.springBoneBuffers?.getCurrentPositions() ?? []
-        var moved = false
-        for i in settled.indices where i < pushed.count {
-            if simd_distance(settled[i], pushed[i]) > 1e-3 { moved = true; break }
-        }
-        XCTAssertTrue(moved, "at least one joint must be pushed by the injected external sphere")
+        try await assertInjectedSpherePushesBones { $0.setExternalColliders($1) }
     }
 
     /// Replace-or-clear: after clearing, the external contribution to the active
     /// count returns to zero (a removed prop leaves no ghost collider).
     @MainActor func testClearLeavesZeroActiveExternal() async throws {
         guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("No Metal device") }
-        let (model, system) = try await loadedSystem(device)
+        let (model, system) = try await loadContactTestSystem(device)
         let s = SphereCollider(center: .zero, radius: 0.3, groupMask: 0)
         system.setExternalColliders(ForeignColliderSnapshot(spheres: [s], capsules: []))
         system.update(model: model, deltaTime: 1.0 / 60.0, commandBuffer: nil)
@@ -77,20 +44,24 @@ final class SpringBoneExternalColliderTests: XCTestCase {
         system.update(model: model, deltaTime: 1.0 / 60.0, commandBuffer: nil)
         system.waitForPendingFrame()
         XCTAssertEqual(system.activeForeignSpheres, 0)
+        let params = try XCTUnwrap(system.referenceState.enhancedParamsBuffer)
+            .contents().load(as: ReferenceEnhancedParamsGPU.self)
+        XCTAssertEqual(params.numForeignColliders, 0)
     }
 
     /// Props AND crowd together (the driving requirement): the external sink and
     /// the cross-avatar coordinator's foreign sink are independent sources unioned
-    /// into the reserved tail. Both counts must be present at once — neither drops
-    /// the other while within the reserved budget.
+    /// in a single discrete contact pass. Both sets must reach the GPU together.
     @MainActor func testExternalUnionsWithForeignSet() async throws {
         guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("No Metal device") }
-        let (model, system) = try await loadedSystem(device)
-        let foreignSpheres = (0..<2).map { _ in SphereCollider(center: .zero, radius: 0.1, groupMask: 0) }
-        let foreignCapsules = [CapsuleCollider(p0: .zero, p1: SIMD3<Float>(0, 0.1, 0), radius: 0.05, groupMask: 0)]
-        let externalSpheres = [SphereCollider(center: SIMD3<Float>(0.2, 0, 0), radius: 0.1, groupMask: 0)]
+        let (model, system) = try await loadContactTestSystem(device)
+        let center = try XCTUnwrap(system.referenceState.chainMeta.first?.rootNode).worldPosition
+        let foreignSpheres = (0..<2).map { _ in SphereCollider(center: center, radius: 0.1, groupMask: 0) }
+        let foreignCapsules = [CapsuleCollider(p0: center, p1: center + SIMD3<Float>(0, 0.1, 0),
+                                              radius: 0.05, groupMask: 0)]
+        let externalSpheres = [SphereCollider(center: center + SIMD3<Float>(0.02, 0, 0), radius: 0.1, groupMask: 0)]
         let externalCapsules = (0..<2).map { _ in
-            CapsuleCollider(p0: .zero, p1: SIMD3<Float>(0, 0.2, 0), radius: 0.05, groupMask: 0)
+            CapsuleCollider(p0: center, p1: center + SIMD3<Float>(0, 0.2, 0), radius: 0.05, groupMask: 0)
         }
         system.setForeignColliders(ForeignColliderSnapshot(spheres: foreignSpheres, capsules: foreignCapsules))
         system.setExternalColliders(ForeignColliderSnapshot(spheres: externalSpheres, capsules: externalCapsules))
@@ -100,24 +71,36 @@ final class SpringBoneExternalColliderTests: XCTestCase {
             "active spheres must be the union of the cross-avatar and external sets")
         XCTAssertEqual(system.activeForeignCapsules, foreignCapsules.count + externalCapsules.count,
             "active capsules must be the union of the cross-avatar and external sets")
+        let state = system.referenceState
+        let params = try XCTUnwrap(state.enhancedParamsBuffer).contents().load(as: ReferenceEnhancedParamsGPU.self)
+        let shapes = try XCTUnwrap(state.syntheticCollidersBuffer).contents()
+            .assumingMemoryBound(to: ReferenceSyntheticColliderGPU.self)
+        let uploaded = UnsafeBufferPointer(start: shapes + Int(params.numSyntheticColliders),
+                                           count: Int(params.numForeignColliders))
+        XCTAssertEqual(uploaded.filter { $0.shapeType == 0 }.map(\.p0), (foreignSpheres + externalSpheres).map(\.center))
+        XCTAssertEqual(uploaded.filter { $0.shapeType == 2 }.map(\.p1), (foreignCapsules + externalCapsules).map(\.p1))
     }
 
     /// The dedicated external budget must not steal from the cross-avatar budget:
     /// a full nearest-K crowd load PLUS props must both fit (props never contend
-    /// with a full crowd for tail slots).
+    /// with a full crowd for contact slots).
     @MainActor func testExternalBudgetDoesNotContendWithFullCrowd() async throws {
         guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("No Metal device") }
-        let (model, system) = try await loadedSystem(device)
+        let (model, system) = try await loadContactTestSystem(device)
+        let center = try XCTUnwrap(system.referenceState.chainMeta.first?.rootNode).worldPosition
         let crowdSpheres = (0..<VRMConstants.Physics.maxContactPartners * VRMConstants.Physics.foreignSphereSlotsPerPartner)
-            .map { _ in SphereCollider(center: .zero, radius: 0.05, groupMask: 0) }
+            .map { _ in SphereCollider(center: center, radius: 0.05, groupMask: 0) }
         let propSpheres = (0..<VRMConstants.Physics.externalColliderSphereSlots)
-            .map { _ in SphereCollider(center: SIMD3<Float>(1, 0, 0), radius: 0.05, groupMask: 0) }
+            .map { _ in SphereCollider(center: center + SIMD3<Float>(0.01, 0, 0), radius: 0.05, groupMask: 0) }
         system.setForeignColliders(ForeignColliderSnapshot(spheres: crowdSpheres, capsules: []))
         system.setExternalColliders(ForeignColliderSnapshot(spheres: propSpheres, capsules: []))
         system.update(model: model, deltaTime: 1.0 / 60.0, commandBuffer: nil)
         system.waitForPendingFrame()
         XCTAssertEqual(system.activeForeignSpheres, crowdSpheres.count + propSpheres.count,
             "a full crowd load plus the external budget must both fit without dropping either")
+        let params = try XCTUnwrap(system.referenceState.enhancedParamsBuffer)
+            .contents().load(as: ReferenceEnhancedParamsGPU.self)
+        XCTAssertEqual(Int(params.numForeignColliders), crowdSpheres.count + propSpheres.count)
     }
 
     /// A settled/sleeping avatar must wake when an external collider penetrates on
@@ -125,8 +108,7 @@ final class SpringBoneExternalColliderTests: XCTestCase {
     /// avatars (mirrors F1 for the external source).
     @MainActor func testExternalColliderWakesSleepingChains() async throws {
         guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("No Metal device") }
-        let (model, system) = try await loadedSystem(device)
-        model.springBoneGlobalParams?.settlingFrames = 0
+        let (model, system) = try await loadContactTestSystem(device)
 
         let queue = device.makeCommandQueue()!
         func stepAsync() {
@@ -144,7 +126,7 @@ final class SpringBoneExternalColliderTests: XCTestCase {
         XCTAssertTrue(asleep, "chains should fall asleep when the avatar is at rest on the async path")
         let sleepingBefore = system.testChainAsleep
 
-        let positions = model.springBoneBuffers?.getCurrentPositions() ?? []
+        let positions = system.latestSolverSnapshot().flatMap(\.worldPositions)
         XCTAssertFalse(positions.isEmpty)
         let centroid = positions.reduce(SIMD3<Float>(0, 0, 0), +) / Float(max(positions.count, 1))
         system.setExternalColliders(ForeignColliderSnapshot(
@@ -159,8 +141,7 @@ final class SpringBoneExternalColliderTests: XCTestCase {
     /// authored-collider `collidersMoved` radius check (Gitar review: wake parity).
     @MainActor func testExternalColliderRadiusChangeWakesSleepingChains() async throws {
         guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("No Metal device") }
-        let (model, system) = try await loadedSystem(device)
-        model.springBoneGlobalParams?.settlingFrames = 0
+        let (model, system) = try await loadContactTestSystem(device)
 
         let queue = device.makeCommandQueue()!
         // A far static external sphere: count stays 1 every frame, so ONLY a radius
@@ -193,7 +174,7 @@ final class SpringBoneExternalColliderTests: XCTestCase {
     /// populated model never inherits a stale, wrong-world-space external set.
     @MainActor func testPopulateResetsExternalStateAcrossModelReload() async throws {
         guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("No Metal device") }
-        let (modelA, system) = try await loadedSystem(device)
+        let (modelA, system) = try await loadContactTestSystem(device)
 
         let s = SphereCollider(center: .zero, radius: 0.3, groupMask: 0)
         system.setExternalColliders(ForeignColliderSnapshot(spheres: [s], capsules: []))
@@ -216,9 +197,7 @@ final class SpringBoneExternalColliderTests: XCTestCase {
             "the previous model's external colliders must not carry into freshly populated avatar B")
     }
 
-    /// Empty external set must be bit-identical to today's authored simulation
-    /// (design §8.1) — reserving the external budget with zero injected colliders
-    /// perturbs nothing.
+    /// Supplying an empty external set must leave the simulation bit-identical.
     @MainActor func testEmptyExternalIsBitIdentical() async throws {
         let path = getTestVRM10ModelPath(); try requireFixture(path, hint: testVRM10Filename)
         guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("No Metal device") }
@@ -235,7 +214,7 @@ final class SpringBoneExternalColliderTests: XCTestCase {
                 system.update(model: model, deltaTime: 1.0 / 60.0, commandBuffer: nil)
                 system.waitForPendingFrame()
             }
-            return model.springBoneBuffers?.getCurrentPositions() ?? []
+            return system.latestSolverSnapshot().flatMap(\.worldPositions)
         }
 
         let baseline = try await run(inject: false)

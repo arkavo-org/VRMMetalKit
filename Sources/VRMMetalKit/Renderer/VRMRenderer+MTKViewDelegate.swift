@@ -127,8 +127,6 @@ extension VRMRenderer {
     }
 
     func updateSpringBoneForces(deltaTime: Float) {
-        // Bug #11: feed character locomotion velocity into the spring-bone
-        // predict kernel each frame so hair/clothing trails behind movement.
         model?.springBoneGlobalParams?.externalVelocity = characterVelocity
 
         // Apply temporary forces if timer is active
@@ -137,7 +135,7 @@ extension VRMRenderer {
                 model?.springBoneGlobalParams?.gravity = gravity
             }
             if let wind = temporaryWind {
-                model?.springBoneGlobalParams?.windDirection = simd_normalize(wind)
+                model?.springBoneGlobalParams?.windDirection = simd_length_squared(wind) > 0 ? simd_normalize(wind) : .zero
                 model?.springBoneGlobalParams?.windAmplitude = simd_length(wind)
             }
             forceTimer -= deltaTime

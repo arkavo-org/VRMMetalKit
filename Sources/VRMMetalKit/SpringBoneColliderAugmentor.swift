@@ -129,7 +129,7 @@ public enum SpringBoneColliderAugmentor {
     /// Lower-arm→hand segments for the hand-poke-through fix (#321, per the
     /// ADR-007 amendment). Appended AFTER the leg+head colliders so the synthetic
     /// capsules take buffer slots 5+ and never disturb the validated leg (0–3) /
-    /// head (4) ordering the XPBD solver depends on.
+    /// head (4) ordering the solver depends on.
     private static let armHandSegments: [LimbSegment] = [
         LimbSegment(from: .leftLowerArm, to: .leftHand),
         LimbSegment(from: .rightLowerArm, to: .rightHand),
@@ -150,10 +150,7 @@ public enum SpringBoneColliderAugmentor {
     /// head/brow capsule anchored at the head bone, PLUS a torso capsule and two
     /// upper-arm capsules for own-body hair protection (hair through the
     /// chest/breast volume and the upper arms was the coverage gap left by the
-    /// original set; full-arm capsules for CLOTH SLEEVES were dropped — a
-    /// frequency sweep showed they could not be validated as an improvement for
-    /// the stiff sleeve whip, a PBD-without-CCD limitation tracked as a
-    /// CCD/substep follow-up on #309). Each leg capsule is anchored at its
+    /// original set). Each leg capsule is anchored at its
     /// `from` bone with its far end pointing at the `to` bone expressed in the
     /// `from` bone's local frame, so it rides the limb under animation once the
     /// upload path re-applies the node's world transform.
@@ -165,7 +162,7 @@ public enum SpringBoneColliderAugmentor {
     /// head's reference radius `rHead` (largest authored head sphere radius, else
     /// a fraction of the head→neck length); all head geometry is a fraction of
     /// `rHead`. It is APPENDED AFTER the leg capsules: the synthetic colliders are
-    /// uploaded in array order and the XPBD solver is sensitive to buffer-index
+    /// uploaded in array order and the solver is sensitive to buffer-index
     /// order, so head must occupy slot 4 to preserve the validated leg slots 0–3.
     ///
     /// The radius is derived oracle-blind: the larger of (a) the largest authored
@@ -204,7 +201,7 @@ public enum SpringBoneColliderAugmentor {
                               radiusFraction: ratios.legRadiusFractionOfLength, into: &out)
         }
         // CRITICAL: the head capsule MUST be appended AFTER the leg capsules so it
-        // occupies buffer slot 4 — the XPBD solver applies corrections in
+        // occupies buffer slot 4 — the solver applies corrections in
         // buffer-index order and the validated leg result depends on slots 0–3.
         appendHeadCapsule(humanoid: humanoid, model: model, ratios: ratios, into: &out)
         // Arm/hand capsules occupy capsule-buffer slots 5+ (appended AFTER the

@@ -1,5 +1,7 @@
 # ADR-007: SpringBone sleeve→arm catapult is a spec-solver-class limitation, not a VMK defect
 
+> Historical context for the retired solver. See [SpringBone in 2.0](../MIGRATING_TO_2_0.md#springbone) for current behavior.
+
 **Status:** Amended 2026-06-06 — the "do nothing" outcome is **superseded for hand/arm colliders** by the Amendment below (#321). The mechanism findings (catapult is a large-timestep instability; substepping is the only monotonic lever) still stand and now justify the fix rather than its deferral.
 
 **Date:** 2026-06-06

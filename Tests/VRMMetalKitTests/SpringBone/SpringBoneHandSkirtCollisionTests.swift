@@ -277,7 +277,7 @@ final class SpringBoneHandSkirtCollisionTests: XCTestCase {
         }
     }
 
-    func testCenterDeltaDedupAndBatchedWarmupPreserveRigidFollow() throws {
+    func testSharedCenterPreservesRigidFollowAfterWarmup() throws {
         let gltfJson = #"{"asset":{"version":"2.0"}}"#
         let gltf = try JSONDecoder().decode(GLTFDocument.self, from: Data(gltfJson.utf8))
         let model = VRMModel(specVersion: .v1_0, meta: VRMMeta(licenseUrl: ""), humanoid: nil, gltf: gltf)
@@ -289,8 +289,7 @@ final class SpringBoneHandSkirtCollisionTests: XCTestCase {
 
         var nodes: [VRMNode] = [center]
         var springs: [VRMSpring] = []
-        // 4 springs all sharing centerNodeIndex == 0 exercises the #222 dedup cache
-        // (both static identity fast-path during warmup and moving delta path during update).
+        // All four springs follow the same center in warmup and playback.
         for s in 0..<4 {
             let rIdx = nodes.count
             let rNode = VRMNode(index: rIdx, gltfNode: GLTFNode(name: "S\(s)_Root"))
@@ -337,7 +336,7 @@ final class SpringBoneHandSkirtCollisionTests: XCTestCase {
         for s in 0..<4 {
             let expectedTip = SIMD3<Float>(Float(s) * 0.1, 0.85, 0)
             XCTAssertLessThan(simd_distance(afterWarmup[s * 2 + 1], expectedTip), 1e-4,
-                              "Batched warmup must keep zero-gravity shared-center tip at rest")
+                              "Warmup must keep zero-gravity shared-center tip at rest")
         }
 
         // Translate shared center node by +2.0m in X; center-space rigid follow must carry
@@ -353,7 +352,7 @@ final class SpringBoneHandSkirtCollisionTests: XCTestCase {
         for s in 0..<4 {
             let expectedTip = SIMD3<Float>(Float(s) * 0.1 + shift.x, 0.85, 0)
             XCTAssertLessThan(simd_distance(afterMove[s * 2 + 1], expectedTip), 1e-3,
-                              "Shared-center delta dedup must rigidly carry spring \(s) with center translation")
+                              "Shared-center motion must rigidly carry spring \(s) with center translation")
         }
     }
 
@@ -383,7 +382,7 @@ final class SpringBoneHandSkirtCollisionTests: XCTestCase {
         // Confirm Sleeve, Hair, and Bust chains are NEVER linked into rings,
         // no kinematic root joint (j == 0) ever receives a ring neighbor, and
         // every non-root slot k carries parent joint (k - 1)'s hitRadius per VRM 1.0
-        // (matching BoneParams[k].radius; step-3 fallback does not fire on AvatarSample_U
+        // (the fallback does not fire on AvatarSample_U
         // because all 68 springs author non-zero hitRadius on every driving joint).
         var boneIdx = 0
         for spring in sb.springs where !spring.joints.isEmpty {
@@ -924,29 +923,62 @@ final class SpringBoneHandSkirtCollisionTests: XCTestCase {
         let system = try SpringBoneComputeSystem(device: device)
         try system.populateSpringBoneData(model: model)
 
-        // Run shared-command-buffer (async sleep-gate enabled) frames until the entire ring sleeps.
-        for _ in 0..<80 {
-            try SpringBoneTestFixtures.runFrame(system: system, model: model, commandQueue: commandQueue)
+        XCTAssertEqual(system.sleepThreshold, 0.001)
+        XCTAssertEqual(system.sleepDelayFrames, 5)
+        func step(_ frame: Int) throws -> Bool {
+            let cb = try SpringBoneTestFixtures.runFrame(system: system, model: model, commandQueue: commandQueue)
+            XCTAssertEqual(cb.status, .completed)
+            let asleep = try XCTUnwrap(system.testChainAsleep.first)
+            XCTAssertEqual(system.testChainAsleep, Array(repeating: asleep, count: 6),
+                           "Ring split on frame \(frame)")
+            return asleep
         }
-        XCTAssertEqual(system.testChainAsleep.count, 6)
-        XCTAssertTrue(system.testChainAsleep.allSatisfy { $0 },
-                      "Settled ring chains must all transition to sleep together (asleep=\(system.testChainAsleep))")
+        var settled = false
+        for frame in 1...80 {
+            let asleep = try step(frame)
+            if frame <= 5 { XCTAssertFalse(asleep) }
+            if settled { XCTAssertTrue(asleep, "Unforced wake on frame \(frame)") }
+            settled = asleep
+        }
+        XCTAssertTrue(settled)
 
         // Move ONLY chain 0's root (node 1). Ring connected-component synchronization must wake
         // ALL 6 ring chains in lockstep so mid-span chords never run one-sided against a sleeping neighbor.
         model.nodes[1].translation.x += 0.05
         model.nodes[1].updateLocalMatrix()
         hips.updateWorldTransform()
-        try SpringBoneTestFixtures.runFrame(system: system, model: model, commandQueue: commandQueue)
-        XCTAssertTrue(system.testChainAsleep.allSatisfy { !$0 },
-                      "Waking chain 0 must wake every chain in its ring connected component in lockstep (asleep=\(system.testChainAsleep))")
+        XCTAssertFalse(try step(0))
+        XCTAssertEqual(system.testSleepCounters, Array(repeating: 0, count: 6))
 
-        // After settling again with no motion, all 6 chains must return to sleep together.
-        for _ in 0..<80 {
-            try SpringBoneTestFixtures.runFrame(system: system, model: model, commandQueue: commandQueue)
+        // The gate consumes the previous completed tick before encoding the next one.
+        var quietSamples = 0
+        var firstQuietFrame: Int?
+        var sleepFrame: Int?
+        for frame in 1...85 {
+            let asleep = try step(frame)
+            XCTAssertEqual(asleep, quietSamples >= 5, "Unexpected transition on frame \(frame)")
+            XCTAssertEqual(system.testSleepCounters, Array(repeating: quietSamples, count: 6))
+            if asleep {
+                if sleepFrame == nil { sleepFrame = frame }
+                continue
+            }
+            XCTAssertEqual(system.lastExecutedSubstepCount, 1)
+            let snapshot = system.latestSolverSnapshot()
+            XCTAssertEqual(snapshot.count, 6)
+            let speeds = snapshot.flatMap { chain in
+                zip(chain.worldPositions, chain.previousWorldPositions).map { simd_distance($0, $1) * 60 }
+            }
+            XCTAssertEqual(speeds.count, totalBones)
+            XCTAssertTrue(speeds.allSatisfy(\.isFinite))
+            if try XCTUnwrap(speeds.max()) < 0.001 {
+                if firstQuietFrame == nil { firstQuietFrame = frame }
+                quietSamples += 1
+            } else {
+                quietSamples = 0
+            }
         }
-        XCTAssertTrue(system.testChainAsleep.allSatisfy { $0 },
-                      "Ring component must return to sleep together once settled (asleep=\(system.testChainAsleep))")
+        XCTAssertLessThanOrEqual(try XCTUnwrap(firstQuietFrame), 80)
+        XCTAssertLessThanOrEqual(try XCTUnwrap(sleepFrame), 85)
     }
 
     func testLowerBodyHemInheritanceStopsAtChestAndRequiresDownwardHang() throws {
@@ -1123,10 +1155,7 @@ final class SpringBoneHandSkirtCollisionTests: XCTestCase {
     // MARK: - 4. GPU Kernel: Chord Collision, Hem Radius Scoping & Determinism
 
     func testGPUSkirtChordBlocksCapsuleInOpenAirGapBetweenChains() throws {
-        let library = try VRMShaderLibraryLoader.loadBundledLibrary(device: device)
-        let capsuleFn = try XCTUnwrap(library.makeFunction(name: "springBoneCollideCapsules"))
-        let pipeline = try device.makeComputePipelineState(function: capsuleFn)
-
+        let harness = try SpringBoneReferenceCollisionHarness(device: device)
         // 4 bones: chain 0 = [0 (root), 1 (skirt A)], chain 1 = [2 (root), 3 (skirt B)].
         // Skirt A is at (-0.10, 0, 0), Skirt B is at (+0.10, 0, 0) — 20 cm circumferential gap.
         // A hand capsule of radius 0.02 sits at z = -0.015 right in the middle of the gap
@@ -1139,75 +1168,22 @@ final class SpringBoneHandSkirtCollisionTests: XCTestCase {
             SIMD3(-0.10, 0.2, 0), SIMD3(-0.10, 0.0, 0.0),
             SIMD3( 0.10, 0.2, 0), SIMD3( 0.10, 0.0, 0.0),
         ]
-        let boneParams: [BoneParams] = [
-            BoneParams(stiffness: 0.5, drag: 0.4, radius: 0.0, parentIndex: UInt32.max, gravityPower: 0, colliderGroupMask: 0xFFFFFFFF),
-            BoneParams(stiffness: 0.5, drag: 0.4, radius: 0.0, parentIndex: 0, gravityPower: 0, colliderGroupMask: 0xFFFFFFFF),
-            BoneParams(stiffness: 0.5, drag: 0.4, radius: 0.0, parentIndex: UInt32.max, gravityPower: 0, colliderGroupMask: 0xFFFFFFFF),
-            BoneParams(stiffness: 0.5, drag: 0.4, radius: 0.0, parentIndex: 2, gravityPower: 0, colliderGroupMask: 0xFFFFFFFF),
-        ]
-        // Capsule runs vertically through the mid-gap at (0, y, -0.015), radius 0.02.
-        let capsule = CapsuleCollider(
-            p0: SIMD3(0, -0.05, -0.015),
-            p1: SIMD3(0,  0.05, -0.015),
-            radius: 0.02,
-            groupMask: 1 << 4
-        )
+        let capsule = ReferenceSyntheticColliderGPU(
+            p0: [0, -0.05, -0.015], p1: [0, 0.05, -0.015],
+            prevP0: [0, -0.05, -0.015], prevP1: [0, 0.05, -0.015],
+            radius: 0.02, shapeType: 2, responseScale: 1)
 
-        func run(aux: [SpringBoneCollisionAux], sweptMask: UInt32) throws -> (curr: [SIMD3<Float>], prev: [SIMD3<Float>]) {
-            let n = prev.count
-            let prevBuf = device.makeBuffer(bytes: prev, length: MemoryLayout<SIMD3<Float>>.stride * n, options: .storageModeShared)!
-            let currBuf = device.makeBuffer(bytes: curr, length: MemoryLayout<SIMD3<Float>>.stride * n, options: .storageModeShared)!
-            let snapBuf = device.makeBuffer(bytes: curr, length: MemoryLayout<SIMD3<Float>>.stride * n, options: .storageModeShared)!
-            let bpBuf = device.makeBuffer(bytes: boneParams, length: MemoryLayout<BoneParams>.stride * n, options: .storageModeShared)!
-            var gp = SpringBoneGlobalParams(
-                gravity: .zero, dtSub: 1.0 / 120.0,
-                windAmplitude: 0, windFrequency: 0, windPhase: 0,
-                windDirection: SIMD3(1, 0, 0), substeps: 1,
-                numBones: UInt32(n), numSpheres: 0, numCapsules: 1, numPlanes: 0
-            )
-            let gpBuf = device.makeBuffer(bytes: &gp, length: MemoryLayout<SpringBoneGlobalParams>.stride, options: .storageModeShared)!
-            var caps = [capsule]
-            let capBuf = device.makeBuffer(bytes: &caps, length: MemoryLayout<CapsuleCollider>.stride, options: .storageModeShared)!
-            var chainIdx: [UInt32] = [0, 0, 1, 1]
-            var chainSleep: [UInt32] = [0, 0]
-            let ciBuf = device.makeBuffer(bytes: &chainIdx, length: MemoryLayout<UInt32>.stride * n, options: .storageModeShared)!
-            let csBuf = device.makeBuffer(bytes: &chainSleep, length: MemoryLayout<UInt32>.stride * 2, options: .storageModeShared)!
-            var auxCopy = aux
-            let auxBuf = device.makeBuffer(bytes: &auxCopy, length: MemoryLayout<SpringBoneCollisionAux>.stride * n, options: .storageModeShared)!
-            var swept = sweptMask
-
-            let cb = commandQueue.makeCommandBuffer()!
-            let enc = cb.makeComputeCommandEncoder()!
-            enc.setComputePipelineState(pipeline)
-            enc.setBuffer(prevBuf, offset: 0, index: 0)
-            enc.setBuffer(currBuf, offset: 0, index: 1)
-            enc.setBuffer(bpBuf, offset: 0, index: 2)
-            enc.setBuffer(gpBuf, offset: 0, index: 3)
-            enc.setBuffer(capBuf, offset: 0, index: 6)
-            enc.setBytes(&swept, length: MemoryLayout<UInt32>.size, index: 15)
-            enc.setBuffer(ciBuf, offset: 0, index: 16)
-            enc.setBuffer(csBuf, offset: 0, index: 17)
-            enc.setBuffer(snapBuf, offset: 0, index: 19)
-            enc.setBuffer(auxBuf, offset: 0, index: 20)
-            SpringBoneComputeSystem.dispatchCompute(
-                enc,
-                threadsPerGrid: MTLSize(width: n, height: 1, depth: 1),
-                threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1),
-                supportsNonUniformThreadgroups: SpringBoneComputeSystem.deviceSupportsNonUniformThreadgroups(device)
-            )
-            enc.endEncoding()
-            cb.commit()
-            cb.waitUntilCompleted()
-
-            let cPtr = currBuf.contents().bindMemory(to: SIMD3<Float>.self, capacity: n)
-            let pPtr = prevBuf.contents().bindMemory(to: SIMD3<Float>.self, capacity: n)
-            return (Array(UnsafeBufferPointer(start: cPtr, count: n)),
-                    Array(UnsafeBufferPointer(start: pPtr, count: n)))
+        func run(
+            aux: [SpringBoneCollisionAux],
+            group: SpringBoneReferenceCollisionHarness.Group
+        ) throws -> SpringBoneReferenceCollisionHarness.Result {
+            try harness.run(prev: prev, curr: curr, boneRadius: 0, collider: capsule,
+                            group: group, aux: aux, chainCount: 2)
         }
 
         // Control: no ring neighbors -> capsule slips straight through the 20 cm gap.
         let noRingAux = [SpringBoneCollisionAux](repeating: SpringBoneCollisionAux(), count: 4)
-        let control = try run(aux: noRingAux, sweptMask: 1 << 4)
+        let control = try run(aux: noRingAux, group: .synthetic)
         XCTAssertEqual(control.curr[1].z, 0.0, accuracy: 1e-5, "Without ring chord, gap is missed")
         XCTAssertEqual(control.curr[3].z, 0.0, accuracy: 1e-5, "Without ring chord, gap is missed")
 
@@ -1219,7 +1195,7 @@ final class SpringBoneHandSkirtCollisionTests: XCTestCase {
             SpringBoneCollisionAux(),
             SpringBoneCollisionAux(ringLeft: 1, ringRight: 0xFFFFFFFF, syntheticRadius: 0.015, flags: 1),
         ]
-        let fixed = try run(aux: ringAux, sweptMask: 1 << 4)
+        let fixed = try run(aux: ringAux, group: .synthetic)
         // Both skirt joints are pushed outward to z = +0.020 so chord clears R = 0.035!
         XCTAssertEqual(fixed.curr[1].z, 0.020, accuracy: 1e-3,
                        "Skirt A must be pushed out so mid-span chord clears capsule + inherited hem radius")
@@ -1230,9 +1206,8 @@ final class SpringBoneHandSkirtCollisionTests: XCTestCase {
         XCTAssertEqual(fixed.curr[1].z - fixed.prev[1].z, 0.0, accuracy: 1e-4,
                        "Chord push must not manufacture outward velocity")
 
-        // Authored-group scoping: when sweptMask does NOT match capsule group, neither
-        // ring-chord collision nor syntheticRadius may fire (authored VRM spec untouched).
-        let authoredOnly = try run(aux: ringAux, sweptMask: 1 << 7)
+        // An authored collider must only participate in discrete endpoint contact.
+        let authoredOnly = try run(aux: ringAux, group: .authored)
         XCTAssertEqual(authoredOnly.curr[1].z, 0.0, accuracy: 1e-5,
                        "Authored (non-synthetic) capsules must not trigger ring-chord push")
     }
@@ -1366,10 +1341,10 @@ final class SpringBoneHandSkirtCollisionTests: XCTestCase {
                         ringLeft: SpringBoneSkirtRingDetector.noNeighbor,
                         ringRight: SpringBoneSkirtRingDetector.noNeighbor,
                         syntheticRadius: $0.syntheticRadius,
-                        flags: 0
+                        flags: $0.flags & SpringBoneCollisionAux.segmentContact
                     )
                 }
-                buffers.updateCollisionAux(stripped)
+                XCTAssertTrue(buffers.updateCollisionAux(stripped))
             }
 
             let colorDesc = MTLTextureDescriptor.texture2DDescriptor(
@@ -1512,10 +1487,10 @@ final class SpringBoneHandSkirtCollisionTests: XCTestCase {
                         ringLeft: SpringBoneSkirtRingDetector.noNeighbor,
                         ringRight: SpringBoneSkirtRingDetector.noNeighbor,
                         syntheticRadius: $0.syntheticRadius,
-                        flags: 0
+                        flags: $0.flags & SpringBoneCollisionAux.segmentContact
                     )
                 }
-                buffers.updateCollisionAux(stripped)
+                XCTAssertTrue(buffers.updateCollisionAux(stripped))
             }
 
             let colorDesc = MTLTextureDescriptor.texture2DDescriptor(

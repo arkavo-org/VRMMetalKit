@@ -247,7 +247,8 @@ Use VRMMetalKit when you need a self-contained, Metal-native avatar runtime on m
 
 - ``SpringBoneBuffers``
 - ``SpringBoneGlobalParams``
-- ``BoneParams``
+- ``VRMSpringBoneIntegrationMode``
+- ``VRMSpringBoneCollisionPolicy``
 - ``SphereCollider``
 - ``CapsuleCollider``
 - ``PlaneCollider``

@@ -20,7 +20,7 @@ What "the same input" means concretely:
 
 ## Why the flag changes timestep behavior
 
-The spring-bone integrator (``SpringBoneBuffers`` + the XPBD compute kernel) advances on a fixed 120 Hz substep cadence, but the *number* of substeps per render call depends on the delta-time the caller passes in. By default `VRMRenderer` measures elapsed wall-clock time between draws via `CACurrentMediaTime()` — correct for interactive use, fatal for reproducibility because the per-render substep count drifts run to run.
+The spring-bone integrator defaults to a fixed 60 Hz cadence, but the *number* of substeps per render call depends on the delta-time the caller passes in. By default `VRMRenderer` measures elapsed wall-clock time between draws via `CACurrentMediaTime()` — correct for interactive use, fatal for reproducibility because the per-render substep count drifts run to run.
 
 When `synchronousSpringBone == true` and ``VRMRenderer/simulationDeltaTime`` is unset, the renderer instead feeds the integrator a fixed `1/60 s` per render call. Same delta-time, same substep count, same physics, same pixels. Set ``VRMRenderer/simulationDeltaTime`` explicitly to override the 60 Hz default — useful when the test rig wants to render at a non-60 fps cadence (video frame extraction, slow-motion analysis).
 

@@ -93,9 +93,39 @@ enum SpringBoneTestFixtures {
         return try makeChainModel(device: device, names: names, translations: translations)
     }
 
+    /// Builds a single spring with one group per authored collider. The joint
+    /// indices match the chain's node order. No generated contacts are added.
+    static func makePopulatedSystem(
+        device: MTLDevice,
+        joints: [VRMSpringJoint] = [VRMSpringJoint(node: 0), VRMSpringJoint(node: 1)],
+        boneOffset: SIMD3<Float> = [0, -0.1, 0],
+        colliders: [VRMCollider] = [],
+        colliderGroups: [Int] = [],
+        mode: VRMSpringBoneIntegrationMode = .vrm1Fixed60
+    ) throws -> (model: VRMModel, system: SpringBoneComputeSystem) {
+        let model = try makeVerticalChain(device: device, boneCount: joints.count, boneLength: 0)
+        for node in model.nodes.dropFirst() {
+            node.translation = boneOffset
+        }
+        model.nodes.first?.updateWorldTransform()
+        var spring = VRMSpring(name: "Chain")
+        spring.joints = joints
+        spring.colliderGroups = colliderGroups
+        var springBone = VRMSpringBone()
+        springBone.springs = [spring]
+        springBone.colliders = colliders
+        springBone.colliderGroups = colliders.indices.map { VRMColliderGroup(colliders: [$0]) }
+        model.springBone = springBone
+        try model.initializeSpringBoneGPUSystem(device: device, augmentColliders: false)
+        let system = try SpringBoneComputeSystem(device: device)
+        system.integrationMode = mode
+        try system.populateSpringBoneData(model: model)
+        return (model, system)
+    }
+
     // MARK: - Global-params defaults
 
-    /// Default `SpringBoneGlobalParams` for unit tests. 120 Hz substep dt,
+    /// Default `SpringBoneGlobalParams` for unit tests with
     /// zero external force (spec gravity comes from per-joint `gravityPower`,
     /// #324), no wind. Override individual fields as needed.
     ///
@@ -115,17 +145,14 @@ enum SpringBoneTestFixtures {
     ) -> SpringBoneGlobalParams {
         SpringBoneGlobalParams(
             gravity: gravity,
-            dtSub: Float(1.0 / 120.0),
             windAmplitude: windAmplitude,
             windFrequency: windFrequency,
             windPhase: windPhase,
             windDirection: windDirection,
-            substeps: 1,
             numBones: UInt32(numBones),
             numSpheres: UInt32(numSpheres),
             numCapsules: UInt32(numCapsules),
             numPlanes: UInt32(numPlanes),
-            settlingFrames: 0,
             externalVelocity: externalVelocity,
             dragMultiplier: dragMultiplier
         )
@@ -240,39 +267,22 @@ enum SpringBoneTestFixtures {
 
     // MARK: - Buffer overrides for controlled physics tests
 
-    /// Seed `bonePosCurr` and `bonePosPrev` directly so a test can place a
-    /// bone at a known starting state independent of whatever
-    /// `populateSpringBoneData` chose. `prev` defaults to `curr` (zero
-    /// velocity); pass distinct values to inject an initial velocity.
+    /// Seed both the public world positions and the integrator's center-space history.
     static func seedBonePosition(
-        buffers: SpringBoneBuffers,
-        boneIndex: Int,
-        curr: SIMD3<Float>,
-        prev: SIMD3<Float>? = nil
-    ) {
-        guard boneIndex >= 0, boneIndex < buffers.numBones,
-              let currBuf = buffers.bonePosCurr,
-              let prevBuf = buffers.bonePosPrev else { return }
-        let c = currBuf.contents().bindMemory(to: SIMD3<Float>.self,
-                                              capacity: buffers.numBones)
-        let p = prevBuf.contents().bindMemory(to: SIMD3<Float>.self,
-                                              capacity: buffers.numBones)
-        c[boneIndex] = curr
-        p[boneIndex] = prev ?? curr
-    }
-
-    /// Override the rest length of a single bone after `populateSpringBoneData`.
-    /// Useful for tests that build a chain with a non-default bone length and
-    /// want the distance constraint to honor it.
-    static func setRestLength(
-        buffers: SpringBoneBuffers,
-        boneIndex: Int,
-        length: Float
-    ) {
-        guard boneIndex >= 0, boneIndex < buffers.numBones,
-              let buf = buffers.restLengths else { return }
-        let r = buf.contents().bindMemory(to: Float.self,
-                                          capacity: buffers.numBones)
-        r[boneIndex] = length
+        system: SpringBoneComputeSystem, buffers: SpringBoneBuffers,
+        boneIndex: Int, curr: SIMD3<Float>, prev: SIMD3<Float>? = nil
+    ) throws {
+        let state = system.referenceState
+        let chain = try XCTUnwrap(state.chainMeta.first {
+            ($0.boneStart..<($0.boneStart + $0.boneCount)).contains(boneIndex)
+        })
+        let transform = simd_inverse(chain.centerNode?.worldMatrix ?? matrix_identity_float4x4)
+        for (world, tail, position) in [(buffers.bonePosCurr, state.currTailBuffer, curr),
+                                        (buffers.bonePosPrev, state.prevTailBuffer, prev ?? curr)] {
+            let center = transform * SIMD4<Float>(position, 1)
+            try XCTUnwrap(world).contents().assumingMemoryBound(to: SIMD3<Float>.self)[boneIndex] = position
+            try XCTUnwrap(tail).contents().assumingMemoryBound(to: SIMD3<Float>.self)[boneIndex] =
+                SIMD3(center.x, center.y, center.z)
+        }
     }
 }

@@ -60,7 +60,6 @@ final class CrowdAsyncPathTests: XCTestCase {
         let group = SpringBoneContactGroup()
         a.renderer.joinContactGroup(group)
         b.renderer.joinContactGroup(group)
-        a.model.springBoneGlobalParams?.settlingFrames = 0
 
         let queue = device.makeCommandQueue()!
         func stepAsync(_ av: Avatar) {

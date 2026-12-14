@@ -431,11 +431,10 @@ let renderer = VRMRenderer(device: device, config: config)
   dispatch entirely. Static faces therefore cost no morph compute.
 
 ### SpringBone sleep gate (always on, async path)
-- XPBD runs at a fixed 120 Hz substep cadence on a GPU compute kernel,
-  capped at `maxSubstepsPerFrame` (10) per rendered frame.
+- Production playback integrates at 60 Hz on Metal and catches up at most 60 ticks per rendered frame.
 - On the async (shared command-buffer) path, a chain that stays under
   `springBoneSleepThreshold` (default 1 mm/s) for
-  `springBoneSleepDelayFrames` (default 5) sleeps and skips XPBD until root
+  `springBoneSleepDelayFrames` (default 5) sleeps and skips integration until root
   motion, collider motion, or a param change wakes it:
 ```swift
 renderer.springBoneSleepThreshold = 0.004  // sleep sooner: 4 mm/s

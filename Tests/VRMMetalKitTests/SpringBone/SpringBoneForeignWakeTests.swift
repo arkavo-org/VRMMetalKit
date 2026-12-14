@@ -35,7 +35,6 @@ final class SpringBoneForeignWakeTests: XCTestCase {
         let system = try SpringBoneComputeSystem(device: device)
         try system.populateSpringBoneData(model: model)
         // Skip the startup settling window so chains can fall asleep quickly.
-        model.springBoneGlobalParams?.settlingFrames = 0
 
         let queue = device.makeCommandQueue()!
         // Async path: passing a command buffer enables the sleep gate.
@@ -79,7 +78,6 @@ final class SpringBoneForeignWakeTests: XCTestCase {
         try model.initializeSpringBoneGPUSystem(device: device)
         let system = try SpringBoneComputeSystem(device: device)
         try system.populateSpringBoneData(model: model)
-        model.springBoneGlobalParams?.settlingFrames = 0
 
         let queue = device.makeCommandQueue()!
         // A fixed foreign collider well away from the bones: unchanging each frame.
@@ -114,7 +112,6 @@ final class SpringBoneForeignWakeTests: XCTestCase {
         try model.initializeSpringBoneGPUSystem(device: device)
         let system = try SpringBoneComputeSystem(device: device)
         try system.populateSpringBoneData(model: model)
-        model.springBoneGlobalParams?.settlingFrames = 0
 
         let queue = device.makeCommandQueue()!
         // Ghost partner: fixed geometry, responseScale 0 — static, so chains may sleep.

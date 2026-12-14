@@ -459,7 +459,7 @@ final class PreviewSessionTests: XCTestCase {
             springBone.springs[0].joints.removeLast()
             try editor.replaceSpringBone(springBone, augmentColliders: false)
         }
-        let directions = try XCTUnwrap(model.springBoneBuffers?.bindDirections)
+        let directions = try XCTUnwrap(session.renderer.springBoneComputeSystem?.referenceState.jointDescsBuffer)
         let before = Data(bytes: directions.contents(), count: directions.length)
         session.renderer.warmupPhysics(steps: 1)
         XCTAssertEqual(Data(bytes: directions.contents(), count: directions.length), before)
@@ -679,7 +679,7 @@ final class PreviewSessionTests: XCTestCase {
             }
             let buffers = try XCTUnwrap(session.model.springBoneBuffers)
             let used = try [
-                XCTUnwrap(solver.globalParamsBuffer), XCTUnwrap(buffers.bonePosCurr), XCTUnwrap(buffers.bonePosPrev),
+                XCTUnwrap(solver.referenceState.stepParamsBuffer), XCTUnwrap(buffers.bonePosCurr), XCTUnwrap(buffers.bonePosPrev),
             ]
             let before = used.map(bytes)
             session.prepareFrame()

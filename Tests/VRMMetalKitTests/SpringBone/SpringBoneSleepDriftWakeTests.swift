@@ -109,7 +109,6 @@ final class SpringBoneSleepDriftWakeTests: XCTestCase {
         try model.initializeSpringBoneGPUSystem(device: device)
         let system = try SpringBoneComputeSystem(device: device)
         try system.populateSpringBoneData(model: model)
-        model.springBoneGlobalParams?.settlingFrames = 0
 
         let springs = try XCTUnwrap(model.springBone?.springs)
         XCTAssertEqual(springs.count, 1, "fixture has one chain")

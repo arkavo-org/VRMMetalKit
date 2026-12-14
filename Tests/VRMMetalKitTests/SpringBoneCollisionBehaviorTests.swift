@@ -229,6 +229,30 @@ final class SpringBoneCollisionBehaviorTests: XCTestCase {
         SpringBoneTestFixtures.assertNoNaNPositions(model: model)
     }
 
+    func testRuntimeFloorOnlyAffectsEligibleEnhancedChains() throws {
+        for policy in [VRMSpringBoneCollisionPolicy.standard, .enhanced] {
+            for excluded in [false, true] {
+                let root = SIMD3<Float>(0, 0.5, 0)
+                let tip = SIMD3<Float>(0, -0.05, 0)
+                let model = try makeSingleJointModelWithoutColliders(
+                    rootWorld: root, jointWorld: tip, gravityPower: 0)
+                model.springBone?.springs[0].excludeSyntheticColliders = excluded
+                let system = try SpringBoneComputeSystem(device: device)
+                system.collisionPolicy = policy
+                try system.populateSpringBoneData(model: model)
+                model.setFloorPlane(at: 0)
+                try SpringBoneTestFixtures.runFrames(1, system: system, model: model, commandQueue: commandQueue)
+                let solved = SpringBoneTestFixtures.readBonePosition(model: model, boneIndex: 1)
+                XCTAssertEqual(simd_distance(solved, root), 0.55, accuracy: 1e-6)
+                if policy == .enhanced && !excluded {
+                    XCTAssertGreaterThanOrEqual(solved.y, -1e-6)
+                } else {
+                    XCTAssertLessThan(simd_distance(solved, tip), 1e-6)
+                }
+            }
+        }
+    }
+
     /// A joint already on the positive-normal side of a plane should be
     /// unaffected by it (the plane constraint is one-sided in the spec).
     /// Compares against a control model with no colliders — final positions

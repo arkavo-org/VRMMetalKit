@@ -181,6 +181,26 @@ static inline void refEvaluateCollider(ReferenceCollider col,
     }
 }
 
+// Intersect the length sphere with the allowed half-space. A normal
+// push followed by radial projection can put an axial tail behind the plane.
+static inline bool refResolvePlane(thread float3& tail, float3 head, float radius,
+                                   float3 axis, float4 plane, float hitRadius) {
+    float3 n = plane.xyz;
+    float h = plane.w + hitRadius - dot(n, head);
+    float3 v = tail - head;
+    if (dot(v, n) >= h || radius <= 0.0f) return false;
+    float3 tangent = v - n * dot(n, v);
+    if (length_squared(tangent) < 1e-12f) {
+        tangent = axis - n * dot(n, axis);
+        if (length_squared(tangent) < 1e-12f) {
+            tangent = cross(n, abs(n.x) < 0.9f ? float3(1, 0, 0) : float3(0, 0, 1));
+        }
+    }
+    h = clamp(h, -radius, radius);
+    tail = head + h * n + sqrt(max(0.0f, radius * radius - h * h)) * normalize(tangent);
+    return true;
+}
+
 // MARK: - Enhanced Collision Geometry & Length-Preserving Solvers
 
 struct RefSegmentClosest {
@@ -779,6 +799,8 @@ kernel void springBoneReferenceStep(
     constant ReferenceSyntheticCollider* syntheticColliders [[buffer(16)]],
     constant SpringBoneCollisionAux* collisionAux [[buffer(17)]],
     device float3* preChordWorldPos [[buffer(18)]],
+    device float4* settledRotations [[buffer(19)]],
+    constant float4& floorPlane [[buffer(20)]],
     uint tid [[thread_position_in_grid]]
 ) {
     if (tid >= levelSlice.y) return;
@@ -790,6 +812,31 @@ kernel void springBoneReferenceStep(
     float4x4 parentWorldMatrix = (chain.parentDepBoneIndex != 0xFFFFFFFFu)
         ? (jointWorldMatrices[chain.parentDepBoneIndex] * chain.parentDepRelativePrefix)
         : chain.rootParentWorld;
+
+    // The readback slot rotates even for a frozen chain. Copy the live pose
+    // without advancing Verlet history or testing any contacts.
+    if (chain.asleep != 0u) {
+        for (uint i = chain.boneStart; i < chain.boneStart + chain.boneCount; ++i) {
+            if (chain.hasDependents != 0u) {
+                // A child can be awake in a different readback slot from the
+                // one where its parent settled. Publish the frozen hierarchy.
+                ReferenceJointDesc joint = joints[i];
+                bool root = i == chain.boneStart;
+                float4x4 local = refComposeTRS(root ? chain.rootLiveTranslation : joint.initialTranslation,
+                                               settledRotations[i],
+                                               root ? chain.rootLiveScale : joint.initialScale);
+                float4x4 world = parentWorldMatrix * local;
+                jointWorldMatrices[i] = world;
+                parentWorldMatrix = world * joint.childRelativePrefix;
+            }
+            outRotations[i] = settledRotations[i];
+            outTailSnapshot[i] = refPrevTail[i];
+            outTailSnapshot[params.numBones + i] = refCurrTail[i];
+            outTailSnapshot[2u * params.numBones + i] = bonePosCurr[i];
+            outTailSnapshot[3u * params.numBones + i] = bonePosCurr[i];
+        }
+        return;
+    }
 
     if (chain.boneCount < 2u) {
         if (chain.boneCount == 1u) {
@@ -804,7 +851,7 @@ kernel void springBoneReferenceStep(
             bonePosCurr[chain.boneStart] = rootPos;
             preChordWorldPos[chain.boneStart] = rootPos;
             jointWorldMatrices[chain.boneStart] = rootWorld;
-            outRotations[chain.boneStart] = rootJoint.initialLocalRotation;
+            settledRotations[chain.boneStart] = outRotations[chain.boneStart] = rootJoint.initialLocalRotation;
             outTailSnapshot[chain.boneStart] = refPrevTail[chain.boneStart];
             outTailSnapshot[params.numBones + chain.boneStart] = refCurrTail[chain.boneStart];
             outTailSnapshot[2u * params.numBones + chain.boneStart] = prevRootPos;
@@ -855,10 +902,14 @@ kernel void springBoneReferenceStep(
         //    world-space stiffness and gravity/external forces.
         float3 currTailCenter = refCurrTail[tailIdx];
         float3 prevTailCenter = refPrevTail[tailIdx];
-        float3 nextTailCenter = currTailCenter + (currTailCenter - prevTailCenter) * (1.0f - joint.dragForce);
+        float drag = saturate(joint.dragForce * params.dragMultiplier);
+        float3 nextTailCenter = currTailCenter + (currTailCenter - prevTailCenter) * (1.0f - drag);
         float3 nextTail = (chain.centerToWorld * float4(nextTailCenter, 1.0f)).xyz;
         nextTail += worldSpaceBoneAxis * (joint.stiffness * params.deltaTime);
         nextTail += (joint.gravityDir * joint.gravityPower + params.externalForce) * params.deltaTime;
+
+        float windExposure = smoothstep(0.15f, 0.35f, joint.dragForce);
+        nextTail += (windExposure * params.wind + chain.inertia) * params.deltaTime;
 
         // 2. Length projection before collision.
         nextTail = refProjectTail(nextTail, headWorldPos, boneLength, worldSpaceBoneAxis, joint.angleLimit);
@@ -875,6 +926,7 @@ kernel void springBoneReferenceStep(
         }
 
         // 3. Per-collider push + length projection after each colliding authored collider.
+        float4 residualPlane = float4(0.0f);
         for (uint ci = 0u; ci < chain.colliderCount; ++ci) {
             uint colIdx = chainColliderIndices[chain.colliderStart + ci];
             ReferenceCollider col = colliders[colIdx];
@@ -882,6 +934,9 @@ kernel void springBoneReferenceStep(
             float dist;
             refEvaluateCollider(col, nextTail, joint.hitRadius, dir, dist);
             if (dist < 0.0f) {
+                if (enhancedEnabled && col.shapeType == 4u) {
+                    residualPlane = float4(dir, dot(dir, col.p0));
+                }
                 nextTail = nextTail - dir * dist;
                 nextTail = refProjectTail(nextTail, headWorldPos, boneLength, worldSpaceBoneAxis, joint.angleLimit);
             }
@@ -898,6 +953,14 @@ kernel void springBoneReferenceStep(
         //    When no enhanced collider or segment guard fires, `nextTail` and
         //    center-space velocity history remain bit-identical to standard reference.
         if (enhancedEnabled) {
+            if (any(residualPlane.xyz != 0.0f)) {
+                enhancedTriggered = refResolvePlane(nextTail, headWorldPos, boneLength,
+                                                    worldSpaceBoneAxis, residualPlane, joint.hitRadius);
+            }
+            if ((chain.enhancedFlags & kRefChainForeignEnabled) && any(floorPlane.xyz != 0.0f)) {
+                enhancedTriggered |= refResolvePlane(nextTail, headWorldPos, boneLength,
+                                                     worldSpaceBoneAxis, floorPlane, joint.hitRadius);
+            }
             bool hasPrevCols = (enhancedParams.hasPrevColliders != 0u);
             float3 prevForSweep = hasPrevCols
                 ? prevTailWorld
@@ -1044,7 +1107,7 @@ kernel void springBoneReferenceStep(
             float4 swing = springQuatFromTo(joint.boneAxis, localNextTail / localLen);
             newRot = normalize(springQuatMul(joint.initialLocalRotation, swing));
         }
-        outRotations[headIdx] = newRot;
+        settledRotations[headIdx] = outRotations[headIdx] = newRot;
 
         float4x4 headLocalMatrix = refComposeTRS(headT, newRot, headS);
         float4x4 headWorldMatrix = parentWorldMatrix * headLocalMatrix;
@@ -1056,7 +1119,7 @@ kernel void springBoneReferenceStep(
     // rooted at or below the terminal tail joint also sees the same-frame pose.
     uint lastIdx = chain.boneStart + chain.boneCount - 1u;
     jointWorldMatrices[lastIdx] = parentWorldMatrix * joints[lastIdx].initialLocalMatrix;
-    outRotations[lastIdx] = joints[lastIdx].initialLocalRotation;
+    settledRotations[lastIdx] = outRotations[lastIdx] = joints[lastIdx].initialLocalRotation;
 }
 
 // MARK: - Pass 2: Race-Free Skirt Ring-Span Chord Resolution
@@ -1082,6 +1145,7 @@ kernel void springBoneReferenceRingChords(
     constant ReferenceSyntheticCollider* syntheticColliders [[buffer(16)]],
     constant SpringBoneCollisionAux* collisionAux [[buffer(17)]],
     device const float3* preChordWorldPos [[buffer(18)]],
+    device float4* settledRotations [[buffer(19)]],
     uint tid [[thread_position_in_grid]]
 ) {
     if (tid >= levelSlice.y) return;
@@ -1090,7 +1154,7 @@ kernel void springBoneReferenceRingChords(
     if (params.deltaTime <= 0.0f || enhancedParams.enabled == 0u) return;
 
     ReferenceChainDesc chain = chains[chainIdx];
-    if (chain.boneCount < 2u) return;
+    if (chain.asleep != 0u || chain.boneCount < 2u) return;
     uint2 protection = refProtectionRange(chain.enhancedFlags, enhancedParams);
     if (protection.x == protection.y) return;
     if ((chain.enhancedFlags & kRefChainHasRingNeighbors) == 0u) return;
@@ -1215,7 +1279,7 @@ kernel void springBoneReferenceRingChords(
             float4 swing = springQuatFromTo(joint.boneAxis, localNextTail / localLen);
             newRot = normalize(springQuatMul(joint.initialLocalRotation, swing));
         }
-        outRotations[headIdx] = newRot;
+        settledRotations[headIdx] = outRotations[headIdx] = newRot;
 
         float4x4 headLocalMatrix = refComposeTRS(headT, newRot, headS);
         float4x4 headWorldMatrix = parentWorldMatrix * headLocalMatrix;

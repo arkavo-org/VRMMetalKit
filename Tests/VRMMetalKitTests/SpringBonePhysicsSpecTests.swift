@@ -158,12 +158,10 @@ final class SpringBonePhysicsSpecTests: XCTestCase {
 
         let globalParams = SpringBoneGlobalParams(
             gravity: SIMD3<Float>(0, 0, 0), // #324: spec gravity from per-joint gravityPower
-            dtSub: Float(1.0 / 120.0),
             windAmplitude: 0.0,
             windFrequency: 0.0,
             windPhase: 0.0,
             windDirection: SIMD3<Float>(1, 0, 0),
-            substeps: 1,
             numBones: UInt32(boneCount),
             numSpheres: 0,
             numCapsules: 0,
@@ -424,7 +422,9 @@ final class SpringBonePhysicsSpecTests: XCTestCase {
         try runSimulation(system: system, model: model, frames: 30)
 
         // Root should follow animation, not fall due to gravity
-        let finalRootPos = bonePosCurr.contents().bindMemory(to: SIMD3<Float>.self, capacity: 1)[0]
+        let finalRootPos = try XCTUnwrap(buffers.bonePosCurr).contents()
+            .assumingMemoryBound(to: SIMD3<Float>.self)[0]
+        XCTAssertLessThan(simd_distance(finalRootPos, newRootPosition), 1e-6)
         let rootMoved = simd_distance(finalRootPos, initialRootPos) > 0.5
 
         XCTAssertTrue(rootMoved, "Root bone should follow animation (kinematic)")
@@ -624,12 +624,10 @@ final class SpringBonePhysicsSpecTests: XCTestCase {
         // Set up global params
         let globalParams = SpringBoneGlobalParams(
             gravity: SIMD3<Float>(0, 0, 0), // #324: spec gravity from per-joint gravityPower
-            dtSub: Float(1.0 / 120.0),
             windAmplitude: 0.0,
             windFrequency: 0.0,
             windPhase: 0.0,
             windDirection: SIMD3<Float>(1, 0, 0),
-            substeps: 1,
             numBones: UInt32(boneCount),
             numSpheres: 0,
             numCapsules: 0,
@@ -661,12 +659,10 @@ final class SpringBonePhysicsSpecTests: XCTestCase {
         let modelA = try buildHorizontalChain(boneCount: 3, gravityPower: 0.0)
         let modelB = try buildHorizontalChain(boneCount: 3, gravityPower: 0.0)
         
-        // Explicitly request 2 substeps per frame (120Hz physics on 60fps frame)
-        modelA.springBoneGlobalParams?.substeps = 2
-        modelB.springBoneGlobalParams?.substeps = 2
-        
         let systemA = try SpringBoneComputeSystem(device: device)
         let systemB = try SpringBoneComputeSystem(device: device)
+        systemA.sleepThreshold = 0
+        systemB.sleepThreshold = 0
         try systemA.populateSpringBoneData(model: modelA)
         try systemB.populateSpringBoneData(model: modelB)
         
@@ -685,8 +681,10 @@ final class SpringBonePhysicsSpecTests: XCTestCase {
                 XCTFail("Could not create command buffer"); return
             }
             // Pass the SAME command buffer to both separate systems, simulating they are drawn in the same render batch!
-            systemA.update(model: modelA, deltaTime: 1.0 / 60.0, commandBuffer: sharedCB)
-            systemB.update(model: modelB, deltaTime: 1.0 / 60.0, commandBuffer: sharedCB)
+            systemA.update(model: modelA, deltaTime: 1.0 / 30.0, commandBuffer: sharedCB)
+            systemB.update(model: modelB, deltaTime: 1.0 / 30.0, commandBuffer: sharedCB)
+            XCTAssertEqual(systemA.lastExecutedSubstepCount, 2)
+            XCTAssertEqual(systemB.lastExecutedSubstepCount, 2)
             sharedCB.commit()
             sharedCB.waitUntilCompleted()
         }

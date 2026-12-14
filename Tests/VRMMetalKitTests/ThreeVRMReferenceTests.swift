@@ -652,19 +652,19 @@ final class ThreeVRMReferenceTests: XCTestCase {
         let positions = bonePosCurr.contents().bindMemory(to: SIMD3<Float>.self, capacity: numBones)
 
         // Get hit radius from bone params
-        guard let boneParams = buffers.boneParams else {
+        guard let boneParams = system.referenceState.jointDescsBuffer else {
             XCTFail("No bone params")
             return
         }
 
-        let params = boneParams.contents().bindMemory(to: BoneParams.self, capacity: numBones)
+        let params = boneParams.contents().bindMemory(to: ReferenceJointDescGPU.self, capacity: numBones)
 
         // Check that skirt bones (indices 1+) don't go below collider - radius - hitRadius
         let minAllowedY = colliderCenter.y - radius
 
         for i in 1..<numBones {
             let boneY = positions[i].y
-            let hitRadius = params[i].radius
+            let hitRadius = params[i - 1].hitRadius
             let effectiveMinY = minAllowedY - hitRadius
 
             if boneY < effectiveMinY - 0.01 {  // Small tolerance
@@ -793,12 +793,10 @@ final class ThreeVRMReferenceTests: XCTestCase {
         // Set up global params
         let globalParams = SpringBoneGlobalParams(
             gravity: SIMD3<Float>(0, -9.8, 0),
-            dtSub: Float(1.0 / 120.0),
             windAmplitude: 0.0,
             windFrequency: 0.0,
             windPhase: 0.0,
             windDirection: SIMD3<Float>(1, 0, 0),
-            substeps: 1,
             numBones: 4,
             numSpheres: 1,
             numCapsules: 0,

@@ -40,216 +40,50 @@ final class SpringBoneRotationTests: XCTestCase {
         self.device = device
     }
 
-    // MARK: - Core Rotation Test
-
-    /// **PRIMARY DIAGNOSTIC**: Test that bind direction follows character rotation (Y-axis).
-    ///
-    /// This test creates a hair chain pointing DOWN (0, -1, 0) in local space,
-    /// then rotates the character 90 degrees around the Y-axis.
-    ///
-    /// IMPORTANT: Rotating a DOWN vector (0, -1, 0) around the Y-axis keeps it pointing DOWN!
-    /// This is mathematically correct - Y-rotation preserves the Y component.
-    ///
-    /// So for Y-axis rotation, we expect the direction to remain (0, -1, 0).
-    /// This test validates that Y-rotation doesn't incorrectly change the direction.
-    func testBindDirectionPreservedUnderYAxisRotation() throws {
-        // Setup: Create a simple 3-bone vertical hair chain
+    private func rotatedAxes(_ rotations: [simd_quatf]) throws -> [SIMD3<Float>] {
         let model = try buildSimpleHairChain(boneCount: 3)
         let system = try SpringBoneComputeSystem(device: device)
         try system.populateSpringBoneData(model: model)
-
-        // Read initial bind direction (should be pointing DOWN in world space)
-        let initialBindDir = readBindDirection(model: model, system: system, boneIndex: 1)
-        print("=== Initial State (No Rotation) ===")
-        print("Bind direction: \(formatVector(initialBindDir))")
-
-        // Verify initial direction is DOWN (0, -1, 0) with tolerance
-        XCTAssertEqual(initialBindDir.y, -1.0, accuracy: 0.01,
-                       "Initial bind direction should point DOWN (0, -1, 0)")
-
-        // Rotate character 90 degrees around Y-axis
-        guard let rootNode = model.nodes.first else {
-            XCTFail("No root node")
-            return
-        }
-
-        // Apply rotation: 90° around Y-axis (π/2 radians)
-        // For a DOWN vector (0, -1, 0), Y-rotation keeps it pointing DOWN
-        let rotation90Y = simd_quatf(angle: .pi / 2, axis: SIMD3<Float>(0, 1, 0))
-        rootNode.rotation = rotation90Y
-        rootNode.updateLocalMatrix()
-        rootNode.updateWorldTransform()
-
-        for node in model.nodes {
-            node.updateWorldTransform()
-        }
-
-        // Run physics update
-        system.update(model: model, deltaTime: 1.0 / 60.0)
-        Thread.sleep(forTimeInterval: 0.05)
-
-        // Read the bind direction after rotation
-        let rotatedBindDir = readBindDirection(model: model, system: system, boneIndex: 1)
-        print("\n=== After 90° Y-Rotation ===")
-        print("Bind direction: \(formatVector(rotatedBindDir))")
-
-        // For Y-axis rotation of DOWN vector: should still be DOWN
-        // The X and Z components might change slightly but Y should remain -1
-        XCTAssertEqual(rotatedBindDir.y, -1.0, accuracy: 0.1,
-                       "Y-rotation of DOWN vector should preserve Y component")
-
-        print("\nY-rotation correctly preserved DOWN direction")
-    }
-
-    /// **CRITICAL TEST**: Z-axis rotation should change bind direction from DOWN to SIDEWAYS.
-    ///
-    /// This test rotates around Z-axis which should clearly change a DOWN vector to a SIDE vector.
-    /// - 90° Z-rotation: (0, -1, 0) → (1, 0, 0) or (-1, 0, 0)
-    func testBindDirectionFollowsZAxisRotation() throws {
-        let model = try buildSimpleHairChain(boneCount: 3)
-        let system = try SpringBoneComputeSystem(device: device)
-        try system.populateSpringBoneData(model: model)
-
-        // Verify initial direction is DOWN
-        let initialBindDir = readBindDirection(model: model, system: system, boneIndex: 1)
-        print("=== Z-Axis Rotation Test ===")
-        print("Initial bind direction: \(formatVector(initialBindDir))")
-
-        XCTAssertEqual(initialBindDir.y, -1.0, accuracy: 0.1,
-                       "Initial direction should be DOWN")
-
-        // Rotate 90° around Z-axis
-        guard let rootNode = model.nodes.first else {
-            XCTFail("No root node")
-            return
-        }
-
-        let rotation90Z = simd_quatf(angle: .pi / 2, axis: SIMD3<Float>(0, 0, 1))
-        rootNode.rotation = rotation90Z
-        rootNode.updateLocalMatrix()
-        rootNode.updateWorldTransform()
-
-        // Also update all child nodes
-        for node in model.nodes {
-            node.updateWorldTransform()
-        }
-
-        // Run physics update
-        system.update(model: model, deltaTime: 1.0 / 60.0)
-        Thread.sleep(forTimeInterval: 0.05)
-
-        let rotatedBindDir = readBindDirection(model: model, system: system, boneIndex: 1)
-        print("After 90° Z-rotation: \(formatVector(rotatedBindDir))")
-
-        // After 90° Z-rotation, DOWN (0, -1, 0) should become SIDE (±1, 0, 0)
-        // Using right-hand rule: rotating (0, -1, 0) by +90° around Z gives (-1, 0, 0)
-        // (expectedX would be ±1.0 depending on coordinate system handedness)
-
-        // Check if direction is now horizontal (X or Z dominant, Y near zero)
-        let isHorizontal = abs(rotatedBindDir.y) < 0.3 &&
-                          (abs(rotatedBindDir.x) > 0.7 || abs(rotatedBindDir.z) > 0.7)
-        let isStillDown = abs(rotatedBindDir.y + 1.0) < 0.3
-        let isPointingUp = rotatedBindDir.y > 0.5
-
-        print("\nExpected: (~±1, ~0, ~0) - horizontal direction")
-        print("Analysis:")
-        print("  Horizontal (correct): \(isHorizontal)")
-        print("  Still DOWN (static north): \(isStillDown)")
-        print("  Pointing UP (double rotation): \(isPointingUp)")
-
-        if isStillDown {
-            XCTFail("""
-                STATIC NORTH BUG: Bind direction remained DOWN after Z-rotation!
-
-                After rotating the character 90° around Z-axis:
-                Expected: Direction rotates to horizontal (±1, 0, 0)
-                Actual: Direction is still \(formatVector(rotatedBindDir))
-
-                The stiffness force will try to pull hair "down" in world space,
-                but the visual mesh rotated sideways, causing conflict.
-                """)
-        }
-
-        if isPointingUp {
-            XCTFail("""
-                DOUBLE ROTATION BUG: Bind direction points UP after Z-rotation!
-
-                After rotating the character 90° around Z-axis:
-                Expected: Direction rotates to horizontal (±1, 0, 0)
-                Actual: Direction is \(formatVector(rotatedBindDir))
-
-                The direction was rotated twice (setup + update).
-                """)
-        }
-
-        // This assertion will pass if the bug is fixed
-        XCTAssertTrue(isHorizontal,
-                      "Bind direction should be horizontal after 90° Z-rotation, got: \(formatVector(rotatedBindDir))")
-    }
-
-    /// **STRESS TEST**: Multiple sequential rotations should accumulate correctly.
-    func testMultipleRotationsAccumulate() throws {
-        let model = try buildSimpleHairChain(boneCount: 3)
-        let system = try SpringBoneComputeSystem(device: device)
-        try system.populateSpringBoneData(model: model)
-
-        guard let rootNode = model.nodes.first else {
-            XCTFail("No root node")
-            return
-        }
-
-        print("=== Multiple Rotation Test ===")
-
-        // Start with initial direction
-        let initial = readBindDirection(model: model, system: system, boneIndex: 1)
-        print("Initial: \(formatVector(initial))")
-
-        // Rotate in 4 steps of 90° around Z-axis (full 360°)
-        var directions: [SIMD3<Float>] = [initial]
-
-        for step in 1...4 {
-            let angle = Float(step) * .pi / 2  // 90°, 180°, 270°, 360°
-            rootNode.rotation = simd_quatf(angle: angle, axis: SIMD3<Float>(0, 0, 1))
-            rootNode.updateLocalMatrix()
-            rootNode.updateWorldTransform()
-
-            for node in model.nodes {
-                node.updateWorldTransform()
-            }
-
+        let head = try XCTUnwrap(model.nodes.first)
+        return try rotations.map { rotation in
+            head.rotation = rotation
+            model.updateNodeTransforms()
             system.update(model: model, deltaTime: 1.0 / 60.0)
-            Thread.sleep(forTimeInterval: 0.02)
-
-            let dir = readBindDirection(model: model, system: system, boneIndex: 1)
-            directions.append(dir)
-            print("After \(step * 90)°: \(formatVector(dir))")
+            system.waitForPendingFrame()
+            let chain = try XCTUnwrap(system.latestSolverSnapshot().first)
+            return try XCTUnwrap(chain.segmentBindDirections.first)
         }
+    }
 
-        // After 360° rotation, direction should be back to initial (within tolerance)
-        let final = directions.last!
-        let delta = simd_distance(initial, final)
+    func testBindDirectionPreservedUnderYAxisRotation() throws {
+        let axes = try rotatedAxes([
+            simd_quatf(ix: 0, iy: 0, iz: 0, r: 1),
+            simd_quatf(angle: .pi / 2, axis: SIMD3<Float>(0, 1, 0)),
+        ])
+        XCTAssertEqual(axes[0].y, -1, accuracy: 0.01)
+        XCTAssertEqual(axes[1].y, -1, accuracy: 0.01)
+    }
 
-        print("\nFull rotation delta: \(delta)")
+    func testBindDirectionFollowsZAxisRotation() throws {
+        let axes = try rotatedAxes([
+            simd_quatf(ix: 0, iy: 0, iz: 0, r: 1),
+            simd_quatf(angle: .pi / 2, axis: SIMD3<Float>(0, 0, 1)),
+        ])
+        XCTAssertEqual(axes[0].y, -1, accuracy: 0.01)
+        XCTAssertEqual(simd_distance(axes[1], SIMD3<Float>(1, 0, 0)), 0, accuracy: 0.01,
+                       "Rotating the head must rotate the stiffness target exactly once")
+    }
 
-        // Tolerance for full rotation return
-        XCTAssertLessThan(delta, 0.2,
-                          "After 360° rotation, direction should return to initial")
-
-        // Check that intermediate rotations are distinct
-        // 90° rotation should give different direction than initial
-        let dir90 = directions[1]
-        let delta90 = simd_distance(initial, dir90)
-
-        if delta90 < 0.1 {
-            XCTFail("""
-                STATIC NORTH BUG: Direction didn't change after 90° rotation!
-
-                Initial: \(formatVector(initial))
-                After 90°: \(formatVector(dir90))
-
-                The bind direction is not following character rotation.
-                """)
+    func testMultipleRotationsAccumulate() throws {
+        let rotations = (0...4).map { step in
+            simd_quatf(angle: Float(step) * .pi / 2, axis: SIMD3<Float>(0, 0, 1))
         }
+        let axes = try rotatedAxes(rotations)
+        for (axis, rotation) in zip(axes, rotations) {
+            XCTAssertEqual(simd_distance(axis, rotation.act(SIMD3<Float>(0, -1, 0))), 0, accuracy: 0.01)
+        }
+        XCTAssertLessThan(simd_distance(axes[0], axes[4]), 0.2)
+        XCTAssertGreaterThan(simd_distance(axes[0], axes[1]), 0.1)
     }
 
     // MARK: - Helper Methods
@@ -262,20 +96,18 @@ final class SpringBoneRotationTests: XCTestCase {
         let boneLength: Float = 0.1
         model.nodes.removeAll()
 
-        var previousNode: VRMNode? = nil
+        // The animated head is the parent of the first spring joint.
+        var previousNode = VRMNode(index: 0, name: "Head", translation: SIMD3<Float>(0, 1, 0))
+        model.nodes.append(previousNode)
         for i in 0..<boneCount {
-            // Vertical chain: root at (0, 1, 0), children extend downward
-            let localY: Float = (i == 0) ? 1.0 : -boneLength
+            let localY: Float = (i == 0) ? 0 : -boneLength
             let gltfNode = try createGLTFNode(
                 name: "hair_\(i)",
                 translation: SIMD3<Float>(0, localY, 0)
             )
-            let node = VRMNode(index: i, gltfNode: gltfNode)
-
-            if let parent = previousNode {
-                node.parent = parent
-                parent.children.append(node)
-            }
+            let node = VRMNode(index: i + 1, gltfNode: gltfNode)
+            node.parent = previousNode
+            previousNode.children.append(node)
 
             model.nodes.append(node)
             previousNode = node
@@ -289,7 +121,7 @@ final class SpringBoneRotationTests: XCTestCase {
         // Create spring bone configuration
         var joints: [VRMSpringJoint] = []
         for i in 0..<boneCount {
-            var joint = VRMSpringJoint(node: i)
+            var joint = VRMSpringJoint(node: i + 1)
             joint.hitRadius = 0.02
             joint.stiffness = 0.5  // Moderate stiffness to see the effect
             joint.gravityPower = 1.0
@@ -306,27 +138,8 @@ final class SpringBoneRotationTests: XCTestCase {
 
         model.device = device
 
-        // Allocate physics buffers
-        let buffers = SpringBoneBuffers(device: device)
-        buffers.allocateBuffers(numBones: boneCount, numSpheres: 0, numCapsules: 0)
-        model.springBoneBuffers = buffers
-
-        // Set global physics parameters
-        let globalParams = SpringBoneGlobalParams(
-            gravity: SIMD3<Float>(0, -9.8, 0),
-            dtSub: Float(1.0 / 120.0),
-            windAmplitude: 0.0,
-            windFrequency: 0.0,
-            windPhase: 0.0,
-            windDirection: SIMD3<Float>(1, 0, 0),
-            substeps: 1,
-            numBones: UInt32(boneCount),
-            numSpheres: 0,
-            numCapsules: 0,
-            numPlanes: 0,
-            settlingFrames: 0
-        )
-        model.springBoneGlobalParams = globalParams
+        try model.initializeSpringBoneGPUSystem(device: device, augmentColliders: false)
+        model.springBoneGlobalParams?.gravity = SIMD3<Float>(0, -9.8, 0)
 
         return model
     }
@@ -344,28 +157,8 @@ final class SpringBoneRotationTests: XCTestCase {
         return try JSONDecoder().decode(GLTFNode.self, from: data)
     }
 
-    /// Read bind direction from the GPU buffer for a specific bone.
-    ///
-    /// `bindDirections` carries one slot per substep (VMK#396); the frame's
-    /// final direction is the one the last substep read, so index by
-    /// `frameSubstepCount - 1` rather than assuming a single region at 0.
-    private func readBindDirection(model: VRMModel, system: SpringBoneComputeSystem,
-                                   boneIndex: Int) -> SIMD3<Float> {
-        guard let buffers = model.springBoneBuffers,
-              let bindDirectionsBuffer = buffers.bindDirections,
-              boneIndex < buffers.numBones else {
-            return SIMD3<Float>(0, -1, 0)  // Default
-        }
-
-        let slot = max(0, min(system.frameSubstepCount - 1, SpringBoneBuffers.substepSlots - 1))
-        let ptr = bindDirectionsBuffer.contents()
-            .advanced(by: slot * buffers.bindDirectionsStride)
-            .bindMemory(to: SIMD3<Float>.self, capacity: buffers.numBones)
-        return ptr[boneIndex]
-    }
-
     private func formatVector(_ v: SIMD3<Float>) -> String {
-        return String(format: "(%.3f, %.3f, %.3f)", v.x, v.y, v.z)
+        String(format: "(%.3f, %.3f, %.3f)", v.x, v.y, v.z)
     }
 
     // MARK: - Quaternion Numerical Stability Tests
@@ -390,7 +183,7 @@ final class SpringBoneRotationTests: XCTestCase {
             let perturbZ = Float(i / 10 - 5) * 0.0001
             let perturbed = simd_normalize(SIMD3<Float>(perturbX, -1, perturbZ))
 
-            // Use the same half-angle formula as SpringBoneComputeSystem.quaternionFromTo
+            // Use the same half-angle formula as springQuatFromTo
             let q = halfAngleQuaternionFromTo(from: baseDir, to: perturbed)
             quaternions.append(q)
 
@@ -418,52 +211,26 @@ final class SpringBoneRotationTests: XCTestCase {
         XCTAssertGreaterThan(avgW, 0.999, "Average W should be near 1.0 for near-identity rotations")
     }
 
-    /// Test displacement deadzone prevents micro-jitter during idle.
-    /// When displacement is below 1e-5, rotation update should be skipped.
-    func testDisplacementDeadzonePreventsMicroJitter() throws {
-        // Create a simple hair chain
+    func testSettledRotationRemainsStable() throws {
         let model = try buildSimpleHairChain(boneCount: 3)
         let system = try SpringBoneComputeSystem(device: device)
         try system.populateSpringBoneData(model: model)
+        let joint = model.nodes[2]
 
-        // Let physics settle completely (many frames)
-        for _ in 0..<300 {
-            system.update(model: model, deltaTime: 1.0 / 60.0)
+        func rotation(after frames: Int) -> simd_quatf {
+            for _ in 0..<frames {
+                system.update(model: model, deltaTime: 1.0 / 60.0)
+                system.waitForPendingFrame()
+            }
+            system.writeBonesToNodes(model: model)
+            return joint.rotation
         }
-        Thread.sleep(forTimeInterval: 0.1)
-        system.writeBonesToNodes(model: model)
 
-        // Record the settled rotation
-        guard model.nodes.count > 1 else {
-            XCTFail("Not enough nodes")
-            return
-        }
-        let bone1 = model.nodes[1]
-        let settledRotation = bone1.rotation
-
-        print("=== Displacement Deadzone Test ===")
-        print("Settled rotation: w=\(String(format: "%.6f", settledRotation.real))")
-
-        // Run more frames - rotation should NOT change if in deadzone
-        for _ in 0..<60 {
-            system.update(model: model, deltaTime: 1.0 / 60.0)
-        }
-        Thread.sleep(forTimeInterval: 0.05)
-        system.writeBonesToNodes(model: model)
-
-        let finalRotation = bone1.rotation
-
-        // Calculate rotation difference (angle between quaternions)
-        let dotQ = abs(simd_dot(settledRotation.vector, finalRotation.vector))
-        let rotationDelta = acos(min(dotQ, 1.0)) * 2.0 * 180.0 / Float.pi
-
-        print("Final rotation: w=\(String(format: "%.6f", finalRotation.real))")
-        print("Rotation delta: \(String(format: "%.6f", rotationDelta))°")
-
-        // Rotation should be nearly identical (deadzone prevents jitter)
-        // Allow small tolerance for settling dynamics
-        XCTAssertLessThan(rotationDelta, 0.5,
-            "Settled bone should have minimal rotation change (deadzone should prevent jitter)")
+        let settled = rotation(after: 300)
+        let final = rotation(after: 60)
+        let dot = abs(simd_dot(settled.vector, final.vector))
+        let deltaDegrees = 2 * acos(min(dot, 1)) * 180 / Float.pi
+        XCTAssertLessThan(deltaDegrees, 0.5, "Settled hair should have minimal rotation jitter")
     }
 
     /// Test anti-parallel case (180° rotation) is handled correctly
@@ -733,9 +500,9 @@ final class SpringBoneRotationTests: XCTestCase {
         return simd_quatf(angle: angle, axis: axis / axisLen)
     }
 
-    // MARK: - Half-Angle Quaternion Helper (mirrors SpringBoneComputeSystem)
+    // MARK: - Half-Angle Quaternion Helper (mirrors springQuatFromTo)
 
-    /// Implementation matching SpringBoneComputeSystem.quaternionFromTo
+    /// Implementation matching springQuatFromTo
     private func halfAngleQuaternionFromTo(from: SIMD3<Float>, to: SIMD3<Float>) -> simd_quatf {
         let fromLen = simd_length(from)
         let toLen = simd_length(to)

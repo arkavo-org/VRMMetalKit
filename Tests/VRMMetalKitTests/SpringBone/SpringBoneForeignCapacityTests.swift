@@ -20,48 +20,44 @@ import simd
 @testable import VRMMetalKit
 
 final class SpringBoneForeignCapacityTests: XCTestCase {
-    /// Reserving the foreign tail (with zero foreign injected) must not perturb
-    /// the authored simulation by even a bit (design §8.1).
-    @MainActor func testReservedTailZeroForeignIsBitIdentical() async throws {
-        let path = getTestVRM10ModelPath(); try requireFixture(path, hint: testVRM10Filename)
+    @MainActor func testEmptyForeignSnapshotIsBitIdentical() async throws {
         guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("No Metal device") }
 
-        func run(reserve: Bool) async throws -> [SIMD3<Float>] {
-            let model = try await VRMModel.load(from: URL(fileURLWithPath: path), device: device,
-                options: VRMLoadingOptions(augmentSpringBoneColliders: true))
-            model.updateNodeTransforms()
-            // The reserve flag routes through initializeSpringBoneGPUSystem's
-            // headroom (0 when !reserve, N when reserve).
-            model.reservesForeignColliderTail = reserve
-            try model.initializeSpringBoneGPUSystem(device: device)
-            let system = try SpringBoneComputeSystem(device: device)
-            try system.populateSpringBoneData(model: model)
+        func run(injectEmpty: Bool) async throws -> [[VRMSpringBoneChainSolverSnapshot]] {
+            let (model, system) = try await loadContactTestSystem(device)
+            var frames: [[VRMSpringBoneChainSolverSnapshot]] = []
             for _ in 0..<30 {
-                system.update(model: model, deltaTime: 1.0 / 60.0, commandBuffer: nil)
+                if injectEmpty { system.setForeignColliders(ForeignColliderSnapshot()) }
+                system.update(model: model, deltaTime: 1.0 / 60.0)
                 system.waitForPendingFrame()
+                frames.append(system.latestSolverSnapshot())
             }
-            return model.springBoneBuffers?.getCurrentPositions() ?? []
+            return frames
         }
 
-        let baseline = try await run(reserve: false)
-        let reserved = try await run(reserve: true)
-        XCTAssertEqual(baseline.count, reserved.count)
-        XCTAssertFalse(baseline.isEmpty)
-        for i in baseline.indices {
-            XCTAssertEqual(baseline[i], reserved[i], "reserved tail with zero foreign must be bit-identical at bone \(i)")
+        let baseline = try await run(injectEmpty: false)
+        let empty = try await run(injectEmpty: true)
+        XCTAssertEqual(baseline.count, 30)
+        XCTAssertEqual(empty.count, baseline.count)
+        for (frame, pair) in zip(baseline, empty).enumerated() {
+            XCTAssertFalse(pair.0.isEmpty)
+            XCTAssertEqual(pair.0, pair.1, "Empty foreign snapshot changed frame \(frame)")
         }
     }
 
-    @MainActor func testCapacityExceedsActiveCountWhenReserved() async throws {
-        let path = getTestVRM10ModelPath(); try requireFixture(path, hint: testVRM10Filename)
+    @MainActor func testCapacityCoversGeneratedCrowdAndPropContacts() async throws {
         guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("No Metal device") }
-        let model = try await VRMModel.load(from: URL(fileURLWithPath: path), device: device,
-            options: VRMLoadingOptions(augmentSpringBoneColliders: true))
-        model.updateNodeTransforms()
-        model.reservesForeignColliderTail = true
-        try model.initializeSpringBoneGPUSystem(device: device)
-        let buffers = try XCTUnwrap(model.springBoneBuffers)
-        XCTAssertGreaterThan(buffers.capsuleCapacity, buffers.numCapsules)
-        XCTAssertGreaterThanOrEqual(buffers.sphereCapacity, buffers.numSpheres)
+        let (_, system) = try await loadContactTestSystem(device)
+
+        typealias Physics = VRMConstants.Physics
+        let state = system.referenceState
+        let perPeer = Physics.foreignSphereSlotsPerPartner + Physics.foreignCapsuleSlotsPerPartner
+        let props = Physics.externalColliderSphereSlots + Physics.externalColliderCapsuleSlots
+        let required = state.syntheticColliders.count + Physics.maxContactPartners * perPeer + props
+        XCTAssertGreaterThanOrEqual(
+            state.syntheticCollidersStride, required * MemoryLayout<ReferenceSyntheticColliderGPU>.stride)
+        let buffer = try XCTUnwrap(state.syntheticCollidersBuffer)
+        XCTAssertGreaterThanOrEqual(
+            buffer.length, state.syntheticCollidersStride * 6 * SpringBoneBuffers.maxBufferedFrames)
     }
 }

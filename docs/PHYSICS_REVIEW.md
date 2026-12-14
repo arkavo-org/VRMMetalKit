@@ -1,5 +1,7 @@
 # Technical Review: VRMMetalKit Physics Simulation System
 
+> Historical context for the retired solver. See [SpringBone in 2.0](MIGRATING_TO_2_0.md#springbone) for current behavior.
+
 ## Executive Summary
 
 This document provides a comprehensive technical review of the GPU-accelerated Spring Bone physics simulation system in VRMMetalKit, focusing on hair physics, clothing physics, and VRM specification compliance.

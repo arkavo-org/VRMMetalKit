@@ -691,15 +691,17 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
     /// Enables GPU-accelerated spring bone physics simulation.
     ///
     /// When enabled, hair, clothing, and accessories with spring bone configurations
-    /// will simulate physics each frame. Physics runs on the GPU at 120Hz fixed timestep.
+    /// will simulate physics each frame. GPU integration defaults to 60 Hz.
     ///
     /// - Note: The model must have spring bone data for this to have any effect.
     public var enableSpringBone: Bool = false
 
-    /// Override for the spring-bone simulation timestep. When `nil` (the default),
-    /// the renderer measures actual wall-clock elapsed time between draws via
-    /// `CACurrentMediaTime()`. When set, this exact value (seconds) is passed
-    /// to the compute system each frame.
+    /// Explicit SpringBone timestep in seconds. The solver receives this value
+    /// unchanged, including during raw conformance replay.
+    ///
+    /// With no override, synchronous playback uses 1/60 s. Live playback measures
+    /// elapsed time between draws. Fixed playback accumulates that interval, while
+    /// the single raw step is capped at 1/30 s to bound motion after a stall.
     ///
     /// Use this when:
     /// - **Offline rendering** drives frames faster (or slower) than the
@@ -723,27 +725,13 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
     /// The ``uvAnimationTime`` the current draw renders at.
     private var drawUVAnimationTime: Float = 0
 
-    /// Character root velocity in world space, used by the spring-bone predict
-    /// kernel to apply inertial force opposite to character motion. Set this
-    /// each frame from the host application's locomotion code (e.g., the
-    /// vector by which the character translated this frame, divided by
-    /// deltaTime). Hair and clothing trail behind character movement when
-    /// this is non-zero.
-    ///
-    /// Closes Bug #11 from issue #138 — the shader read `externalVelocity`
-    /// but no Swift code path ever set it, so the global character-movement
-    /// inertia feature was dead code.
+    /// World-space locomotion in metres per second. Fixed playback discounts
+    /// translation already present in the animated spring anchor.
     public var characterVelocity: SIMD3<Float> = .zero
 
     /// Quality preset for spring bone physics simulation.
     ///
-    /// Higher quality uses more substeps and constraint iterations for more stable physics,
-    /// at the cost of GPU performance.
-    ///
-    /// - `.ultra`: 120Hz substeps, 3 constraint iterations (highest quality)
-    /// - `.high`: 90Hz substeps, 2 constraint iterations
-    /// - `.medium`: 60Hz substeps, 2 constraint iterations
-    /// - `.low`: 30Hz substeps, 1 constraint iteration (fastest)
+    /// All active tiers preserve calibrated 60 Hz motion.
     public var springBoneQuality: VRMConstants.SpringBoneQuality = .ultra {
         didSet {
             springBoneComputeSystem?.quality = springBoneQuality
@@ -752,28 +740,21 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
 
     /// Selects the SpringBone numerical integration path.
     ///
-    /// Defaults to ``VRMSpringBoneIntegrationMode/pbd`` to preserve VRMMetalKit's
-    /// existing GPU XPBD fixed-substep behavior for hair and cloth. Set to
-    /// ``VRMSpringBoneIntegrationMode/vrm1Reference`` for raw-`deltaTime`
-    /// cross-player parity against UniVRM and three-vrm, or
-    /// ``VRMSpringBoneIntegrationMode/vrm1Fixed60`` to keep a calibrated 60 Hz
-    /// VRM 1.0 spring response (with physical `1 / L` length scaling) invariant
-    /// across presentation rates and ``springBoneQuality`` tiers.
+    /// Fixed 60 Hz is the default. Select ``VRMSpringBoneIntegrationMode/vrm1Reference``
+    /// to run once per frame with raw delta time and authored forces.
     ///
     /// This property does not acquire the model lock or touch GPU buffers; changes
     /// take effect safely under the model lock on the next draw, simulation step,
     /// warmup, or ``commitSpringBoneChanges()`` call.
-    public var springBoneIntegrationMode: VRMSpringBoneIntegrationMode = .pbd
+    public var springBoneIntegrationMode: VRMSpringBoneIntegrationMode = .vrm1Fixed60
 
     /// Selects the SpringBone collision-protection policy independently of
     /// ``springBoneIntegrationMode``.
     ///
     /// Defaults to ``VRMSpringBoneCollisionPolicy/automatic``, which resolves to
     /// ``VRMSpringBoneCollisionPolicy/enhanced`` for
-    /// ``VRMSpringBoneIntegrationMode/pbd`` and
-    /// ``VRMSpringBoneCollisionPolicy/standard`` for
-    /// ``VRMSpringBoneIntegrationMode/vrm1Reference`` and
-    /// ``VRMSpringBoneIntegrationMode/vrm1Fixed60``.
+    /// ``VRMSpringBoneIntegrationMode/vrm1Fixed60`` and authored-only contacts for
+    /// ``VRMSpringBoneIntegrationMode/vrm1Reference``.
     ///
     /// This property does not acquire the model lock or touch GPU buffers; changes
     /// take effect safely under the model lock on the next draw, simulation step,
@@ -792,7 +773,7 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
     /// cosmetic springs).
     ///
     /// Enforced on the final pose after collision resolution and length projection
-    /// across every ``VRMSpringBoneIntegrationMode`` (`.pbd`, `.vrm1Reference`,
+    /// across every ``VRMSpringBoneIntegrationMode`` (`.vrm1Reference`,
     /// and `.vrm1Fixed60`). Changes take effect safely on the next simulation step,
     /// warmup, or ``commitSpringBoneChanges()`` without reloading the model.
     public var springBoneChainTravelLimits: [Int: VRMSpringBoneChainTravelLimit] = [:]
@@ -835,9 +816,7 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
         return matchedIndices
     }
 
-    /// When `true` and ``springBoneIntegrationMode`` uses the reference solver
-    /// (``VRMSpringBoneIntegrationMode/vrm1Reference`` or
-    /// ``VRMSpringBoneIntegrationMode/vrm1Fixed60``), captures per-segment
+    /// When enabled, records per-segment
     /// tail positions before collision, after each authored collider, and after
     /// all protection passes in ``latestSpringBoneReferenceTrace``.
     public var captureSpringBoneReferenceTrace: Bool = false
@@ -850,8 +829,7 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
 
     /// Most recent raw GPU solver position snapshot for every active SpringBone
     /// chain, captured directly from the solver's final post-collision,
-    /// post-length-projection, and post-travel-limit state (unaffected by PBD
-    /// rotation writeback deadzones). Materialized on first access or when recording.
+    /// post-length-projection, and post-travel-limit state. Materialized on demand.
     /// Asynchronous frames become visible after GPU readback completes.
     public var latestSpringBoneSolverSnapshot: [VRMSpringBoneChainSolverSnapshot] {
         springBoneComputeSystem?.latestSolverSnapshot() ?? []
@@ -880,7 +858,7 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
     /// with high `stiffness`) without modifying the source `.vrm`.
     ///
     /// Set this **before** calling ``loadModel(_:)``. The clamps are consumed
-    /// when `BoneParams` are uploaded to the GPU during populate, so setting
+    /// when joint descriptors are uploaded to the GPU during populate, so setting
     /// after `loadModel` leaves the live physics state unchanged — a fresh
     /// `loadModel` call is required to apply the new override. Setting post-load
     /// triggers a one-time warning via `vrmLog` so the silent-no-op case is
@@ -890,7 +868,7 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
             springBoneComputeSystem?.springBoneOverride = springBoneOverride
             if model != nil && !springBoneOverride.isNoOp {
                 vrmLog("[VRMRenderer] springBoneOverride changed after loadModel; " +
-                       "live BoneParams are not re-uploaded — reload the model to apply.")
+                       "live joint descriptors are not re-uploaded — reload the model to apply.")
             }
         }
     }
@@ -940,6 +918,18 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
     public var skipPreDrawTransformUpdate: Bool = false
 
     private var lastUpdateTime: CFTimeInterval = 0
+
+    func simulationTimesteps(at time: CFTimeInterval) -> (frame: Float, physics: TimeInterval) {
+        defer { lastUpdateTime = time }
+        if let override = simulationDeltaTime { return (Float(override), override) }
+        guard !config.synchronousSpringBone, lastUpdateTime > 0 else {
+            return (1.0 / 60.0, 1.0 / 60.0)
+        }
+        let elapsed = time - lastUpdateTime
+        let bounded = min(elapsed, 1.0 / 30.0)
+        return (Float(bounded), springBoneIntegrationMode == .vrm1Fixed60 ? elapsed : bounded)
+    }
+
     var temporaryGravity: SIMD3<Float>?
     var temporaryWind: SIMD3<Float>?
     var forceTimer: Float = 0
@@ -963,7 +953,7 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
     /// Number of spring-bone joints currently considered asleep by the sleep gate.
     ///
     /// This is a performance readout; when it equals the total bone count the
-    /// XPBD pipeline and CPU readback are skipped for the frame.
+    /// SpringBone pipeline and CPU readback are skipped for the frame.
     public var sleepingBoneCount: Int {
         return springBoneComputeSystem?.sleepingBoneCount ?? 0
     }
@@ -2680,7 +2670,7 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
             if !skipPreDrawTransformUpdate {
                 performanceTracker?.beginPhase(.transformUpdate)
                 model.updateNodeTransformsHierarchyOnly()
-                if springBoneIntegrationMode.usesReferenceSolver && !model.nodeConstraints.isEmpty {
+                if !model.nodeConstraints.isEmpty {
                     referenceConstraintSolver.solve(constraints: model.nodeConstraints, nodes: model.nodes)
                     model.updateNodeTransformsHierarchyOnly()
                 }
@@ -2778,19 +2768,7 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
             materialSlotEpoch &+= 1
             baseMToonUniformsByMaterial.removeAll(keepingCapacity: true)
 
-            let clampedDeltaTime: Float
-            if let override = simulationDeltaTime {
-                clampedDeltaTime = Float(override)
-                lastUpdateTime = CACurrentMediaTime()
-            } else if config.synchronousSpringBone {
-                clampedDeltaTime = 1.0 / 60.0
-                lastUpdateTime = CACurrentMediaTime()
-            } else {
-                let currentTime = CACurrentMediaTime()
-                let deltaTime = lastUpdateTime > 0 ? Float(currentTime - lastUpdateTime) : 1.0 / 60.0
-                lastUpdateTime = currentTime
-                clampedDeltaTime = min(deltaTime, 1.0 / 30.0)
-            }
+            let (clampedDeltaTime, physicsDelta) = simulationTimesteps(at: CACurrentMediaTime())
             frameDeltaTime = clampedDeltaTime
             uvAnimationTime += TimeInterval(clampedDeltaTime)
 
@@ -2836,11 +2814,11 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
                     springBoneCompute.setChainTravelLimits(springBoneChainTravelLimits)
                     springBoneCompute.performanceTracker = performanceTracker
                     if recordSpringBoneSolverTrace {
-                        springBoneCompute.beginSolverTraceFrame(deltaTime: TimeInterval(clampedDeltaTime))
+                        springBoneCompute.beginSolverTraceFrame(deltaTime: physicsDelta)
                     }
                     if config.synchronousSpringBone {
                         springBoneCompute.update(model: model,
-                                                 deltaTime: TimeInterval(clampedDeltaTime),
+                                                 deltaTime: physicsDelta,
                                                  commandBuffer: nil)
                         springBoneCompute.waitForPendingFrame()
                         springBoneCompute.writeBonesToNodes(model: model)
@@ -2848,7 +2826,7 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
                         withActiveComputeEncoder { sharedComputeEncoder in
                             springBoneCompute.updateSharingEncoder(
                                 model: model,
-                                deltaTime: TimeInterval(clampedDeltaTime),
+                                deltaTime: physicsDelta,
                                 commandBuffer: commandBuffer,
                                 sharedEncoder: &sharedComputeEncoder,
                                 frameBufferSlot: currentUniformBufferIndex

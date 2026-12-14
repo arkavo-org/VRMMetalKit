@@ -8,7 +8,7 @@ import simd
 
 /// Functional tests for `VRMC_springBone_extended_collider.angleLimit`.
 ///
-/// The angle-limit clamp lives in `SpringBonePredict.metal` (lines ~255-283).
+/// The angle-limit clamp lives in `SpringBoneReference.metal`.
 /// It restricts a joint's swing direction to a cone of half-angle
 /// `angleLimit` (in radians) around the bind direction. The
 /// `BoneParamsLayoutTests` verify the field is plumbed through to the GPU
@@ -87,7 +87,7 @@ final class SpringBoneAngleLimitTests: XCTestCase {
             "(±5° tolerance). Got angle=\(angle) rad " +
             "(\(angle * 180 / .pi)°), expected ≤ " +
             "\(coneRadians + tolerance) rad. The angle-limit clamp in " +
-            "SpringBonePredict.metal appears not to be enforcing the cone.")
+            "SpringBoneReference.metal appears not to be enforcing the cone.")
 
         SpringBoneTestFixtures.assertNoNaNPositions(model: model)
     }

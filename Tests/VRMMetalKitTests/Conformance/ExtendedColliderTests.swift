@@ -167,7 +167,7 @@ final class ExtendedColliderTests: XCTestCase {
     /// each `VRMSpringJoint` as **radians**. The fixture authors `60` (in
     /// degrees, per conformance-suite convention) and the loader converts
     /// to radians (~1.0472) at the parser boundary so the GPU kernel in
-    /// `SpringBonePredict.metal` can `cos()` it directly.
+    /// `SpringBoneReference.metal` can `cos()` it directly.
     ///
     /// Pinning the unit contract: if a reader instead treats the file
     /// value as radians, `cos(60 rad) ≈ -0.95` and the cone is

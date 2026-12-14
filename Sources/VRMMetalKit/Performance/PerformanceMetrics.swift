@@ -211,7 +211,7 @@ public struct PerformanceMetrics: Codable {
     public var springBoneMs: Double = 0
     /// Average spring-bone per-frame target-capture CPU time in milliseconds (subset of `springBoneMs`).
     public var springTargetCaptureMs: Double = 0
-    /// Average spring-bone XPBD substep CPU time in milliseconds (subset of `springBoneMs`).
+    /// Average spring-bone substep CPU time in milliseconds (subset of `springBoneMs`).
     public var springSubstepsMs: Double = 0
     /// Average spring-bone GPU readback + node writeback CPU time in milliseconds (subset of `springBoneMs`).
     public var springReadbackMs: Double = 0

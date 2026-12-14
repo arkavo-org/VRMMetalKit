@@ -3,6 +3,7 @@
 
 import XCTest
 import Metal
+import QuartzCore
 import simd
 @testable import VRMMetalKit
 
@@ -24,6 +25,44 @@ final class SimulationAdvanceTests: XCTestCase {
         }
         self.device = device
         self.queue = queue
+    }
+
+    func testWallClockStallsBoundOnlyTheSingleRawStep() throws {
+        let renderer = VRMRenderer(device: device)
+        renderer.springBoneIntegrationMode = .vrm1Reference
+        XCTAssertEqual(renderer.simulationTimesteps(at: 1).physics, Self.timestep)
+        XCTAssertEqual(renderer.simulationTimesteps(at: 3).physics, 1.0 / 30.0)
+        XCTAssertEqual(renderer.simulationTimesteps(at: 3.01).physics, 0.01, accuracy: 1e-12)
+        renderer.springBoneIntegrationMode = .vrm1Fixed60
+        let stalled = renderer.simulationTimesteps(at: 5.01)
+        XCTAssertEqual(stalled.physics, 2, accuracy: 1e-12)
+        XCTAssertEqual(stalled.frame, 1.0 / 30.0)
+    }
+
+    func testRawStepAndTraceBoundWallClockStallsButPreserveExplicitDeltas() throws {
+        try assertRawStep(synchronous: false, override: nil, expected: 1.0 / 30.0)
+        try assertRawStep(synchronous: true, override: nil, expected: Self.timestep)
+        try assertRawStep(synchronous: false, override: 0.2, expected: 0.2)
+        try assertRawStep(synchronous: true, override: 0.2, expected: 0.2)
+    }
+
+    private func assertRawStep(synchronous: Bool, override: TimeInterval?, expected: TimeInterval) throws {
+        let renderer = makeRenderer(model: try makeChainModel(),
+                                    config: RendererConfig(synchronousSpringBone: synchronous))
+        renderer.springBoneIntegrationMode = .vrm1Reference
+        renderer.recordSpringBoneSolverTrace = true
+        renderer.simulationDeltaTime = override
+        _ = renderer.simulationTimesteps(at: CACurrentMediaTime() - 2)
+        try advance(renderer)
+        let sample = try XCTUnwrap(renderer.springBoneSolverTrace.last)
+        XCTAssertEqual(sample.deltaTime, expected)
+        XCTAssertEqual(sample.substepsExecuted, 1)
+        let state = try XCTUnwrap(renderer.springBoneComputeSystem?.referenceState)
+        let params = try XCTUnwrap(state.stepParamsBuffer)
+        let frameStride = params.length / SpringBoneBuffers.maxBufferedFrames
+        let step = params.contents().advanced(by: state.lastDispatchedFrameSlot * frameStride)
+            .load(as: ReferenceStepParamsGPU.self)
+        XCTAssertEqual(step.deltaTime, Float(expected))
     }
 
     func testAdvanceSimulationMovesSpringJointsLikeOffscreenDraws() throws {
@@ -259,17 +298,14 @@ final class SimulationAdvanceTests: XCTestCase {
         model.springBoneBuffers = buffers
         model.springBoneGlobalParams = SpringBoneGlobalParams(
             gravity: SIMD3<Float>(0, -9.8, 0),
-            dtSub: Float(1.0 / 120.0),
             windAmplitude: 0,
             windFrequency: 0,
             windPhase: 0,
             windDirection: SIMD3<Float>(1, 0, 0),
-            substeps: 1,
             numBones: UInt32(jointCount),
             numSpheres: 0,
             numCapsules: 0,
-            numPlanes: 0,
-            settlingFrames: 0
+            numPlanes: 0
         )
         return model
     }

@@ -411,9 +411,7 @@ internal struct ComposedSpringBoneLayout {
                         }
                     }
                 }
-                // Append bound host authored colliders in deterministic authored order so
-                // cosmetic attachment chains collide with the host body in `.vrm1Reference`
-                // mode just as they do in `.pbd` (excluding synthetic/foreign bits).
+                // Append selected host colliders after the cosmetic’s own ordered list.
                 if hostMaskForAttachment != 0 && hostAuthoredColliderCount > 0 {
                     for hostColIdx in 0..<hostAuthoredColliderCount {
                         if (authoredColliders[hostColIdx].groupMask & hostMaskForAttachment) != 0 {

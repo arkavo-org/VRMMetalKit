@@ -2,7 +2,7 @@
 
 This guide covers everything that changes between **1.2.x** and **2.0**: API breaks, behaviour that changes without a compile error, and APIs removed with no replacement. If you are on 1.3.x or 1.4.0, the items marked **[1.3/1.4]** describe a different delta for you than for 1.2.x users; everything else applies to both. If you are on a 2.0 beta, read [Changes since 2.0.0-beta.4](#changes-since-200-beta4) first.
 
-2.0 changes default rendering on purpose in a few places (spec-driven material order, MToon fixes, VRM 0.x thumbs); [Default behaviour changes](#default-behaviour-changes) lists them all. The performance work in the final release follows one rule: **it must not change default output.** Lossy or approximate trade-offs are opt-in. The golden render tests and the AvatarSample_U reference render are byte-identical to the previous 2.0 beta.
+2.0 changes default rendering on purpose in a few places (spec-driven material order, MToon fixes, VRM 0.x thumbs); [Default behaviour changes](#default-behaviour-changes) lists them all. SpringBone playback also changes in 2.0. Review animated baselines against the [new playback defaults](#springbone).
 
 ## Quick checklist
 
@@ -143,6 +143,19 @@ Treat the asset as read-only once instances exist: an edit to it (for example `V
 - **VRMA hygiene (additive):** `AnimationClip.stripRuntimeOwnedTracks(for:)`, `isEmpty`, `diagnostics`.
 
 ## SpringBone
+
+The production configuration uses one VRM 1.0 integrator with fixed 60 Hz steps and enhanced protection. Assets can move differently from 1.x and earlier 2.0 betas. Keep the original stiffness, drag, gravity and hit radii when evaluating the transition.
+
+| Old caller | 2.0 migration |
+| --- | --- |
+| `.pbd`, including saved raw strings | Select `.vrm1Fixed60` or remove the assignment to use the default. Migrate stored values before decoding. |
+| Fixed playback expecting authored-only contacts | Set `renderer.springBoneCollisionPolicy = .standard` explicitly. |
+| Reference comparison | Set `.vrm1Reference` and `.standard` before loading. Pass the clip delta through `simulationDeltaTime`. |
+| `constraintIterations`, `dtSub`, `substeps`, `settlingFrames` | Remove these arguments and quality calculations. All active tiers share the fixed cadence. Use `warmupPhysics(steps:)` for settling. |
+| `BoneParams` and individual prediction or distance kernels | Edit `VRMSpringJoint` and commit the spring changes. Read `latestSpringBoneSolverSnapshot` for completed positions. |
+| `reservesForeignColliderTail`, `setPlaneColliders` | Use `joinContactGroup`, `setExternalColliders` and `model.setFloorPlane(at:)`. |
+
+For Muse, pass locomotion in metres per second, drive the wind phase once per frame and restore the drag multiplier to one after braking. Remove any inverse-timestep wind scaling. For VRMAuthorKit PortableReplay comparisons, use raw playback with a synchronous renderer and the same starting history. See the [SpringBone guide](SpringBonePhysicsGuide.md) for contact eligibility and timing.
 
 - **The deprecated `groupIndex` collider API is removed.** Use `groupMask` (bit *i* = group *i*); every `groupMask:` initializer defaults to `1`.
   ```swift
