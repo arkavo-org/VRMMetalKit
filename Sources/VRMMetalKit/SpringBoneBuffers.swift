@@ -328,11 +328,11 @@ public struct SpringBoneGlobalParams: Sendable {
     /// `gravityDir · gravityPower`. Defaults to zero; per-joint gravity is the
     /// spec-exact gravity source (#324).
     public var gravity: SIMD3<Float>
-    /// Wind amplitude in m/s.
+    /// Wind amplitude in m/s for fixed-60 playback. Raw playback ignores wind.
     public var windAmplitude: Float
-    /// Wind frequency in Hz.
+    /// Multiplier applied to the phase of both gust oscillations.
     public var windFrequency: Float
-    /// Wind phase in radians, advanced per frame on the CPU.
+    /// Host-controlled gust phase. Advance by elapsed seconds once per presented pose.
     public var windPhase: Float
     /// Wind direction (normalized).
     public var windDirection: SIMD3<Float>
