@@ -91,8 +91,8 @@ final class CrowdAuthoredColliderTests: XCTestCase {
                 "authored body collider on node \(authored.node) is folded into the contact set")
         }
         // Bounded and clean: no containment/plane shapes ever reach the contact set.
-        // Ten skeleton capsules and a skull sphere, plus the authored set.
-        XCTAssertLessThanOrEqual(set.count, 11 + SpringBoneContactColliderSet.maxAuthoredContactColliders)
+        // Eight fixed skeleton capsules and a skull sphere. The two hands are dynamic.
+        XCTAssertLessThanOrEqual(set.count, 9 + SpringBoneContactColliderSet.maxAuthoredContactColliders)
         for c in set {
             switch c.shape {
             case .insideSphere, .insideCapsule, .plane:

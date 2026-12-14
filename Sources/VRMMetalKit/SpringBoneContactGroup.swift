@@ -191,17 +191,16 @@ struct PeerArmContact {
         let lateral = simd_normalize(left.worldPosition - right.worldPosition)
         return SpringBoneContactColliderSet.arms.compactMap { arm in
             guard let shoulder = node(arm.upper), let elbow = node(arm.lower),
-                  let wrist = node(arm.hand) else { return nil }
+                  let wrist = node(arm.hand),
+                  let palm = SpringBoneContactColliderSet.handCapsule(arm, model: model) else { return nil }
             let pivot = shoulder.worldPosition
-            let end = wrist.worldPosition
-            let forearm = end - elbow.worldPosition
-            let length = simd_length(forearm)
-            let tip = node(arm.finger)?.worldPosition ?? end + forearm * 0.58
+            let length = simd_distance(palm.p0, elbow.worldPosition)
+            let tip = palm.p1
             let outward = arm.upper == .leftUpperArm ? lateral : -lateral
             let reach = simd_dot(tip - pivot, outward)
             let drop = simd_dot(pivot - tip, up)
             // Keep raised gestures and arms already against the body intact.
-            guard length > 1e-4, drop > length, reach > length * 0.2,
+            guard drop > length, reach > length * 0.2,
                   simd_distance_squared(elbow.worldPosition, pivot) > 1e-8,
                   simd_distance_squared(tip, elbow.worldPosition) > 1e-8 else { return nil }
             // Measure approach in forearm lengths from the torso to avoid
@@ -220,12 +219,45 @@ struct PeerArmContact {
             let blend = weight * simd_clamp((reach / length - 0.20) / 0.55, 0, 1)
             // Keep the elbow outside the ribs and bring the hand in front
             // of the wearer. Cap the shoulder and elbow swings in radians.
-            let lift = swing(from: simd_normalize(elbow.worldPosition - pivot),
-                             to: forward * 0.45 - up + outward * 0.30, weight: blend, limit: 0.65)
-            let flex = swing(from: lift.act(simd_normalize(tip - elbow.worldPosition)),
-                             to: forward - up * 0.26 - outward * 0.45, weight: blend, limit: 1.30)
-            return Self(upper: shoulder.index, lower: elbow.index, hand: wrist.index,
-                        shoulder: pivot, elbow: elbow.worldPosition, lift: lift, swing: flex)
+            func proposed(_ weight: Float) -> Self {
+                let lift = swing(from: simd_normalize(elbow.worldPosition - pivot),
+                                 to: forward * 0.45 - up + outward * 0.30, weight: weight, limit: 0.65)
+                let flex = swing(from: lift.act(simd_normalize(tip - elbow.worldPosition)),
+                                 to: forward - up * 0.26 - outward * 0.45, weight: weight, limit: 1.30)
+                return Self(upper: shoulder.index, lower: elbow.index, hand: wrist.index,
+                            shoulder: pivot, elbow: elbow.worldPosition, lift: lift, swing: flex)
+            }
+            // A forward tuck can put the hand inside a diagonal neighbour.
+            // Compare discrete poses against every active torso. Keep the
+            // original pose as the fallback if no safer rotation fits.
+            func fits(_ pose: Self) -> Bool {
+                let start = pose.transform(palm.p0, node: pose.hand)
+                let end = pose.transform(palm.p1, node: pose.hand)
+                for (body, scale) in peers where scale > 0 {
+                    let gap = CrowdContactClamp.segmentDistance(start, end, body.p0, body.p1)
+                    guard gap < palm.radius + body.radius else { continue }
+                    if gap < CrowdContactClamp.segmentDistance(palm.p0, palm.p1, body.p0, body.p1) {
+                        return false
+                    }
+                }
+                return true
+            }
+            let full = proposed(blend)
+            if fits(full) { return full }
+            var safe: Self?
+            var low: Float = 0
+            var high = blend
+            for _ in 0..<8 {
+                let mid = (low + high) * 0.5
+                let candidate = proposed(mid)
+                if fits(candidate) {
+                    safe = candidate
+                    low = mid
+                } else {
+                    high = mid
+                }
+            }
+            return safe
         }
     }
 

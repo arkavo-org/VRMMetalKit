@@ -1015,29 +1015,50 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
         var spheres: [SphereCollider] = []
         var capsules: [CapsuleCollider] = []
         spheres.reserveCapacity(cachedContactLocalColliders.count)
-        capsules.reserveCapacity(cachedContactLocalColliders.count)
+        capsules.reserveCapacity(cachedContactLocalColliders.count + SpringBoneContactColliderSet.arms.count)
+
+        // Authored shapes can be anchored to any finger. The nearest
+        // corrected ancestor determines whether the elbow swing applies.
+        func correction(for node: VRMNode) -> (pose: PeerArmContact, joint: Int)? {
+            guard !arms.isEmpty else { return nil }
+            var ancestor: VRMNode? = node
+            while let joint = ancestor {
+                if let pose = arms.first(where: { $0.lower == joint.index || $0.upper == joint.index }) {
+                    return (pose, joint.index)
+                }
+                ancestor = joint.parent
+            }
+            return nil
+        }
+        func append(_ capsule: CapsuleCollider, at node: VRMNode) {
+            var c = capsule
+            if let (pose, joint) = correction(for: node) {
+                c.p0 = pose.transform(c.p0, node: joint)
+                c.p1 = pose.transform(c.p1, node: joint)
+            }
+            capsules.append(c)
+        }
         for collider in cachedContactLocalColliders {
             guard let node = model.nodes[safe: collider.node] else { continue }
-            let wm = node.worldMatrix
-            let rot = simd_float3x3(
-                SIMD3<Float>(wm[0][0], wm[0][1], wm[0][2]),
-                SIMD3<Float>(wm[1][0], wm[1][1], wm[1][2]),
-                SIMD3<Float>(wm[2][0], wm[2][1], wm[2][2]))
-            let arm = arms.first { $0.upper == collider.node || $0.lower == collider.node || $0.hand == collider.node }
             switch collider.shape {
             case .sphere(let offset, let radius):
-                let center = node.worldPosition + rot * offset
-                spheres.append(SphereCollider(center: arm?.transform(center, node: collider.node) ?? center, radius: radius, groupMask: 0))
+                var center = node.worldPosition + SpringBoneBoneGeometry.upperLeft3x3(node.worldMatrix) * offset
+                if let (pose, joint) = correction(for: node) {
+                    center = pose.transform(center, node: joint)
+                }
+                spheres.append(SphereCollider(center: center, radius: radius, groupMask: 0))
             case .capsule:
-                if var c = SpringBoneContactColliderSet.worldCapsule(collider, model: model) {
-                    if let arm {
-                        c.p0 = arm.transform(c.p0, node: collider.node)
-                        c.p1 = arm.transform(c.p1, node: collider.node)
-                    }
-                    capsules.append(c)
+                if let c = SpringBoneContactColliderSet.worldCapsule(collider, model: model) {
+                    append(c, at: node)
                 }
             default:
                 continue
+            }
+        }
+        for arm in SpringBoneContactColliderSet.arms {
+            if let palm = SpringBoneContactColliderSet.handCapsule(arm, model: model),
+               let wrist = model.humanoid?.getBoneNode(arm.hand).flatMap({ model.nodes[safe: $0] }) {
+                append(palm, at: wrist)
             }
         }
         return ForeignColliderSnapshot(spheres: spheres, capsules: capsules)

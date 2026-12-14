@@ -36,11 +36,18 @@ final class SpringBoneContactColliderSetTests: XCTestCase {
         let set = SpringBoneContactColliderSet.synthesize(model: model, includeAuthored: false)
         let capsules = set.filter { if case .capsule = $0.shape { return true } else { return false } }
         let spheres = set.filter { if case .sphere = $0.shape { return true } else { return false } }
-        XCTAssertEqual(capsules.count, 10, "torso, 2 upper arms, brow, 2 thighs, 2 forearms, 2 hands")
-        XCTAssertLessThanOrEqual(capsules.count + SpringBoneContactColliderSet.maxAuthoredContactColliders,
+        let hands = SpringBoneContactColliderSet.arms.compactMap {
+            SpringBoneContactColliderSet.handCapsule($0, model: model)
+        }
+        XCTAssertEqual(hands.count, 2)
+        XCTAssertEqual(capsules.count + hands.count, 10, "torso, 2 upper arms, brow, 2 thighs, 2 forearms, 2 hands")
+        XCTAssertLessThanOrEqual(capsules.count + hands.count + SpringBoneContactColliderSet.maxAuthoredContactColliders,
                                  VRMConstants.Physics.foreignCapsuleSlotsPerPartner)
-        for bone in [VRMHumanoidBone.leftLowerArm, .rightLowerArm, .leftHand, .rightHand] {
-            XCTAssertTrue(capsules.contains { $0.node == model.humanoid?.getBoneNode(bone) })
+        let snapshot = try SpringBoneComputeSystem(device: device).contactColliderSnapshot(model: model)
+        for arm in SpringBoneContactColliderSet.arms {
+            XCTAssertTrue(capsules.contains { $0.node == model.humanoid?.getBoneNode(arm.lower) })
+            let wrist = model.nodes[try XCTUnwrap(model.humanoid?.getBoneNode(arm.hand))]
+            XCTAssertTrue(snapshot.capsules.contains { $0.p0 == wrist.worldPosition && $0.radius > 0 })
         }
         XCTAssertEqual(spheres.count, 1, "skull sphere")
         for c in set {

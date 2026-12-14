@@ -1037,7 +1037,7 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
     ///
     /// Enhanced protection also brings hanging arms forward during close
     /// passes, including when sleeves have no springs. This pose adjustment
-    /// lasts through skinning only. Standard playback ignores the group.
+    /// lasts through drawing only. Standard playback ignores the group.
     public func joinContactGroup(_ group: SpringBoneContactGroup) {
         guard let system = springBoneComputeSystem, let model = model else { return }
         group.add(system: system, model: model) { [weak self, weak model] in
@@ -1051,6 +1051,32 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
     }
 
     private var hadPeerArmPose = false
+
+    /// Split compute/render passes and stereo views reuse the same correction.
+    /// Keep the authored rotations on the model between calls to drawCore.
+    private var frameArmContacts: [PeerArmContact] = []
+
+    private func applyArmContacts(to model: VRMModel) -> [(VRMNode, simd_quatf)] {
+        var original: [(VRMNode, simd_quatf)] = []
+        for contact in frameArmContacts {
+            for (index, delta) in [(contact.upper, contact.lift), (contact.lower, contact.swing)] {
+                guard let node = model.nodes[safe: index], let parent = node.parent else { continue }
+                // Compose rotations alone. A scaled world matrix is not a
+                // rotation matrix, even if its resulting quaternion is normalized.
+                var basis = parent.rotation
+                var ancestor = parent.parent
+                while let current = ancestor {
+                    basis = current.rotation * basis
+                    ancestor = current.parent
+                }
+                basis = simd_normalize(basis)
+                original.append((node, node.rotation))
+                node.rotation = basis.inverse * delta * basis * node.rotation
+                node.updateWorldTransform()
+            }
+        }
+        return original
+    }
 
     /// Removes this renderer's spring-bone system from a contact group.
     /// `SpringBoneContactGroup.remove(system:)` clears any previously-injected
@@ -2794,6 +2820,17 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
         let morphedBuffers: [MorphKey: MTLBuffer]
         let preSkinnedBuffers: [PreSkinStreamKey: MTLBuffer]
 
+        // Rigid children read their live matrices in every render pass. Release
+        // the pose only after encoding, while the model lock is still held.
+        var armPose: [(VRMNode, simd_quatf)] = []
+        defer {
+            if !armPose.isEmpty {
+                for (node, rotation) in armPose { node.rotation = rotation }
+                for contact in frameArmContacts { model.nodes[safe: contact.upper]?.updateWorldTransform() }
+                model.updateAttachmentWorldTransformsLocked()
+            }
+        }
+
         if simulate {
             frameMaterialSlotCursor = 0
             materialSlotEpoch &+= 1
@@ -2823,27 +2860,13 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
 
             let hasActiveSpringBone = enableSpringBone && model.hasAnySpringBoneLocked() && model.springBoneBuffers != nil
 
-            // Apply only during physics and palette capture. Never accumulate
-            // a contact rotation into the caller's next animation sample.
-            var armPose: [(VRMNode, simd_quatf)] = []
             if hasActiveSpringBone, enhancedContactsActive,
-               let contacts = springBoneComputeSystem?.peerArmContacts {
-                for contact in contacts {
-                    for (index, delta) in [(contact.upper, contact.lift), (contact.lower, contact.swing)] {
-                        guard let node = model.nodes[safe: index], let parent = node.parent else { continue }
-                        let basis = simd_normalize(simd_quatf(parent.worldMatrix))
-                        armPose.append((node, node.rotation))
-                        node.rotation = basis.inverse * delta * basis * node.rotation
-                        node.updateWorldTransform()
-                    }
-                }
+               let system = springBoneComputeSystem, system.hasForeignColliderGroup {
+                frameArmContacts = system.peerArmContacts
+            } else {
+                frameArmContacts = []
             }
-            defer {
-                for (node, rotation) in armPose {
-                    node.rotation = rotation
-                    node.updateWorldTransform()
-                }
-            }
+            armPose = applyArmContacts(to: model)
 
             if hasActiveSpringBone && !crowdSkipsPhysicsStep {
                 performanceTracker?.beginPhase(.springBone)
@@ -2958,6 +2981,8 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
             morphedBuffers = computedMorphs
             preSkinnedBuffers = computedPreSkinned
         } else {
+            armPose = applyArmContacts(to: model)
+            if !armPose.isEmpty { model.updateAttachmentWorldTransformsLocked() }
             morphedBuffers = compositorMorphedBuffers
             preSkinnedBuffers = compositorPreSkinnedBuffers
         }
