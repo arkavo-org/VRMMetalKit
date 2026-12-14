@@ -63,6 +63,30 @@ final class OutlineDepthBiasParityTests: XCTestCase {
         try assertNoInnerLiningPunchThrough(doubleSided: false, reverseZ: false, skinned: false)
     }
 
+    func testSkinnedFoldCannotInkItsOwnInterior() throws {
+        try ensureDevice()
+        for reverseZ in [false, true] {
+            let model = try makeDoubleWalledCylinderModel(
+                doubleSided: true, outlineWidth: 0.00065, skinned: true)
+            let primitive = model.meshes[0].primitives[0]
+            // A crease flips the winding of a strip without flipping the
+            // interpolated skin normals. Both sides share the same material.
+            var vertices = primitive.interleavedVertices()
+            for (i, xy) in [(-1, -1), (-1, 1), (1, -1), (1, 1)].enumerated() {
+                vertices[i].position = SIMD3(Float(xy.0) * 0.10, Float(xy.1) * 0.04, 0)
+                vertices[i].normal = SIMD3(Float(xy.0) * 0.9, 0, 0.436)
+            }
+            primitive.uploadVertices(Array(vertices.prefix(4)), device: device)
+            primitive.uploadIndices([UInt16(0), 1, 2, 2, 1, 3], device: device)
+            let pixels = try renderScene(model: model, reverseZ: reverseZ,
+                                         depthPrepass: false, folded: true)
+            XCTAssertGreaterThan(countColor(pixels, .green, xRange: 45..<211, yRange: 112..<144), 5000)
+            XCTAssertEqual(countColor(pixels, .red, xRange: 45..<211, yRange: 112..<144), 0)
+            XCTAssertGreaterThan(countColor(pixels, .red, xRange: 0..<45, yRange: 112..<144), 0,
+                                 "Keep the outline at the outer silhouette")
+        }
+    }
+
     func testDepthPrepassMatchesSlopedOpaqueColorPass() throws {
         try ensureDevice()
         let model = try makeDoubleWalledCylinderModel(doubleSided: false, outlineWidth: 0.0, skinned: false)
@@ -283,9 +307,9 @@ final class OutlineDepthBiasParityTests: XCTestCase {
         return model
     }
 
-    private func renderScene(model: VRMModel, reverseZ: Bool, depthPrepass: Bool) throws -> [UInt8] {
+    private func renderScene(model: VRMModel, reverseZ: Bool, depthPrepass: Bool, folded: Bool = false) throws -> [UInt8] {
         var config = RendererConfig()
-        config.sampleCount = 1
+        config.sampleCount = folded ? 4 : 1
         config.strict = .off
         config.enableDepthPrepass = depthPrepass
 
@@ -311,6 +335,12 @@ final class OutlineDepthBiasParityTests: XCTestCase {
             up: SIMD3<Float>(0, 1, 0)
         )
 
+        if folded {
+            var ortho = float4x4(diagonal: SIMD4<Float>(8, 8, -0.1, 1))
+            if reverseZ { ortho = reverseZProjection(ortho) }
+            renderer.projectionMatrix = ortho
+        }
+
         let size = Self.renderSize
         let colorDesc = MTLTextureDescriptor.texture2DDescriptor(
             pixelFormat: .bgra8Unorm, width: size, height: size, mipmapped: false)
@@ -333,12 +363,27 @@ final class OutlineDepthBiasParityTests: XCTestCase {
         rpd.colorAttachments[0].loadAction = .clear
         rpd.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
         rpd.colorAttachments[0].storeAction = .store
-        rpd.depthAttachment.texture = depthTex
+        var colorTarget = colorTex
+        var depthTarget = depthTex
+        if folded {
+            colorDesc.storageMode = .private
+            for descriptor in [colorDesc, depthDesc] {
+                descriptor.textureType = .type2DMultisample
+                descriptor.sampleCount = 4
+                descriptor.usage = .renderTarget
+            }
+            colorTarget = try XCTUnwrap(device.makeTexture(descriptor: colorDesc))
+            depthTarget = try XCTUnwrap(device.makeTexture(descriptor: depthDesc))
+            rpd.colorAttachments[0].texture = colorTarget
+            rpd.colorAttachments[0].resolveTexture = colorTex
+            rpd.colorAttachments[0].storeAction = .multisampleResolve
+        }
+        rpd.depthAttachment.texture = depthTarget
         rpd.depthAttachment.loadAction = .clear
         rpd.depthAttachment.clearDepth = reverseZ ? 0.0 : 1.0
         rpd.depthAttachment.storeAction = .dontCare
 
-        renderer.drawOffscreen(to: colorTex, depth: depthTex, commandBuffer: cb, renderPassDescriptor: rpd)
+        renderer.drawOffscreen(to: colorTarget, depth: depthTarget, commandBuffer: cb, renderPassDescriptor: rpd)
         cb.commit()
         cb.waitUntilCompleted()
         XCTAssertNil(cb.error)

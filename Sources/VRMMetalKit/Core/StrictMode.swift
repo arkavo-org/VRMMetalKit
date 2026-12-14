@@ -206,7 +206,8 @@ public struct RendererConfig: Sendable {
     /// Opt-in compute pre-skinning. When `true`, each frame skins every skinned
     /// vertex (with morphs applied) once in a compute pass, and the depth prepass,
     /// color pass, outlines and stereo views read the result instead of skinning in
-    /// their vertex stages. Default `false`: skinning stays in the vertex stage.
+    /// their vertex stages. By default, only streams with active enhanced
+    /// skirt contacts use compute skinning, so all passes see the same fabric.
     ///
     /// Measure before enabling. On an A18 Pro (iPhone 16 Pro Max) it added ~1.6 ms of
     /// GPU time for four avatars, because vertex-stage skinning on a tile-based GPU

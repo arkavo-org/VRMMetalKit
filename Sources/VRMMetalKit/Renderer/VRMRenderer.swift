@@ -1035,12 +1035,22 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
     /// so its hair/cloth yields to other members' bodies (and vice versa). Call
     /// after `loadModel`. No-op if this renderer has no spring-bone system yet.
     ///
-    /// With enhanced collision protection, all three integration modes accept
-    /// nearby bodies from this group. Standard playback ignores the group.
+    /// Enhanced protection also brings hanging arms forward during close
+    /// passes, including when sleeves have no springs. This pose adjustment
+    /// lasts through skinning only. Standard playback ignores the group.
     public func joinContactGroup(_ group: SpringBoneContactGroup) {
         guard let system = springBoneComputeSystem, let model = model else { return }
-        group.add(system: system, model: model)
+        group.add(system: system, model: model) { [weak self, weak model] in
+            guard let self, let model, self.model === model else { return false }
+            return self.enhancedContactsActive && model.springBoneBuffers != nil
+        }
     }
+
+    private var enhancedContactsActive: Bool {
+        enableSpringBone && springBoneQuality != .off && effectiveSpringBoneCollisionPolicy == .enhanced
+    }
+
+    private var hadPeerArmPose = false
 
     /// Removes this renderer's spring-bone system from a contact group.
     /// `SpringBoneContactGroup.remove(system:)` clears any previously-injected
@@ -1142,6 +1152,8 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
         var geometryRevision: UInt64
         var morphEpoch: UInt64
         var skinVersion: UInt64
+        var garmentContacts: [SIMD4<Float>]
+        var garmentLayout: UInt64?
         var useDQS: Bool
         var testIdentityPalette: Int?
     }
@@ -2047,7 +2059,9 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
         sharedEncoder: inout MTLComputeCommandEncoder?
     ) -> [PreSkinStreamKey: MTLBuffer] {
         activePreSkinnedBuffers.removeAll(keepingCapacity: true)
-        guard config.enableComputePreSkinning, !disableSkinning,
+        let contacts = enhancedContactsActive && testIdentityPalette == nil
+            ? springBoneComputeSystem?.garmentContacts(model: model) ?? [] : []
+        guard (config.enableComputePreSkinning || !contacts.isEmpty), !disableSkinning,
               let pipeline = skinnedDeformPipelineState,
               let jointBuffer = skinningSystem?.getJointMatricesBuffer() else {
             return [:]
@@ -2099,6 +2113,11 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
                         continue
                     }
 
+                    let mask = contacts.isEmpty ? nil : springBoneComputeSystem?.garmentMasks[key]
+                    let protect = (mask?.length ?? 0) >= primitive.vertexCount
+                    guard config.enableComputePreSkinning || protect else { continue }
+                    let thighs = protect ? contacts : []
+                    let layout = protect ? springBoneComputeSystem?.physicsLayoutGeneration : nil
                     let requiredBytes = primitive.vertexCount * MemoryLayout<Float>.stride * 6
                     let skinVer = skinningSystem?.skinPaletteVersion(for: skin) ?? 0
                     let hasMorphForPrim = morphedBuffers[ObjectIdentifier(primitive)] != nil
@@ -2109,6 +2128,8 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
                        cached.geometryRevision == geomRev,
                        cached.morphEpoch == effectiveMorphEpoch,
                        cached.skinVersion == skinVer,
+                       cached.garmentContacts == thighs,
+                       cached.garmentLayout == layout,
                        cached.useDQS == useDQS,
                        cached.testIdentityPalette == testIdentityPalette {
                         activePreSkinnedBuffers[key] = cached.buffer
@@ -2153,6 +2174,14 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
                     encoder.setBytes(&vCount, length: MemoryLayout<UInt32>.size, index: 3)
                     encoder.setBytes(&dqs, length: MemoryLayout<UInt32>.size, index: 4)
                     encoder.setBuffer(outBuffer, offset: 0, index: 5)
+                    var count = UInt32(thighs.count / 2)
+                    encoder.setBytes(&count, length: MemoryLayout<UInt32>.stride, index: 6)
+                    encoder.setBuffer(mask ?? attributeBuffer, offset: 0, index: 7)
+                    if protect {
+                        thighs.withUnsafeBytes { encoder.setBytes($0.baseAddress!, length: $0.count, index: 8) }
+                    } else {
+                        encoder.setBuffer(attributeBuffer, offset: 0, index: 8)
+                    }
 
                     let tgWidth = min(64, pipeline.maxTotalThreadsPerThreadgroup)
                     let tgSize = MTLSize(width: tgWidth, height: 1, depth: 1)
@@ -2167,6 +2196,8 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
                         geometryRevision: geomRev,
                         morphEpoch: effectiveMorphEpoch,
                         skinVersion: skinVer,
+                        garmentContacts: thighs,
+                        garmentLayout: layout,
                         useDQS: useDQS,
                         testIdentityPalette: testIdentityPalette
                     )
@@ -2792,6 +2823,28 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
 
             let hasActiveSpringBone = enableSpringBone && model.hasAnySpringBoneLocked() && model.springBoneBuffers != nil
 
+            // Apply only during physics and palette capture. Never accumulate
+            // a contact rotation into the caller's next animation sample.
+            var armPose: [(VRMNode, simd_quatf)] = []
+            if hasActiveSpringBone, enhancedContactsActive,
+               let contacts = springBoneComputeSystem?.peerArmContacts {
+                for contact in contacts {
+                    for (index, delta) in [(contact.upper, contact.lift), (contact.lower, contact.swing)] {
+                        guard let node = model.nodes[safe: index], let parent = node.parent else { continue }
+                        let basis = simd_normalize(simd_quatf(parent.worldMatrix))
+                        armPose.append((node, node.rotation))
+                        node.rotation = basis.inverse * delta * basis * node.rotation
+                        node.updateWorldTransform()
+                    }
+                }
+            }
+            defer {
+                for (node, rotation) in armPose {
+                    node.rotation = rotation
+                    node.updateWorldTransform()
+                }
+            }
+
             if hasActiveSpringBone && !crowdSkipsPhysicsStep {
                 performanceTracker?.beginPhase(.springBone)
                 updateSpringBoneForces(deltaTime: clampedDeltaTime)
@@ -2862,9 +2915,10 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
             if hasSkinning {
                 skinningSystem?.beginFrame(bufferIndex: currentUniformBufferIndex)
                 performanceTracker?.beginPhase(.skinPalette)
-                if isAnimationActive {
+                if isAnimationActive || !armPose.isEmpty || hadPeerArmPose {
                     skinningSystem?.markSkinsDirtyIfJointsMoved(allSkins)
                 }
+                hadPeerArmPose = !armPose.isEmpty
                 for skin in allSkins {
                     skinningSystem?.updateJointMatrices(for: skin)
                 }

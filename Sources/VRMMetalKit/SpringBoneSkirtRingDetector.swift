@@ -73,6 +73,8 @@ enum SpringBoneSkirtRingDetector {
         /// (each component has >= 2 chains). Used by the async sleep gate so coupled
         /// cloth chains wake and sleep in lockstep.
         var ringChainComponents: [[Int]]
+        /// One byte per vertex, shared by primitives on the same skin and stream.
+        var garmentMasks: [VRMRenderer.PreSkinStreamKey: [UInt8]] = [:]
     }
 
     private struct MeshSkinPair: Hashable {
@@ -273,7 +275,7 @@ enum SpringBoneSkirtRingDetector {
         //    - Primary: skinned-mesh triangle & cross-chain blend connectivity.
         //    - Fallback: pure geometric radial curtain detection when no skinned
         //      meshes are present on the model.
-        let (hasSkinnedMeshes, meshEdges) = scanSkinnedMeshChainConnectivity(
+        let (hasSkinnedMeshes, meshEdges, surfaces) = scanSkinnedMeshChainConnectivity(
             model: model,
             springs: nonEmptySprings,
             chains: chains
@@ -340,11 +342,50 @@ enum SpringBoneSkirtRingDetector {
             ringCount: components.count,
             linkedBoneCount: linkedBones,
             inheritedHemRadiusCount: inheritedHemCount,
-            ringChainComponents: components
+            ringChainComponents: components,
+            garmentMasks: garmentMasks(surfaces, chains: Set(chains.compactMap {
+                $0.lowerBodyAncestor && linkedChainSet.contains($0.chainIndex) ? Int32($0.chainIndex) : nil
+            }))
         )
     }
 
     // MARK: - Primary Path: Skinned-Mesh Cloth Connectivity
+
+    private struct Surface {
+        let key: VRMRenderer.PreSkinStreamKey
+        let primitive: VRMPrimitive
+        let dominant: [Int32]
+    }
+
+    /// Follow actual skirt triangles into the hip-weighted transition rows.
+    /// Vertex streams are often shared with the bare legs, so neither the
+    /// primitive's vertex count nor a material name identifies the fabric.
+    private static func garmentMasks(_ surfaces: [Surface], chains: Set<Int32>)
+        -> [VRMRenderer.PreSkinStreamKey: [UInt8]] {
+        guard !chains.isEmpty else { return [:] }
+        var masks: [VRMRenderer.PreSkinStreamKey: [UInt8]] = [:]
+        for (key, group) in Dictionary(grouping: surfaces, by: \.key) {
+            guard let dominant = group.first?.dominant else { continue }
+            var marked = dominant.map { UInt8($0 >= 0 && chains.contains($0) ? 1 : 0) }
+            guard marked.contains(1) else { continue }
+            // Advance a single edge at a time, independent of triangle order.
+            // Bound propagation at the waistband even for one-piece outfits.
+            for _ in 0..<4 {
+                let input = marked
+                for surface in group {
+                    forEachTriangle(surface.primitive, vertexCount: marked.count) { a, b, c in
+                        if input[a] | input[b] | input[c] != 0 {
+                            marked[a] = 1
+                            marked[b] = 1
+                            marked[c] = 1
+                        }
+                    }
+                }
+            }
+            masks[key] = marked
+        }
+        return masks
+    }
 
     /// Scans all unique `(mesh, skin)` pairs directly from their GPU buffers to count
     /// mesh triangles and cross-chain blended vertices connecting distinct eligible
@@ -354,7 +395,7 @@ enum SpringBoneSkirtRingDetector {
         model: VRMModel,
         springs: [VRMSpring],
         chains: [ChainMeta]
-    ) -> (hasSkinnedMeshes: Bool, edges: [ChainPair: Int]) {
+    ) -> (hasSkinnedMeshes: Bool, edges: [ChainPair: Int], surfaces: [Surface]) {
         var nodeToChain: [Int: Int] = [:]
         for chain in chains where chain.eligibleForSheet {
             for joint in springs[chain.chainIndex].joints {
@@ -367,6 +408,7 @@ enum SpringBoneSkirtRingDetector {
         var hasSkinnedMeshes = false
         var edges: [ChainPair: Int] = [:]
         var seenPairs = Set<MeshSkinPair>()
+        var surfaces: [Surface] = []
 
         for node in model.nodes {
             guard let meshIndex = node.mesh, meshIndex >= 0, meshIndex < model.meshes.count,
@@ -425,6 +467,9 @@ enum SpringBoneSkirtRingDetector {
                     )
                 }
 
+                surfaces.append(Surface(
+                    key: .init(streamID: primitive.morphStreamID, skinID: ObjectIdentifier(skin)),
+                    primitive: primitive, dominant: domChains))
                 accumulateTriangleChainEdges(
                     primitive: primitive,
                     domChains: domChains,
@@ -433,7 +478,7 @@ enum SpringBoneSkirtRingDetector {
             }
         }
 
-        return (hasSkinnedMeshes, edges)
+        return (hasSkinnedMeshes, edges, surfaces)
     }
 
     private static func buildDominantChainPerVertex(
@@ -535,9 +580,7 @@ enum SpringBoneSkirtRingDetector {
         let vCount = domChains.count
         guard vCount >= 3 else { return }
 
-        @inline(__always)
-        func recordTriangle(_ i0: Int, _ i1: Int, _ i2: Int) {
-            guard i0 < vCount && i1 < vCount && i2 < vCount else { return }
+        forEachTriangle(primitive, vertexCount: vCount) { i0, i1, i2 in
             let c0 = domChains[i0]
             let c1 = domChains[i1]
             let c2 = domChains[i2]
@@ -552,7 +595,15 @@ enum SpringBoneSkirtRingDetector {
                 edges[ChainPair(Int(c2), Int(c0)), default: 0] += 1
             }
         }
+    }
 
+    private static func forEachTriangle(
+        _ primitive: VRMPrimitive, vertexCount vCount: Int, visit: (Int, Int, Int) -> Void
+    ) {
+        guard vCount >= 3 else { return }
+        func recordTriangle(_ a: Int, _ b: Int, _ c: Int) {
+            if a < vCount && b < vCount && c < vCount { visit(a, b, c) }
+        }
         if let idxBuf = primitive.indexBuffer, primitive.indexCount >= 3 {
             let offset = primitive.indexBufferOffset
             let count = primitive.indexCount

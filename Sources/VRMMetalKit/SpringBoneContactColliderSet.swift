@@ -18,7 +18,7 @@ import Foundation
 import simd
 
 /// Skeleton-derived body contact set for cross-avatar collision (design §5):
-/// the huggable surfaces a partner's spring bones yield to — torso, upper arms,
+/// the huggable surfaces a partner's spring bones yield to — torso, arms, hands,
 /// head, and thigh capsules, plus up to 8 authored body colliders (subsystem 3).
 /// A *second caller* of the shared bone->capsule geometry
 /// (`SpringBoneBoneGeometry`), independent of the #309 augmentor's trigger and
@@ -51,6 +51,11 @@ enum SpringBoneContactColliderSet {
     /// fixed for any avatar; most avatars author fewer than this. Largest-radius
     /// authored colliders win when capped.
     static let maxAuthoredContactColliders: Int = 8
+
+    static let arms: [(upper: VRMHumanoidBone, lower: VRMHumanoidBone, hand: VRMHumanoidBone, finger: VRMHumanoidBone)] = [
+        (.leftUpperArm, .leftLowerArm, .leftHand, .leftMiddleDistal),
+        (.rightUpperArm, .rightLowerArm, .rightHand, .rightMiddleDistal)
+    ]
 
     /// Builds the contact set. `includeAuthored` (default true) folds in the
     /// avatar's own authored body colliders (subsystem 3); pass false for the
@@ -94,6 +99,24 @@ enum SpringBoneContactColliderSet {
         }
         if let skull = SpringBoneBoneGeometry.headSkullSphere(humanoid: humanoid, model: model, ratios: ratios) {
             out.append(skull)
+        }
+
+        // A wrist alone misses the palm and fingers. Use the middle distal
+        // joint when mapped, otherwise continue the forearm in hand space.
+        for arm in arms {
+            guard let forearm = SpringBoneBoneGeometry.limbCapsule(
+                fromBone: arm.lower, toBone: arm.hand, radiusFraction: 0.20,
+                humanoid: humanoid, model: model),
+                let wrist = humanoid.getBoneNode(arm.hand), let node = model.nodes[safe: wrist] else { continue }
+            out.append(forearm)
+            let forearmAxis = node.worldPosition - model.nodes[forearm.node].worldPosition
+            let length = simd_length(forearmAxis)
+            let basis = SpringBoneBoneGeometry.upperLeft3x3(node.worldMatrix)
+            guard abs(simd_determinant(basis)) > 1e-6 else { continue }
+            let finger = humanoid.getBoneNode(arm.finger).flatMap { model.nodes[safe: $0] }
+            let reach = finger.map { $0.worldPosition - node.worldPosition } ?? forearmAxis * 0.58
+            out.append(VRMCollider(node: wrist, shape: .capsule(
+                offset: .zero, radius: length * 0.17, tail: simd_inverse(basis) * reach)))
         }
 
         // Subsystem 3: fold in the avatar's own AUTHORED body colliders for

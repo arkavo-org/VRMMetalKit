@@ -165,6 +165,9 @@ kernel void skinned_deform_stream(
     constant uint& vertexCount [[buffer(3)]],
     constant uint& useDQS [[buffer(4)]],
     device PreSkinnedVertex* outVertices [[buffer(5)]],
+    constant uint& thighCount [[buffer(6)]],
+    device const uchar* garmentMask [[buffer(7)]],
+    constant float4* thighs [[buffer(8)]],
     uint vid [[thread_position_in_grid]]
 ) {
     if (vid >= vertexCount) return;
@@ -178,6 +181,22 @@ kernel void skinned_deform_stream(
     float4 skinnedPos;
     float3 skinnedNrm;
     vrm_skin(basePos, baseNrm, joints, weights, jointMatrices, useDQS != 0u, skinnedPos, skinnedNrm);
+
+    // Skin blends can cross a raised thigh even when every spring and chord
+    // clears it. Leave a small margin for the flat spans between vertices.
+    if (thighCount > 0 && garmentMask[vid]) {
+        for (uint i = 0; i < thighCount; ++i) {
+            float3 a = thighs[2*i].xyz;
+            float3 axis = thighs[2*i+1].xyz - a;
+            float radius = thighs[2*i].w * 1.12f;
+            float t = saturate(dot(skinnedPos.xyz - a, axis) / max(dot(axis, axis), 1e-8f));
+            float3 delta = skinnedPos.xyz - (a + axis * t);
+            float d2 = dot(delta, delta);
+            if (d2 < radius * radius && d2 > 1e-12f) {
+                skinnedPos.xyz += delta * (radius * rsqrt(d2) - 1.0f);
+            }
+        }
+    }
 
     PreSkinnedVertex outV;
     outV.position = packed_float3(skinnedPos.xyz);
@@ -351,7 +370,17 @@ vertex VertexOut skinned_mtoon_outline_vertex(VertexIn in [[stage_in]],
     out.texCoord = in.texCoord;
     out.color = in.color;
 
-    applyMToonOutlineExtrusion(out.worldPosition, out.position, out.worldNormal,
+    // The dedicated skinned hull draws back faces of double-sided cloth.
+    // At a fold the winding can flip while the blended normals still point
+    // at the camera. In orthographic projection we can reflect the depth
+    // component behind the surface without changing the projected silhouette.
+    // Perspective extrusion depends on depth, so keep its authored direction.
+    float3 hullNormal = worldNormal;
+    if (material.outlineMode == 1.0 && uniforms.projectionMatrix[3][3] == 1.0) {
+        float3 towardEye = normalize(transpose(uniforms.viewMatrix)[2].xyz);
+        hullNormal -= 2.0 * max(dot(worldNormal, towardEye), 0.0) * towardEye;
+    }
+    applyMToonOutlineExtrusion(out.worldPosition, out.position, hullNormal,
                                out.texCoord, uniforms, material,
                                outlineWidthMultiplyTexture, uvAnimationMaskTexture, outlineWidthSampler,
                                material.hasOutlineWidthMultiplyTexture > 0);
