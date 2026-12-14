@@ -138,6 +138,7 @@ final class SpringBoneReferenceState: @unchecked Sendable {
     var builtLayoutGeneration: UInt64 = .max
     var builtSpringBoneRevision: UInt64 = .max
     var builtParentHierarchyRevision: UInt64 = .max
+    var builtCollisionAuxRevision: UInt64 = .max
 
     /// Cached `(physicsLayoutGeneration, model.springBoneRevision)` whose spring
     /// setup no longer matched the allocated solver state, preventing repeated
@@ -157,6 +158,10 @@ final class SpringBoneReferenceState: @unchecked Sendable {
     // Static per-layout descriptor buffers.
     var jointDescsBuffer: MTLBuffer?
     var chainColliderIndicesBuffer: MTLBuffer?
+    /// Per-bone collision aux sanitized for reference Pass 2: cross-level ring
+    /// neighbor indices are stripped to `noNeighbor` so Pass 2 only ever reads
+    /// `preChordWorldPos` slots written by the immediately preceding Pass 1 level.
+    var collisionAuxBuffer: MTLBuffer?
 
     // Per-frame-slot (`maxBufferedFrames`) host-upload & GPU-readback buffers so
     // async in-flight frames never race each other's inputs or completion readbacks.
@@ -211,6 +216,7 @@ final class SpringBoneReferenceState: @unchecked Sendable {
         builtLayoutGeneration = .max
         builtSpringBoneRevision = .max
         builtParentHierarchyRevision = .max
+        builtCollisionAuxRevision = .max
         failedLayoutGeneration = .max
         failedSpringBoneRevision = .max
         warnedIgnoredInputs.removeAll()
@@ -221,6 +227,7 @@ final class SpringBoneReferenceState: @unchecked Sendable {
         jointWorldMatricesBuffer = nil
         jointDescsBuffer = nil
         chainColliderIndicesBuffer = nil
+        collisionAuxBuffer = nil
         chainDescsBuffer = nil
         collidersBuffer = nil
         stepParamsBuffer = nil
@@ -499,6 +506,7 @@ extension SpringBoneComputeSystem {
            referenceState.builtLayoutGeneration == physicsLayoutGeneration,
            referenceState.builtSpringBoneRevision == model.springBoneRevision,
            referenceState.builtParentHierarchyRevision == hierarchyRev,
+           referenceState.builtCollisionAuxRevision == buffers.collisionAuxRevision,
            referenceState.prevTailBuffer != nil,
            referenceState.currTailBuffer != nil {
             return
@@ -573,6 +581,7 @@ extension SpringBoneComputeSystem {
         referenceState.structureMismatchCount += 1
         referenceState.chainMeta.removeAll(keepingCapacity: true)
         referenceState.levelRanges.removeAll(keepingCapacity: true)
+        referenceState.levelHasRingNeighbors.removeAll(keepingCapacity: true)
         vrmLogPhysics(
             "⚠️ [SpringBone] Reference integration paused: the spring setup's joints, chain order or collider " +
             "counts changed (now \(layout?.totalBones ?? 0) bone(s) in \(layout?.chains.count ?? 0) chain(s); " +
@@ -606,14 +615,9 @@ extension SpringBoneComputeSystem {
             colliderCount: Int,
             rootNode: VRMNode?,
             centerNode: VRMNode?,
-            enhancedFlags: UInt32
+            syntheticEnabled: Bool
         )] = []
         unsortedChains.reserveCapacity(layout.chains.count)
-
-        let auxPtr: UnsafePointer<SpringBoneCollisionAux>? = buffers.collisionAux.map {
-            UnsafePointer($0.contents().bindMemory(to: SpringBoneCollisionAux.self, capacity: numBones))
-        }
-        let numBonesU32 = UInt32(numBones)
 
         var nodeToOwner: [ObjectIdentifier: (unsortedIdx: Int, boneIdx: Int)] = [:]
         nodeToOwner.reserveCapacity(numBones)
@@ -632,22 +636,8 @@ extension SpringBoneComputeSystem {
                 chainColliderIndices.append(UInt32(colIdx))
             }
             let colliderCount = chain.orderedColliderIndices.count
-            var enhancedFlags: UInt32 = 0
-            if layout.syntheticGroupBit != 0 && (chain.colliderGroupMask & layout.syntheticGroupBit) != 0 {
-                enhancedFlags |= 1 << 0
-            }
-            if let auxPtr {
-                for offset in 1..<boneCount {
-                    let b = boneStart + offset
-                    if b < numBones {
-                        let aux = auxPtr[b]
-                        if aux.ringLeft < numBonesU32 || aux.ringRight < numBonesU32 {
-                            enhancedFlags |= 1 << 1
-                            break
-                        }
-                    }
-                }
-            }
+            let syntheticEnabled = layout.syntheticGroupBit != 0
+                && (chain.colliderGroupMask & layout.syntheticGroupBit) != 0
 
             unsortedChains.append((
                 layoutChainIndex: chainIdx,
@@ -657,7 +647,7 @@ extension SpringBoneComputeSystem {
                 colliderCount: colliderCount,
                 rootNode: chain.jointNodes.first.flatMap { $0 },
                 centerNode: chain.centerNode,
-                enhancedFlags: enhancedFlags
+                syntheticEnabled: syntheticEnabled
             ))
 
             for j in 0..<boneCount {
@@ -779,6 +769,42 @@ extension SpringBoneComputeSystem {
             depths[i] = depth
         }
 
+        // Build per-bone dependency levels and sanitize ring-chord links so Pass 2
+        // only ever reads neighbor positions written by the same dependency level's Pass 1.
+        var boneLevels = [Int](repeating: -1, count: numBones)
+        for i in 0..<chainCount {
+            let start = unsortedChains[i].boneStart
+            let end = min(numBones, start + unsortedChains[i].boneCount)
+            for b in start..<end {
+                boneLevels[b] = depths[i]
+            }
+        }
+
+        let auxPtr: UnsafePointer<SpringBoneCollisionAux>? = buffers.collisionAux.map {
+            UnsafePointer($0.contents().bindMemory(to: SpringBoneCollisionAux.self, capacity: numBones))
+        }
+        let numBonesU32 = UInt32(numBones)
+        var sanitizedAux = [SpringBoneCollisionAux](repeating: SpringBoneCollisionAux(), count: max(1, numBones))
+        if let auxPtr {
+            for b in 0..<numBones {
+                var aux = auxPtr[b]
+                let myLevel = boneLevels[b]
+                if aux.ringLeft < numBonesU32 {
+                    let nb = Int(aux.ringLeft)
+                    if myLevel < 0 || nb >= numBones || boneLevels[nb] != myLevel {
+                        aux.ringLeft = SpringBoneSkirtRingDetector.noNeighbor
+                    }
+                }
+                if aux.ringRight < numBonesU32 {
+                    let nb = Int(aux.ringRight)
+                    if myLevel < 0 || nb >= numBones || boneLevels[nb] != myLevel {
+                        aux.ringRight = SpringBoneSkirtRingDetector.noNeighbor
+                    }
+                }
+                sanitizedAux[b] = aux
+            }
+        }
+
         let maxDepth = depths.max() ?? 0
         var chainMeta: [SpringBoneReferenceState.ChainMeta] = []
         chainMeta.reserveCapacity(chainCount)
@@ -795,8 +821,19 @@ extension SpringBoneComputeSystem {
                 if raw.layoutChainIndex < layoutChainTopologicalRank.count {
                     layoutChainTopologicalRank[raw.layoutChainIndex] = rank
                 }
-                if (raw.enhancedFlags & (1 << 1)) != 0 {
-                    levelRing = true
+                var enhancedFlags: UInt32 = raw.syntheticEnabled ? (1 << 0) : 0
+                if raw.syntheticEnabled {
+                    let end = min(numBones, raw.boneStart + raw.boneCount)
+                    if raw.boneStart + 1 < end {
+                        for b in (raw.boneStart + 1)..<end {
+                            let aux = sanitizedAux[b]
+                            if aux.ringLeft < numBonesU32 || aux.ringRight < numBonesU32 {
+                                enhancedFlags |= 1 << 1
+                                levelRing = true
+                                break
+                            }
+                        }
+                    }
                 }
                 chainMeta.append(SpringBoneReferenceState.ChainMeta(
                     layoutChainIndex: raw.layoutChainIndex,
@@ -808,7 +845,7 @@ extension SpringBoneComputeSystem {
                     centerNode: raw.centerNode,
                     parentDepBoneIndex: depBoneIndex[i],
                     parentDepIntermediates: depIntermediates[i],
-                    enhancedFlags: raw.enhancedFlags
+                    enhancedFlags: enhancedFlags
                 ))
             }
             if chainMeta.count > start {
@@ -905,6 +942,14 @@ extension SpringBoneComputeSystem {
         }
         referenceState.chainColliderIndicesBuffer?.label = "SpringBone RefChainColliderIndices"
 
+        let refAuxBytes = MemoryLayout<SpringBoneCollisionAux>.stride * sanitizedAux.count
+        referenceState.collisionAuxBuffer = device.makeBuffer(
+            bytes: sanitizedAux,
+            length: refAuxBytes,
+            options: [.storageModeShared]
+        )
+        referenceState.collisionAuxBuffer?.label = "SpringBone RefCollisionAux"
+
         referenceState.chainDescsStride = chainDescsStride
         referenceState.collidersStride = collidersStride
         referenceState.stepParamsStride = stepParamsStride
@@ -957,6 +1002,7 @@ extension SpringBoneComputeSystem {
         referenceState.builtLayoutGeneration = physicsLayoutGeneration
         referenceState.builtSpringBoneRevision = model.springBoneRevision
         referenceState.builtParentHierarchyRevision = VRMNode.parentHierarchyRevision.load(ordering: .relaxed)
+        referenceState.builtCollisionAuxRevision = buffers.collisionAuxRevision
     }
 
     private func ensureReferenceTraceBuffers(fullSize: Bool) {
@@ -1256,7 +1302,10 @@ extension SpringBoneComputeSystem {
             writeBonePosBuffers: commandBuffer == nil
         )
 
-        lastExecutedCollisionPolicy = effectiveCollisionPolicy
+        if lastExecutedCollisionPolicy != effectiveCollisionPolicy {
+            referenceState.previousSyntheticColliders.removeAll(keepingCapacity: true)
+            lastExecutedCollisionPolicy = effectiveCollisionPolicy
+        }
         warnIfAugmentationOptedOut(model: model)
 
         if requestPhysicsReset {
@@ -1427,16 +1476,17 @@ extension SpringBoneComputeSystem {
         // 3.5. Upload VMK enhanced collision parameters & world-space synthetic colliders
         //      (including previous-frame collider transforms for relative-motion sweep).
         let useEnhanced = effectiveCollisionPolicy == .enhanced
-        let synthCount = useEnhanced ? referenceState.syntheticColliders.count : 0
+        let candidateSynthCount = useEnhanced ? referenceState.syntheticColliders.count : 0
+        var synthCount = 0
         var hasPrevSynthetics: UInt32 = 0
-        if useEnhanced && synthCount > 0 {
-            let prevMatches = referenceState.previousSyntheticColliders.count == synthCount
+        if useEnhanced && candidateSynthCount > 0 {
+            let prevMatches = referenceState.previousSyntheticColliders.count == candidateSynthCount
             hasPrevSynthetics = prevMatches ? 1 : 0
             let synthPtr = syntheticCollidersBuf.contents()
                 .advanced(by: syntheticCollidersOffset)
-                .bindMemory(to: ReferenceSyntheticColliderGPU.self, capacity: synthCount)
+                .bindMemory(to: ReferenceSyntheticColliderGPU.self, capacity: candidateSynthCount)
             var nextPrev: [ReferenceSyntheticColliderGPU] = []
-            nextPrev.reserveCapacity(synthCount)
+            nextPrev.reserveCapacity(candidateSynthCount)
 
             for (i, collider) in referenceState.syntheticColliders.enumerated() {
                 let wm = collider.node.worldMatrix
@@ -1473,10 +1523,8 @@ extension SpringBoneComputeSystem {
                     radius = r
                     shapeType = 3
                 case .plane:
-                    p0 = worldPos
-                    p1 = .zero
-                    radius = 0
-                    shapeType = 0
+                    assertionFailure("[SpringBone] Synthetic .plane collider is unsupported in reference enhanced path")
+                    continue
                 }
 
                 let prevP0 = prevMatches ? referenceState.previousSyntheticColliders[i].p0 : p0
@@ -1490,7 +1538,8 @@ extension SpringBoneComputeSystem {
                     shapeType: shapeType,
                     responseScale: 1.0
                 )
-                synthPtr[i] = entry
+                synthPtr[synthCount] = entry
+                synthCount += 1
                 nextPrev.append(entry)
             }
             referenceState.previousSyntheticColliders = nextPrev
@@ -1508,7 +1557,7 @@ extension SpringBoneComputeSystem {
             .copyMemory(from: &enhancedParams, byteCount: MemoryLayout<ReferenceEnhancedParamsGPU>.stride)
 
         let activeCollisionAuxBuf = useEnhanced
-            ? buffers.collisionAux
+            ? referenceState.collisionAuxBuffer
             : ensureStandardCollisionAuxBuffer(numBones: buffers.numBones)
         guard let collisionAuxBuf = activeCollisionAuxBuf ?? ensureStandardCollisionAuxBuffer(numBones: buffers.numBones) else {
             return

@@ -2635,7 +2635,9 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
             for i in 0..<hostBones { combinedAux[i].flags |= SpringBoneCollisionAux.segmentContact }
         }
         let auxUploaded = buffers.updateCollisionAux(combinedAux)
-        _ = ensureStandardCollisionAuxBuffer(numBones: boneIndex)
+        if effectiveCollisionPolicy == .standard {
+            _ = ensureStandardCollisionAuxBuffer(numBones: boneIndex)
+        }
         hasSegmentContacts = auxUploaded && useSegments
         hasRingNeighbors = auxUploaded && ringDetection.hasRingNeighbors
         ringChainComponents = hasRingNeighbors ? ringDetection.ringChainComponents : []

@@ -687,6 +687,121 @@ final class SpringBoneEnhancedReferenceTests: XCTestCase {
         XCTAssertEqual(enh.leftTip.z, enh.rightTip.z, accuracy: 1e-4, "Symmetric chord push must be race-free and symmetric")
     }
 
+    func testCrossLevelRingNeighborsAreSanitizedAndNeverReadUninitializedMemory() throws {
+        // Multi-level topology:
+        //   - Level 0 Chain A (bones 0, 1): skirt panel at x = -0.06
+        //   - Level 1 Chain B (bones 2, 3): nested tassel rooted on Chain A's tip (depends on bone 1)
+        //   - Level 0 Chain C (bones 4, 5): sibling skirt panel at x = +0.06
+        // Inject BOTH a cross-level link (bone 1 <-> bone 3) and a valid same-level link (bone 1 <-> bone 5).
+        let model = try VRMBuilder().setSkeleton(.defaultHumanoid).build()
+        model.device = device
+        for n in model.nodes where n.parent == nil { n.updateWorldTransform() }
+
+        let baseIndex = model.nodes.count
+        let legNode = try makeSyntheticNode(
+            index: baseIndex, name: "SyntheticObstacle", translation: SIMD3<Float>(0, 0.7, -0.01), parent: nil)
+        let aRoot = try makeSyntheticNode(
+            index: baseIndex + 1, name: "SkirtA_0", translation: SIMD3<Float>(-0.06, 0.8, 0), parent: nil)
+        let aTip = try makeSyntheticNode(
+            index: baseIndex + 2, name: "SkirtA_1", translation: SIMD3<Float>(0, -0.2, 0), parent: aRoot)
+        let bRoot = try makeSyntheticNode(
+            index: baseIndex + 3, name: "NestedTassel_0", translation: SIMD3<Float>(0, -0.02, 0), parent: aTip)
+        let bTip = try makeSyntheticNode(
+            index: baseIndex + 4, name: "NestedTassel_1", translation: SIMD3<Float>(0, -0.1, 0), parent: bRoot)
+        let cRoot = try makeSyntheticNode(
+            index: baseIndex + 5, name: "SkirtC_0", translation: SIMD3<Float>(0.06, 0.8, 0), parent: nil)
+        let cTip = try makeSyntheticNode(
+            index: baseIndex + 6, name: "SkirtC_1", translation: SIMD3<Float>(0, -0.2, 0), parent: cRoot)
+        legNode.updateWorldTransform()
+        aRoot.updateWorldTransform()
+        cRoot.updateWorldTransform()
+        model.nodes.append(contentsOf: [legNode, aRoot, aTip, bRoot, bTip, cRoot, cTip])
+
+        func makeChain(_ rIdx: Int, _ tIdx: Int, _ name: String) -> VRMSpring {
+            var j0 = VRMSpringJoint(node: rIdx)
+            j0.stiffness = 0.2
+            j0.dragForce = 0.4
+            j0.gravityPower = 0.0
+            j0.hitRadius = 0.01
+            var sp = VRMSpring(name: name)
+            sp.joints = [j0, VRMSpringJoint(node: tIdx)]
+            return sp
+        }
+
+        var sb = VRMSpringBone()
+        sb.springs = [
+            makeChain(baseIndex + 1, baseIndex + 2, "SkirtA"),
+            makeChain(baseIndex + 3, baseIndex + 4, "NestedTassel"),
+            makeChain(baseIndex + 5, baseIndex + 6, "SkirtC")
+        ]
+        sb.syntheticColliders = [
+            VRMCollider(
+                node: baseIndex,
+                shape: .capsule(offset: SIMD3<Float>(0, -0.15, 0), radius: 0.025, tail: SIMD3<Float>(0, 0.15, 0))
+            )
+        ]
+        model.springBone = sb
+        try model.initializeSpringBoneGPUSystem(device: device, syntheticColliders: .keep)
+
+        let system = try SpringBoneComputeSystem(device: device)
+        system.integrationMode = .vrm1Reference
+        system.collisionPolicy = .enhanced
+        try system.populateSpringBoneData(model: model)
+
+        let buffers = try XCTUnwrap(model.springBoneBuffers)
+        // Bone 1 (level 0) gets cross-level ringLeft = 3 (level 1) and same-level ringRight = 5 (level 0).
+        // Bone 3 (level 1) gets cross-level ringRight = 1 (level 0).
+        // Bone 5 (level 0) gets same-level ringLeft = 1 (level 0).
+        let aux: [SpringBoneCollisionAux] = [
+            SpringBoneCollisionAux(),
+            SpringBoneCollisionAux(ringLeft: 3, ringRight: 5, syntheticRadius: 0.01),
+            SpringBoneCollisionAux(),
+            SpringBoneCollisionAux(ringLeft: SpringBoneSkirtRingDetector.noNeighbor, ringRight: 1, syntheticRadius: 0.01),
+            SpringBoneCollisionAux(),
+            SpringBoneCollisionAux(ringLeft: 1, ringRight: SpringBoneSkirtRingDetector.noNeighbor, syntheticRadius: 0.01)
+        ]
+        XCTAssertTrue(buffers.updateCollisionAux(aux))
+        model.springBoneRevision &+= 1
+
+        for _ in 0..<3 {
+            let cb = try XCTUnwrap(commandQueue.makeCommandBuffer())
+            system.update(model: model, deltaTime: 1.0 / 60.0, commandBuffer: cb)
+            cb.commit()
+            cb.waitUntilCompleted()
+            XCTAssertEqual(cb.status, .completed)
+        }
+
+        // Verify genuinely 2 dependency levels and exact level-0-only ring activation.
+        XCTAssertEqual(system.referenceState.levelRanges.count, 2,
+            "Nested tassel chain must form a second topological dependency level")
+        XCTAssertEqual(system.referenceState.levelHasRingNeighbors, [true, false],
+            "Only level 0 has valid same-level ring neighbors; cross-level link must be stripped")
+
+        // Verify sanitized reference aux stripped both cross-level links while keeping same-level 1 <-> 5.
+        let sanitizedBuf = try XCTUnwrap(system.referenceState.collisionAuxBuffer)
+        let sanitized = sanitizedBuf.contents().bindMemory(to: SpringBoneCollisionAux.self, capacity: 6)
+        XCTAssertEqual(sanitized[1].ringLeft, SpringBoneSkirtRingDetector.noNeighbor,
+            "Cross-level link 1 -> 3 (level 0 -> level 1) must be stripped")
+        XCTAssertEqual(sanitized[1].ringRight, 5,
+            "Same-level link 1 -> 5 (level 0 -> level 0) must be preserved")
+        XCTAssertEqual(sanitized[3].ringRight, SpringBoneSkirtRingDetector.noNeighbor,
+            "Cross-level link 3 -> 1 (level 1 -> level 0) must be stripped")
+        XCTAssertEqual(sanitized[5].ringLeft, 1,
+            "Same-level link 5 -> 1 (level 0 -> level 0) must be preserved")
+
+        // Verify all 6 bone positions are finite, exact length, and the valid same-level chord deflected in +Z.
+        let posPtr = try XCTUnwrap(buffers.bonePosCurr).contents().bindMemory(to: SIMD3<Float>.self, capacity: 6)
+        for b in 0..<6 {
+            XCTAssertTrue(posPtr[b].x.isFinite && posPtr[b].y.isFinite && posPtr[b].z.isFinite,
+                "Bone \(b) must remain finite with no uninitialized memory reads")
+        }
+        XCTAssertEqual(simd_length(posPtr[1] - posPtr[0]), 0.20, accuracy: 1e-4)
+        XCTAssertEqual(simd_length(posPtr[3] - posPtr[2]), 0.10, accuracy: 1e-4)
+        XCTAssertEqual(simd_length(posPtr[5] - posPtr[4]), 0.20, accuracy: 1e-4)
+        XCTAssertGreaterThan(posPtr[1].z, 0.02, "Same-level skirt chord A <-> C must still clear the capsule")
+        XCTAssertGreaterThan(posPtr[5].z, 0.02, "Same-level skirt chord A <-> C must still clear the capsule")
+    }
+
     // MARK: - 4. Phase E: Body Tissue (Bust), Cosmetics, and Nested Accessories
 
     func testBustBodyTissueExemptFromSyntheticCollidersInEnhancedReference() throws {
