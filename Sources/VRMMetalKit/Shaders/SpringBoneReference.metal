@@ -18,6 +18,17 @@
 
 constant uint kRefChainSyntheticEnabled = 1u << 0;
 constant uint kRefChainHasRingNeighbors = 1u << 1;
+constant uint kRefChainForeignEnabled = 1u << 2;
+
+// Own swept colliders form the prefix. Neighbors are discrete and may swap
+// slots at each exchange. A cosmetic can admit either group independently.
+static inline uint2 refProtectionRange(uint flags, constant ReferenceEnhancedParams& params) {
+    uint boundary = params.numSyntheticColliders;
+    uint start = (flags & kRefChainSyntheticEnabled) ? 0u : boundary;
+    uint end = boundary + ((flags & kRefChainForeignEnabled) ? params.numForeignColliders : 0u);
+    return uint2(start, end);
+}
+
 constant uint kRefAuxSegmentContact = 1u << 1;
 
 static inline float4x4 refComposeTRS(float3 t, float4 q, float3 s) {
@@ -803,7 +814,7 @@ kernel void springBoneReferenceStep(
     }
 
     bool enhancedEnabled = (enhancedParams.enabled != 0u);
-    bool chainSyntheticEnabled = enhancedEnabled && ((chain.enhancedFlags & kRefChainSyntheticEnabled) != 0u);
+    uint2 protection = refProtectionRange(chain.enhancedFlags, enhancedParams);
 
     for (uint j = 0u; j + 1u < chain.boneCount; ++j) {
         uint headIdx = chain.boneStart + j;
@@ -895,31 +906,31 @@ kernel void springBoneReferenceStep(
             float syntheticHitRadius = max(joint.hitRadius, aux.syntheticRadius);
             bool hasSegmentContact = (aux.flags & kRefAuxSegmentContact) != 0u;
 
-            if (chainSyntheticEnabled && enhancedParams.numSyntheticColliders > 0u) {
-                for (uint si = 0u; si < enhancedParams.numSyntheticColliders; ++si) {
+            if (protection.x < protection.y) {
+                for (uint si = protection.x; si < protection.y; ++si) {
                     ReferenceSyntheticCollider col = syntheticColliders[si];
                     bool didHit = false;
                     if (col.shapeType <= 1u) {
                         didHit = refResolveSyntheticSphere(
                             nextTail, prevForSweep, headWorldPos, boneLength,
                             worldSpaceBoneAxis, joint.angleLimit, syntheticHitRadius,
-                            col, hasPrevCols, true);
+                            col, hasPrevCols, si < enhancedParams.numSyntheticColliders);
                     } else {
                         didHit = refResolveSyntheticCapsule(
                             nextTail, prevForSweep, headWorldPos, boneLength,
                             worldSpaceBoneAxis, joint.angleLimit, syntheticHitRadius,
-                            col, hasPrevCols, true);
+                            col, hasPrevCols, si < enhancedParams.numSyntheticColliders);
                     }
                     if (didHit) {
                         enhancedTriggered = true;
                     }
                 }
 
-                // Local discrete refinement when multiple overlapping synthetic colliders touch the same bone.
-                if (enhancedTriggered && enhancedParams.numSyntheticColliders > 1u) {
+                // Local discrete refinement when multiple overlapping colliders touch the same bone.
+                if (enhancedTriggered && protection.y - protection.x > 1u) {
                     for (uint refine = 0u; refine < 2u; ++refine) {
                         bool anyAdjusted = false;
-                        for (uint si = 0u; si < enhancedParams.numSyntheticColliders; ++si) {
+                        for (uint si = protection.x; si < protection.y; ++si) {
                             ReferenceSyntheticCollider col = syntheticColliders[si];
                             bool didHit = false;
                             if (col.shapeType <= 1u) {
@@ -960,8 +971,8 @@ kernel void springBoneReferenceStep(
                         }
                     }
                 }
-                if (chainSyntheticEnabled) {
-                    for (uint si = 0u; si < enhancedParams.numSyntheticColliders; ++si) {
+                if (protection.x < protection.y) {
+                    for (uint si = protection.x; si < protection.y; ++si) {
                         ReferenceSyntheticCollider col = syntheticColliders[si];
                         if (col.shapeType == 0u) {
                             if (refResolveSegmentSpanLengthPreserving(
@@ -980,8 +991,8 @@ kernel void springBoneReferenceStep(
                 }
                 if (segAdjusted) {
                     enhancedTriggered = true;
-                    if (chainSyntheticEnabled) {
-                        for (uint si = 0u; si < enhancedParams.numSyntheticColliders; ++si) {
+                    if (protection.x < protection.y) {
+                        for (uint si = protection.x; si < protection.y; ++si) {
                             ReferenceSyntheticCollider col = syntheticColliders[si];
                             if (col.shapeType <= 1u) {
                                 refResolveSyntheticSphere(
@@ -1076,11 +1087,12 @@ kernel void springBoneReferenceRingChords(
     if (tid >= levelSlice.y) return;
     uint chainIdx = levelSlice.x + tid;
     if (chainIdx >= params.numChains) return;
-    if (params.deltaTime <= 0.0f || enhancedParams.enabled == 0u || enhancedParams.numSyntheticColliders == 0u) return;
+    if (params.deltaTime <= 0.0f || enhancedParams.enabled == 0u) return;
 
     ReferenceChainDesc chain = chains[chainIdx];
     if (chain.boneCount < 2u) return;
-    if ((chain.enhancedFlags & kRefChainSyntheticEnabled) == 0u) return;
+    uint2 protection = refProtectionRange(chain.enhancedFlags, enhancedParams);
+    if (protection.x == protection.y) return;
     if ((chain.enhancedFlags & kRefChainHasRingNeighbors) == 0u) return;
 
     float4x4 parentWorldMatrix = (chain.parentDepBoneIndex != 0xFFFFFFFFu)
@@ -1136,7 +1148,7 @@ kernel void springBoneReferenceRingChords(
             float3 pushedTail = nextTail;
             bool chordHit = false;
 
-            for (uint si = 0u; si < enhancedParams.numSyntheticColliders; ++si) {
+            for (uint si = protection.x; si < protection.y; ++si) {
                 ReferenceSyntheticCollider col = syntheticColliders[si];
                 if (col.shapeType != 2u) continue;
                 if (hasLeft && refResolveRingChordAgainstCapsule(pushedTail, prevWorld, leftPos, col, syntheticHitRadius)) {
@@ -1160,7 +1172,7 @@ kernel void springBoneReferenceRingChords(
 
         // Preserve endpoint clearance against synthetic colliders after chord displacement.
         float3 prevWorld = bonePosPrev[tailIdx];
-        for (uint si = 0u; si < enhancedParams.numSyntheticColliders; ++si) {
+        for (uint si = protection.x; si < protection.y; ++si) {
             ReferenceSyntheticCollider col = syntheticColliders[si];
             if (col.shapeType <= 1u) {
                 refResolveSyntheticSphere(

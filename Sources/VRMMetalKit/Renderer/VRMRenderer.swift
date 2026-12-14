@@ -1045,12 +1045,8 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
     /// so its hair/cloth yields to other members' bodies (and vice versa). Call
     /// after `loadModel`. No-op if this renderer has no spring-bone system yet.
     ///
-    /// The internal `SpringBoneComputeSystem` (per-model simulation state) is
-    /// never exposed; this seam hands the coordinator only the membership handle.
-    /// Validated on both render paths: the offline synchronous crowd demo
-    /// (`VRMVideoRenderer --crowd`) and the **async** multi-avatar path a live
-    /// app uses (`--realtime`; sleep gate live, one-frame lag) — see
-    /// `CrowdAsyncPathTests` (settled-avatar wake, contact stability, composite).
+    /// With enhanced collision protection, all three integration modes accept
+    /// nearby bodies from this group. Standard playback ignores the group.
     public func joinContactGroup(_ group: SpringBoneContactGroup) {
         guard let system = springBoneComputeSystem, let model = model else { return }
         group.add(system: system, model: model)

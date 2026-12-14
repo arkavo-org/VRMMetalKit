@@ -160,6 +160,12 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
     /// model has too many authored collider groups to safely reserve the slot
     /// (see the aliasing guard in `populateSpringBoneData`).
     private var foreignColliderGroupIndex: UInt32 = 0xFFFFFFFF
+    enum IgnoredCrowdReason: Hashable {
+        case standardPolicy
+        case noReservedGroup
+    }
+    private(set) var warnedCrowdReasons: Set<IgnoredCrowdReason> = []
+
     /// Active foreign colliders written into the reserved tail THIS frame. Set by
     /// the injection sink; drives the per-frame kernel active count. Zero ⇒ the
     /// authored path is bit-identical (design §4.2, §8.1).
@@ -783,16 +789,35 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
         let crowdSphereBudget = sphereRoom - externalSphereBudget
         let externalCapsuleBudget = min(VRMConstants.Physics.externalColliderCapsuleSlots, capsuleRoom)
         let crowdCapsuleBudget = capsuleRoom - externalCapsuleBudget
-        return (ForeignColliderSnapshot(
-                    spheres: clampForeign(pendingForeignSnapshot.spheres, to: crowdSphereBudget,
-                                          label: "cross-avatar spheres"),
-                    capsules: clampForeign(pendingForeignSnapshot.capsules, to: crowdCapsuleBudget,
-                                           label: "cross-avatar capsules")),
+        return (crowdColliders(sphereBudget: crowdSphereBudget, capsuleBudget: crowdCapsuleBudget),
                 ForeignColliderSnapshot(
                     spheres: clampForeign(pendingExternalColliders.spheres, to: externalSphereBudget,
                                           label: "external spheres"),
                     capsules: clampForeign(pendingExternalColliders.capsules, to: externalCapsuleBudget,
                                            label: "external capsules")))
+    }
+
+    private var ignoredCrowdReason: IgnoredCrowdReason? {
+        if effectiveCollisionPolicy == .standard { return .standardPolicy }
+        return foreignColliderGroupIndex == 0xFFFFFFFF ? .noReservedGroup : nil
+    }
+
+    private func warnIfCrowdIgnored() {
+        guard !pendingForeignSnapshot.spheres.isEmpty || !pendingForeignSnapshot.capsules.isEmpty,
+              let reason = ignoredCrowdReason, warnedCrowdReasons.insert(reason).inserted else { return }
+        switch reason {
+        case .standardPolicy:
+            vrmLogPhysics("⚠️ [SpringBone] Standard collisions ignore cross-avatar contacts. Select .enhanced to enable them.")
+        case .noReservedGroup:
+            vrmLogPhysics("⚠️ [SpringBone] No group available for cross-avatar contacts. Use fewer than 30 authored collider groups.")
+        }
+    }
+
+    func crowdColliders(sphereBudget: Int, capsuleBudget: Int) -> ForeignColliderSnapshot {
+        guard ignoredCrowdReason == nil else { return ForeignColliderSnapshot() }
+        return ForeignColliderSnapshot(
+            spheres: clampForeign(pendingForeignSnapshot.spheres, to: sphereBudget, label: "cross-avatar spheres"),
+            capsules: clampForeign(pendingForeignSnapshot.capsules, to: capsuleBudget, label: "cross-avatar capsules"))
     }
 
     /// Clamps a foreign collider list to its reserved budget, logging any drop so
@@ -934,6 +959,7 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
             lastExecutedIntegrationMode = integrationMode
         }
 
+        warnIfCrowdIgnored()
         if integrationMode.usesReferenceSolver {
             updateReferenceCore(
                 model: model,
@@ -2561,6 +2587,7 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
             previousExternalForSleep = snapshot.previousExternalForSleep
         } else {
             warnedAugmentationOptOut = false
+            warnedCrowdReasons.removeAll()
             previousCollisionPolicyForSleep = nil
             pendingForeignSnapshot = ForeignColliderSnapshot()
             pendingExternalColliders = ForeignColliderSnapshot()
@@ -2739,8 +2766,14 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
         }
         let useSegments = model.enableSpringBoneSegmentCollision && hostChainCount > 0
         if useSegments {
-            let hostBones = layout.chains.prefix(hostChainCount).reduce(0) { $0 + $1.jointNodes.count }
-            for i in 0..<hostBones { combinedAux[i].flags |= SpringBoneCollisionAux.segmentContact }
+            var start = 0
+            for chain in layout.chains.prefix(hostChainCount) {
+                let end = start + chain.jointNodes.count
+                if chain.allowsEnhancedContacts {
+                    for i in start..<end { combinedAux[i].flags |= SpringBoneCollisionAux.segmentContact }
+                }
+                start = end
+            }
         }
         let auxUploaded = buffers.updateCollisionAux(combinedAux)
         if effectiveCollisionPolicy == .standard {

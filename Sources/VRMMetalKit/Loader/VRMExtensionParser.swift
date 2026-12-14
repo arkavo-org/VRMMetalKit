@@ -198,7 +198,7 @@ public final class VRMExtensionParser {
         // Parse SpringBone extension if present
         // VRM 1.0 uses VRMC_springBone extension
         if let springBoneExt = document.extensions?["VRMC_springBone"] as? [String: Any] {
-            model.springBone = try parseSpringBone(springBoneExt)
+            model.springBone = try parseSpringBone(springBoneExt, extras: document.extras)
         }
         // VRM 0.0 uses secondaryAnimation in the main VRM extension
         else if let secondaryAnimation = vrmDict["secondaryAnimation"] as? [String: Any] {
@@ -258,7 +258,7 @@ public final class VRMExtensionParser {
         }
 
         if let springBoneExt = document.extensions?["VRMC_springBone"] as? [String: Any] {
-            result.springBone = try parseSpringBone(springBoneExt)
+            result.springBone = try parseSpringBone(springBoneExt, extras: document.extras)
         }
 
         return result
@@ -834,7 +834,9 @@ public final class VRMExtensionParser {
         return expression
     }
 
-    private func parseSpringBone(_ dict: [String: Any]) throws -> VRMSpringBone {
+    private func parseSpringBone(_ dict: [String: Any], extras: [String: Any]?) throws -> VRMSpringBone {
+        let motion = extras?["adultMotion"] as? [String: Any]
+        let chains = motion?["chains"] as? [String: Any]
         var springBone = VRMSpringBone()
 
         if let specVersion = dict["specVersion"] as? String {
@@ -898,6 +900,16 @@ public final class VRMExtensionParser {
                     }
                 }
 
+                // Match the exported first segment as well as its label. A reused
+                // name or stale node indices must not strip protection from a garment.
+                if let name = spring.name, let chain = chains?[name] as? [String: Any],
+                   let region = chain["region"] as? String,
+                   ["breasts", "buttocks", "thighs", "abdomen", "upperArms", "cheeks"].contains(region),
+                   spring.joints.count >= 2,
+                   chain["root"] as? Int == spring.joints[0].node,
+                   chain["tip"] as? Int == spring.joints[1].node {
+                    spring.excludeSyntheticColliders = true
+                }
                 springBone.springs.append(spring)
             }
         }

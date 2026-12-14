@@ -121,25 +121,25 @@ func printUsage() {
                                 with an additive directional rim
         --rim-power <float>     Fresnel exponent for silhouette rim
                                 (typical 4..12, default: 5)
-        --crowd                 Render multiple avatars approaching/touching
+        --crowd                 Use 60 Hz reference springs with enhanced contact,
+                                torso spacing, postural yield and balance recovery
         --avatar-count N        Avatars in the crowd (default 2, max 32; crowd only)
         --crowd-start-sep M     Start half-separation in meters (default 1.0; crowd only)
         --crowd-hold-sep M      Hold half-separation in meters (default 0.18; crowd only)
-        --crowd-no-contact      Disable cross-avatar collision (before/after baseline)
+        --crowd-no-contact      Disable neighbor springs and automatic body response
+                                (explicit body options still apply)
         --body-contact-margin M Contact-aware motion: cap torso overlap at M meters
-                                (bodies press to contact instead of clipping through;
-                                crowd only)
+                                (crowd default 0.025 m)
         --postural              Postural yield: upper body leans away on contact
                                 (crowd only)
         --stagger               Stagger shove: contact displaces the CoM, a capture
                                 step keeps the avatar upright, and the arms brace
                                 with the imbalance (arm counterbalance; crowd only)
         --stagger-gain G        Override the shove gain (metres of CoM offset per
-                                metre of penetration; default 6.0; crowd only)
-        --spring-gravity <M>    Downward spring-bone gravity (app-layer). Auto-applied
-                                to rigs that author none (e.g. AvatarSample); 0 disables.
-        --realtime              Use the async spring path a live app uses (sleep gate
-                                live; crowd only)
+                                metre of penetration; default 1.0; crowd only)
+        --spring-gravity <M>    Downward spring gravity. Single-avatar renders supply a
+                                default for rigs with none. Crowds preserve authored gravity.
+        --realtime              Use the async spring path a live app uses (crowd only)
         --help                  Show this help message
 
     EXAMPLES:
@@ -596,10 +596,6 @@ func makeVideoPipeline(options: RenderOptions, device: MTLDevice, sampleCount: I
 func buildCrowd(modelURL: URL, animURL: URL, device: MTLDevice,
                 options: RenderOptions) async throws -> (CrowdFrameStepper, SpringBoneContactGroup?) {
     var config = RendererConfig()
-    // Default: synchronous spring path (deterministic, sleep gate off). With
-    // --realtime, use the async path a live app uses: spring compute piped into
-    // the shared command buffer, one-frame readback lag, and the sleep gate LIVE
-    // (so F1 — waking a settled avatar to an approaching partner — is exercised).
     config.synchronousSpringBone = !options.crowdRealtime
     config.sampleCount = 4
 
@@ -616,15 +612,10 @@ func buildCrowd(modelURL: URL, animURL: URL, device: MTLDevice,
         model.updateNodeTransforms()
 
         let renderer = VRMRenderer(device: device, config: config)
-        // --realtime uses the async spring path (synchronousSpringBone=false),
-        // whose dt defaults to WALL-CLOCK — meaningless for an offline render that
-        // runs at hundreds of fps (springs would advance ~3ms while animation
-        // advances 1/fps, yanking hair/cloth without damping = permanent flaring).
-        // Pin the async path to frame-time dt so the offline video is correctly
-        // timed while still exercising the async code path (sleep gate, one-frame lag).
-        if options.crowdRealtime {
-            renderer.simulationDeltaTime = TimeInterval(1.0 / Double(options.fps))
-        }
+        // Use the same presentation clock in offline and pipelined captures.
+        renderer.simulationDeltaTime = 1.0 / Double(options.fps)
+        renderer.springBoneIntegrationMode = .vrm1Fixed60
+        renderer.springBoneCollisionPolicy = .enhanced
         renderer.loadModelWithoutWarmup(model)
         renderer.enableSpringBone = true
         if options.dumpColliders { dumpColliderSetup(model: model, label: "avatar \(index)") }
@@ -640,7 +631,11 @@ func buildCrowd(modelURL: URL, animURL: URL, device: MTLDevice,
         // springs settle at rest and then snap when frame 0 is applied, causing
         // the hair/cloth pop artifact (#351).
         player.update(deltaTime: 0, model: model)
-        applySpringGravityDefault(model: model, options: options)
+        // A zero-gravity rig can have calibrated internal springs. Preserve its
+        // rest pose unless the caller explicitly requests supplemental gravity.
+        if options.springGravity != nil {
+            applySpringGravityDefault(model: model, options: options)
+        }
         renderer.warmupPhysics(steps: 30)
 
         // The crowd path (unlike renderVideo) sets no lights, so it fell back to
@@ -656,15 +651,11 @@ func buildCrowd(modelURL: URL, animURL: URL, device: MTLDevice,
         startSep: options.crowdStartSep, holdSep: options.crowdHoldSep,
         approachStart: 0.1, approachEnd: 0.4, holdEnd: 0.7, partEnd: 0.95)
     if options.dumpColliders { exit(0) }
-    let postural: PosturalContactParams? = options.postural ? PosturalContactParams() : nil
-    var stagger: StaggerShoveParams? = nil
-    if options.stagger {
-        var p = StaggerShoveParams()
-        if let gain = options.staggerGain { p.shoveGain = gain }
-        stagger = p
-    }
+    let margin = options.bodyContactMargin ?? (group == nil ? nil : 0.025)
+    let postural = group != nil || options.postural ? PosturalContactParams(maxLeanAngle: 0.22) : nil
+    let stagger = group != nil || options.stagger ? StaggerShoveParams(shoveGain: options.staggerGain ?? 1) : nil
     return (CrowdFrameStepper(avatars: avatars, driver: driver, group: group, fps: Float(options.fps),
-                              bodyContactMargin: options.bodyContactMargin, postural: postural,
+                              bodyContactMargin: margin, postural: postural,
                               stagger: stagger,
                               armCounterbalance: stagger != nil ? ArmCounterbalanceParams() : nil), group)
 }

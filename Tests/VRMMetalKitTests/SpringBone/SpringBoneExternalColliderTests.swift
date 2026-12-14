@@ -139,10 +139,10 @@ final class SpringBoneExternalColliderTests: XCTestCase {
         var asleep = false
         for _ in 0..<80 {
             stepAsync()
-            if system.sleepingBoneCount > 0 { asleep = true; break }
+            if hasSleepingContactChain(model, system) { asleep = true; break }
         }
         XCTAssertTrue(asleep, "chains should fall asleep when the avatar is at rest on the async path")
-        let sleepingBefore = system.sleepingBoneCount
+        let sleepingBefore = system.testChainAsleep
 
         let positions = model.springBoneBuffers?.getCurrentPositions() ?? []
         XCTAssertFalse(positions.isEmpty)
@@ -151,8 +151,7 @@ final class SpringBoneExternalColliderTests: XCTestCase {
             spheres: [SphereCollider(center: centroid, radius: 0.5, groupMask: 0)], capsules: []))
 
         stepAsync()
-        XCTAssertEqual(system.sleepingBoneCount, 0,
-            "injecting an external collider must wake sleeping chains; \(sleepingBefore) bones were asleep")
+        assertContactWake(model, system, before: sleepingBefore)
     }
 
     /// A foreign/external collider that grows or shrinks in place — same centre,
@@ -178,15 +177,15 @@ final class SpringBoneExternalColliderTests: XCTestCase {
         var asleep = false
         for _ in 0..<120 {
             stepAsync()
-            if system.sleepingBoneCount > 0 { asleep = true; break }
+            if hasSleepingContactChain(model, system) { asleep = true; break }
         }
         XCTAssertTrue(asleep, "chains should settle with a static external sphere present")
 
+        let sleepingBefore = system.testChainAsleep
         // Change ONLY the radius (same centre, same count).
         sphere.radius = 0.5
         stepAsync()
-        XCTAssertEqual(system.sleepingBoneCount, 0,
-            "a radius-only change in an external collider must wake settled chains")
+        assertContactWake(model, system, before: sleepingBefore)
     }
 
     /// Model-reload boundary: the compute system is reused across `loadModel()`

@@ -122,6 +122,7 @@ final class CosmeticSpringBoneTests: XCTestCase {
     private func makeSpringBoneCosmeticAsset(
         name: String = "Ponytail",
         colliderGroupCount: Int = 0,
+        excludeSyntheticColliders: Bool = false,
         chainLength: Float = 0.14
     ) -> VRMCosmeticAsset {
         let root = VRMNode(index: 0, name: "\(name)_Root", translation: SIMD3<Float>(0, 0.05, -0.15))
@@ -141,6 +142,7 @@ final class CosmeticSpringBoneTests: XCTestCase {
             }
         }
         var sp = VRMSpring(name: "\(name)_Chain")
+        sp.excludeSyntheticColliders = excludeSyntheticColliders
         sp.joints = [0, 1, 2].map { idx in
             var j = VRMSpringJoint(node: idx)
             j.stiffness = 0.5
@@ -410,6 +412,55 @@ final class CosmeticSpringBoneTests: XCTestCase {
 
         model.detach(h2)
         model.detach(h1)
+    }
+
+    func testExcludedEmptyGroupsKeepOnlyBoundHostContacts() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal not available") }
+        let model = try makeHostModel(device: device, addEqualLengthSecondChain: true)
+        model.springBone?.springs[0].excludeSyntheticColliders = true
+        model.springBone?.springs[1].name = "Bust"
+        let isolated = makeSpringBoneCosmeticAsset(
+            name: "Isolated", colliderGroupCount: 1, excludeSyntheticColliders: true)
+        let bound = makeSpringBoneCosmeticAsset(
+            name: "Bound", colliderGroupCount: 1, excludeSyntheticColliders: true)
+        _ = try model.attach(isolated, to: .head, options: VRMAttachmentOptions(colliderBinding: .cosmeticOnly))
+        _ = try model.attach(bound, to: .head, options: VRMAttachmentOptions(colliderBinding: .allHostColliders))
+        let layout = try ComposedSpringBoneLayout.build(model: model)
+        XCTAssertEqual(layout.chains.map(\.colliderGroupMask), [0, 0, 0, 0b11])
+        XCTAssertEqual(layout.chains.map(\.orderedColliderIndices), [[], [], [], [0, 1]])
+    }
+
+    func testCrowdDiagnosticsDistinguishPolicyFromGroupExhaustion() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal not available") }
+        let full = try makeHostModel(device: device, extraHostColliderGroups: 28)
+        let available = try makeHostModel(device: device)
+        let neighbor = ForeignColliderSnapshot(spheres: [SphereCollider(center: .zero, radius: 0.1)])
+
+        for mode in [VRMSpringBoneIntegrationMode.pbd, .vrm1Reference, .vrm1Fixed60] {
+            let system = try SpringBoneComputeSystem(device: device)
+            system.integrationMode = mode
+            system.collisionPolicy = .standard
+            try system.populateSpringBoneData(model: full)
+            func step(_ model: VRMModel) {
+                system.update(model: model, deltaTime: 1.0 / 60.0)
+                system.waitForPendingFrame()
+            }
+            step(full)
+            XCTAssertTrue(system.warnedCrowdReasons.isEmpty)
+            system.setForeignColliders(neighbor)
+            step(full)
+            step(full)
+            XCTAssertEqual(system.warnedCrowdReasons, [.standardPolicy])
+            system.collisionPolicy = .enhanced
+            step(full)
+            XCTAssertEqual(system.warnedCrowdReasons, [.standardPolicy, .noReservedGroup])
+            XCTAssertTrue(system.crowdColliders(sphereBudget: 1, capsuleBudget: 0).spheres.isEmpty)
+            try system.populateSpringBoneData(model: available)
+            system.setForeignColliders(neighbor)
+            step(available)
+            XCTAssertTrue(system.warnedCrowdReasons.isEmpty)
+            XCTAssertEqual(system.crowdColliders(sphereBudget: 1, capsuleBudget: 0).spheres.count, 1)
+        }
     }
 
     func testExplicitColliderMasksHostEmptyGroupIsolationAndCosmeticBindings() throws {

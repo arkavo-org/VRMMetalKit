@@ -50,10 +50,10 @@ final class SpringBoneForeignWakeTests: XCTestCase {
         var asleep = false
         for _ in 0..<80 {
             stepAsync()
-            if system.sleepingBoneCount > 0 { asleep = true; break }
+            if hasSleepingContactChain(model, system) { asleep = true; break }
         }
         XCTAssertTrue(asleep, "chains should fall asleep when the avatar is at rest on the async path")
-        let sleepingBefore = system.sleepingBoneCount
+        let sleepingBefore = system.testChainAsleep
 
         // A partner leans in: inject a foreign collider overlapping the sleeping chains.
         let positions = model.springBoneBuffers?.getCurrentPositions() ?? []
@@ -64,8 +64,7 @@ final class SpringBoneForeignWakeTests: XCTestCase {
 
         // One more async frame: the foreign injection must WAKE the sleeping chains (F1).
         stepAsync()
-        XCTAssertEqual(system.sleepingBoneCount, 0,
-            "injecting a foreign collider must wake sleeping chains (F1); \(sleepingBefore) bones were asleep")
+        assertContactWake(model, system, before: sleepingBefore)
     }
 
     /// The wake is motion/change-driven, not "stay awake forever": once the foreign
@@ -132,15 +131,42 @@ final class SpringBoneForeignWakeTests: XCTestCase {
         var asleep = false
         for _ in 0..<80 {
             stepAsync(ghost)
-            if system.sleepingBoneCount > 0 { asleep = true; break }
+            if hasSleepingContactChain(model, system) { asleep = true; break }
         }
         XCTAssertTrue(asleep, "a static ghost foreign collider must not pin chains awake")
 
+        let sleepingBefore = system.testChainAsleep
         // Ghost → firm: identical geometry, only the push scale changes.
         var firm = ghost
         firm.responseScale = 1.0
         stepAsync(firm)
-        XCTAssertEqual(system.sleepingBoneCount, 0,
-            "a responseScale-only change must wake sleeping chains (ghost -> firm)")
+        assertContactWake(model, system, before: sleepingBefore)
+    }
+}
+
+/// An excluded chain may settle first. Wait for a chain the contact can wake.
+@MainActor
+func hasSleepingContactChain(_ model: VRMModel, _ system: SpringBoneComputeSystem) -> Bool {
+    let springs = (model.springBone?.springs ?? []).filter { !$0.joints.isEmpty }
+    return zip(springs, system.testChainAsleep).contains { $0.allowsSyntheticColliders && $1 }
+}
+
+/// These fixtures exercise the host alone. A foreign group change should wake
+/// every eligible chain, while sleeping internal springs stay asleep.
+@MainActor
+func assertContactWake(_ model: VRMModel, _ system: SpringBoneComputeSystem,
+                       before: [Bool], file: StaticString = #filePath, line: UInt = #line) {
+    let springs = (model.springBone?.springs ?? []).filter { !$0.joints.isEmpty }
+    XCTAssertEqual(before.count, springs.count, file: file, line: line)
+    XCTAssertEqual(system.testChainAsleep.count, springs.count, file: file, line: line)
+    guard before.count == springs.count, system.testChainAsleep.count == springs.count else { return }
+    for (index, spring) in springs.enumerated() {
+        if !spring.allowsSyntheticColliders {
+            if before[index] {
+                XCTAssertTrue(system.testChainAsleep[index], "Unwanted wake for \(index)", file: file, line: line)
+            }
+        } else {
+            XCTAssertFalse(system.testChainAsleep[index], "Missed wake for \(index)", file: file, line: line)
+        }
     }
 }

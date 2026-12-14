@@ -187,7 +187,7 @@ struct ReferenceEnhancedParams {
     uint enabled;                // offset 0: 0 = authored-only standard, 1 = VMK enhanced
     uint numSyntheticColliders;  // offset 4
     uint hasPrevColliders;       // offset 8: 1 when prevP0/prevP1 carry previous-frame world positions
-    uint _pad0;                  // offset 12
+    uint numForeignColliders;    // offset 12: discrete neighbors after the synthetic prefix
 };                               // stride 16
 
 struct ReferenceSyntheticCollider {

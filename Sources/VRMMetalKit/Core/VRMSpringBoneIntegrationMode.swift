@@ -35,10 +35,9 @@ import simd
 ///   presentation rates and across render quality tiers (`springBoneQuality`,
 ///   except `.off`).
 ///
-/// Non-spec PBD force and crowd extensions — wind forces, `characterVelocity`
-/// inertia, and cross-avatar/external colliders (`setExternalColliders`,
-/// `joinContactGroup`) — are intentionally not applied in ``vrm1Reference`` or
-/// ``vrm1Fixed60`` mode and log a one-time diagnostic warning when set.
+/// All modes accept neighboring body colliders from a shared
+/// ``SpringBoneContactGroup`` with ``VRMSpringBoneCollisionPolicy/enhanced``.
+/// Wind, character velocity and external prop colliders require ``pbd``.
 public enum VRMSpringBoneIntegrationMode: String, Sendable, Equatable, Codable, CaseIterable {
     /// VRMMetalKit's default GPU XPBD fixed-substep solver (compatibility path for
     /// existing hair and cloth).

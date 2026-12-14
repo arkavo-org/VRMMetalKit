@@ -86,7 +86,7 @@ struct ReferenceEnhancedParamsGPU: Sendable {
     var enabled: UInt32
     var numSyntheticColliders: UInt32
     var hasPrevColliders: UInt32
-    var _pad0: UInt32 = 0
+    var numForeignColliders: UInt32
 }
 
 struct ReferenceSyntheticColliderGPU: Sendable {
@@ -106,7 +106,6 @@ final class SpringBoneReferenceState: @unchecked Sendable {
     enum IgnoredInputKind: String, Hashable, Sendable {
         case wind
         case externalVelocity
-        case foreignColliders
         case externalColliders
     }
 
@@ -124,7 +123,7 @@ final class SpringBoneReferenceState: @unchecked Sendable {
         /// `rootNode.parent` is the parent chain's joint directly (or independent).
         let parentDepIntermediates: [VRMNode]
         /// Per-chain enhanced-collision bitfield:
-        /// bit 0 = synthetic colliders enabled, bit 1 = chain contains skirt ring-chord neighbors.
+        /// bit 0 = synthetic colliders, bit 1 = ring chords, bit 2 = neighboring bodies.
         let enhancedFlags: UInt32
     }
 
@@ -671,7 +670,8 @@ extension SpringBoneComputeSystem {
             colliderCount: Int,
             rootNode: VRMNode?,
             centerNode: VRMNode?,
-            syntheticEnabled: Bool
+            syntheticEnabled: Bool,
+            foreignEnabled: Bool
         )] = []
         unsortedChains.reserveCapacity(layout.chains.count)
 
@@ -703,7 +703,8 @@ extension SpringBoneComputeSystem {
                 colliderCount: colliderCount,
                 rootNode: chain.jointNodes.first.flatMap { $0 },
                 centerNode: chain.centerNode,
-                syntheticEnabled: syntheticEnabled
+                syntheticEnabled: syntheticEnabled,
+                foreignEnabled: (chain.colliderGroupMask & layout.foreignGroupBit) != 0
             ))
 
             for j in 0..<boneCount {
@@ -884,7 +885,8 @@ extension SpringBoneComputeSystem {
                     layoutChainTopologicalRank[raw.layoutChainIndex] = rank
                 }
                 var enhancedFlags: UInt32 = raw.syntheticEnabled ? (1 << 0) : 0
-                if raw.syntheticEnabled {
+                if raw.foreignEnabled { enhancedFlags |= 1 << 2 }
+                if raw.syntheticEnabled || raw.foreignEnabled {
                     let end = min(numBones, raw.boneStart + raw.boneCount)
                     if raw.boneStart + 1 < end {
                         for b in (raw.boneStart + 1)..<end {
@@ -952,8 +954,9 @@ extension SpringBoneComputeSystem {
         let collidersStride = Self.refAlignedStride(MemoryLayout<ReferenceColliderGPU>.stride * max(1, layout.authoredColliders.count))
         let stepParamsStride = Self.refAlignedStride(MemoryLayout<ReferenceStepParamsGPU>.stride)
         let enhancedParamsStride = Self.refAlignedStride(MemoryLayout<ReferenceEnhancedParamsGPU>.stride)
+        let protectionSlots = orderedSynthetics.count + Self.crowdSphereSlots + Self.crowdCapsuleSlots
         let syntheticCollidersStride = Self.refAlignedStride(
-            MemoryLayout<ReferenceSyntheticColliderGPU>.stride * max(1, orderedSynthetics.count)
+            MemoryLayout<ReferenceSyntheticColliderGPU>.stride * protectionSlots
         )
 
         if referenceState.prevTailBuffer?.length != posBytes {
@@ -1413,6 +1416,33 @@ extension SpringBoneComputeSystem {
         return result
     }
 
+    private static var crowdSphereSlots: Int {
+        VRMConstants.Physics.maxContactPartners * VRMConstants.Physics.foreignSphereSlotsPerPartner
+    }
+
+    private static var crowdCapsuleSlots: Int {
+        VRMConstants.Physics.maxContactPartners * VRMConstants.Physics.foreignCapsuleSlotsPerPartner
+    }
+
+    /// Partners can change identity between frames. Keep them out of the
+    /// fixed-step interpolation and swept history of the wearer's own body.
+    private func referenceCrowdContacts() -> [ReferenceSyntheticColliderGPU] {
+        let neighbors = crowdColliders(sphereBudget: Self.crowdSphereSlots, capsuleBudget: Self.crowdCapsuleSlots)
+        var result: [ReferenceSyntheticColliderGPU] = []
+        result.reserveCapacity(neighbors.spheres.count + neighbors.capsules.count)
+        for s in neighbors.spheres where s.responseScale > 0 {
+            result.append(ReferenceSyntheticColliderGPU(
+                p0: s.center, p1: .zero, prevP0: s.center, prevP1: .zero,
+                radius: s.radius, shapeType: 0, responseScale: s.responseScale))
+        }
+        for c in neighbors.capsules where c.responseScale > 0 {
+            result.append(ReferenceSyntheticColliderGPU(
+                p0: c.p0, p1: c.p1, prevP0: c.p0, prevP1: c.p1,
+                radius: c.radius, shapeType: 2, responseScale: c.responseScale))
+        }
+        return result
+    }
+
     private func sampleLiveSyntheticReferenceColliders() -> [ReferenceSyntheticColliderGPU] {
         guard !referenceState.syntheticColliders.isEmpty else { return [] }
         var result: [ReferenceSyntheticColliderGPU] = []
@@ -1492,18 +1522,10 @@ extension SpringBoneComputeSystem {
                 "(use a VRMC_springBone center node or world-space root motion instead)."
             )
         }
-        if (!pendingForeignSnapshot.spheres.isEmpty || !pendingForeignSnapshot.capsules.isEmpty),
-           referenceState.warnedIgnoredInputs.insert(.foreignColliders).inserted {
-            vrmLogPhysics(
-                "⚠️ [SpringBone] Cross-avatar foreign colliders are ignored in .vrm1Reference mode " +
-                "(only authored VRMC_springBone colliders are evaluated)."
-            )
-        }
         if (!pendingExternalColliders.spheres.isEmpty || !pendingExternalColliders.capsules.isEmpty),
            referenceState.warnedIgnoredInputs.insert(.externalColliders).inserted {
             vrmLogPhysics(
-                "⚠️ [SpringBone] External colliders (setExternalColliders) are ignored in .vrm1Reference mode " +
-                "(only authored VRMC_springBone colliders are evaluated)."
+                "⚠️ [SpringBone] External colliders (setExternalColliders) require PBD integration."
             )
         }
     }
@@ -1705,6 +1727,8 @@ extension SpringBoneComputeSystem {
         computeEncoder.setBuffer(preChordWorldBuf, offset: 0, index: 18)
 
         let synthCount = currSynthetics.count
+        let neighbors = useEnhanced ? referenceCrowdContacts() : []
+        let protectionCount = synthCount + neighbors.count
         for substepIndex in 0..<substepCount {
             let inputSlot = baseInputSlot + substepIndex
             let paramsOffset = inputSlot * referenceState.stepParamsStride
@@ -1789,10 +1813,10 @@ extension SpringBoneComputeSystem {
 
             // 3.5. Upload VMK enhanced collision parameters & synthetic colliders.
             let substepHasPrevSynthetics: UInt32 = (useEnhanced && synthCount > 0 && (hadPriorSynthetics || substepIndex > 0)) ? 1 : 0
-            if useEnhanced && synthCount > 0 {
+            if protectionCount > 0 {
                 let synthPtr = syntheticCollidersBuf.contents()
                     .advanced(by: syntheticCollidersOffset)
-                    .bindMemory(to: ReferenceSyntheticColliderGPU.self, capacity: synthCount)
+                    .bindMemory(to: ReferenceSyntheticColliderGPU.self, capacity: protectionCount)
                 for i in 0..<synthCount {
                     let prevS = prevSynthetics[i]
                     let currS = currSynthetics[i]
@@ -1808,12 +1832,16 @@ extension SpringBoneComputeSystem {
                     synthPtr[i] = sample
                     sweepStart[i] = sample
                 }
+                for (i, neighbor) in neighbors.enumerated() {
+                    synthPtr[synthCount + i] = neighbor
+                }
             }
 
             var enhancedParams = ReferenceEnhancedParamsGPU(
                 enabled: useEnhanced ? 1 : 0,
                 numSyntheticColliders: UInt32(synthCount),
-                hasPrevColliders: substepHasPrevSynthetics
+                hasPrevColliders: substepHasPrevSynthetics,
+                numForeignColliders: UInt32(neighbors.count)
             )
             enhancedParamsBuf.contents()
                 .advanced(by: enhancedParamsOffset)
@@ -1839,7 +1867,7 @@ extension SpringBoneComputeSystem {
                 )
 
                 if useEnhanced,
-                   synthCount > 0,
+                   protectionCount > 0,
                    levelIdx < referenceState.levelHasRingNeighbors.count,
                    referenceState.levelHasRingNeighbors[levelIdx],
                    let ringPipeline = referenceRingChordsPipeline {
