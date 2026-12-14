@@ -762,6 +762,27 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
     /// warmup, or ``commitSpringBoneChanges()`` call.
     public var springBoneIntegrationMode: VRMSpringBoneIntegrationMode = .pbd
 
+    /// Selects the SpringBone collision-protection policy independently of
+    /// ``springBoneIntegrationMode``.
+    ///
+    /// Defaults to ``VRMSpringBoneCollisionPolicy/automatic``, which resolves to
+    /// ``VRMSpringBoneCollisionPolicy/enhanced`` for
+    /// ``VRMSpringBoneIntegrationMode/pbd`` and
+    /// ``VRMSpringBoneCollisionPolicy/standard`` for
+    /// ``VRMSpringBoneIntegrationMode/vrm1Reference``.
+    ///
+    /// This property does not acquire the model lock or touch GPU buffers; changes
+    /// take effect safely under the model lock on the next draw, simulation step,
+    /// warmup, or ``commitSpringBoneChanges()`` call.
+    public var springBoneCollisionPolicy: VRMSpringBoneCollisionPolicy = .automatic
+
+    /// Concrete collision policy (``VRMSpringBoneCollisionPolicy/standard`` or
+    /// ``VRMSpringBoneCollisionPolicy/enhanced``) active for the current
+    /// ``springBoneIntegrationMode``.
+    public var effectiveSpringBoneCollisionPolicy: VRMSpringBoneCollisionPolicy {
+        springBoneCollisionPolicy.resolved(for: springBoneIntegrationMode)
+    }
+
     /// When `true` and ``springBoneIntegrationMode`` is
     /// ``VRMSpringBoneIntegrationMode/vrm1Reference``, captures per-segment
     /// length-projected tail positions before collision and after each collider
@@ -902,6 +923,7 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
     public func warmupPhysics(steps: Int = 30) {
         guard let model = model else { return }
         springBoneComputeSystem?.integrationMode = springBoneIntegrationMode
+        springBoneComputeSystem?.collisionPolicy = springBoneCollisionPolicy
         springBoneComputeSystem?.captureReferenceTrace = captureSpringBoneReferenceTrace
         springBoneComputeSystem?.warmupPhysics(model: model, steps: steps)
     }
@@ -916,6 +938,7 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
         model.withLock {
             synchronizeSpringBoneDataLocked(model, always: keepsEarlierFrames)
             springBoneComputeSystem?.integrationMode = springBoneIntegrationMode
+            springBoneComputeSystem?.collisionPolicy = springBoneCollisionPolicy
             springBoneComputeSystem?.captureReferenceTrace = captureSpringBoneReferenceTrace
             springBoneComputeSystem?.warmupPhysics(model: model, steps: steps)
         }
@@ -927,6 +950,7 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
         do {
             springBoneComputeSystem?.springBoneOverride = springBoneOverride
             springBoneComputeSystem?.integrationMode = springBoneIntegrationMode
+            springBoneComputeSystem?.collisionPolicy = springBoneCollisionPolicy
             springBoneComputeSystem?.captureReferenceTrace = captureSpringBoneReferenceTrace
             try springBoneComputeSystem?.rebuildSpringBoneData(model: model, warmupNewChainSteps: 15)
         } catch {
@@ -1261,6 +1285,7 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
             model.updateAttachmentWorldTransformsLocked()
             springBoneCompute.springBoneOverride = self.springBoneOverride
             springBoneCompute.integrationMode = self.springBoneIntegrationMode
+            springBoneCompute.collisionPolicy = self.springBoneCollisionPolicy
             springBoneCompute.captureReferenceTrace = self.captureSpringBoneReferenceTrace
             try springBoneCompute.rebuildSpringBoneData(
                 model: model,
@@ -1516,6 +1541,7 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
         do {
             self.springBoneComputeSystem = try SpringBoneComputeSystem(device: device)
             self.springBoneComputeSystem?.integrationMode = springBoneIntegrationMode
+            self.springBoneComputeSystem?.collisionPolicy = springBoneCollisionPolicy
             self.springBoneComputeSystem?.captureReferenceTrace = captureSpringBoneReferenceTrace
             self.springBoneComputeSystem?.sleepThreshold = max(0, springBoneSleepThreshold)
             self.springBoneComputeSystem?.sleepDelayFrames = max(1, springBoneSleepDelayFrames)
@@ -1692,6 +1718,7 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
             do {
                 springBoneComputeSystem?.springBoneOverride = self.springBoneOverride
                 springBoneComputeSystem?.integrationMode = self.springBoneIntegrationMode
+                springBoneComputeSystem?.collisionPolicy = self.springBoneCollisionPolicy
                 springBoneComputeSystem?.captureReferenceTrace = self.captureSpringBoneReferenceTrace
                 if model.springBoneBuffers != nil && model.attachments.allSatisfy({ $0.springBone == nil }) {
                     try springBoneComputeSystem?.populateSpringBoneData(model: model)
@@ -2701,6 +2728,7 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
                 // writeBonesToNodes consumes it.
                 if let springBoneCompute = springBoneComputeSystem {
                     springBoneCompute.integrationMode = springBoneIntegrationMode
+                    springBoneCompute.collisionPolicy = springBoneCollisionPolicy
                     springBoneCompute.captureReferenceTrace = captureSpringBoneReferenceTrace
                     springBoneCompute.performanceTracker = performanceTracker
                     if config.synchronousSpringBone {

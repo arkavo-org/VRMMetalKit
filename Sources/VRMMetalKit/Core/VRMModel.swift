@@ -316,6 +316,7 @@ public final class VRMModel: VRMSceneContent, @unchecked Sendable {
     public var faceLandmarks: VRMFaceLandmarks?
 
     private(set) var enableSpringBoneSegmentCollision = false
+    internal private(set) var springBoneColliderAugmentationRequested = true
 
     /// Spring bone physics configuration for hair, clothing, and accessories.
     ///
@@ -542,6 +543,8 @@ public final class VRMModel: VRMSceneContent, @unchecked Sendable {
             }
         }
         model.estimatedHostBufferBytes = try checkedSumBufferBytes(byteLengths, limit: limits.maxTotalBufferBytes)
+
+        model.springBoneColliderAugmentationRequested = augmentSpringBoneColliders
 
         if model.springBone != nil {
             model.expandVRM0SpringBoneChains()
@@ -1090,11 +1093,12 @@ public final class VRMModel: VRMSceneContent, @unchecked Sendable {
         }
 
         model.enableSpringBoneSegmentCollision = context?.options.enableSpringBoneSegmentCollision ?? false
+        model.springBoneColliderAugmentationRequested = context?.options.augmentSpringBoneColliders ?? true
 
         // Initialize SpringBone GPU system if device and spring bone data present
         if let device = device, model.springBone != nil {
             await context?.updatePhase(.initializingPhysics, progress: 0.5)
-            let augmentColliders = context?.options.augmentSpringBoneColliders ?? true
+            let augmentColliders = model.springBoneColliderAugmentationRequested
             try model.initializeSpringBoneGPUSystem(device: device, augmentColliders: augmentColliders, limits: limits)
             await context?.updatePhase(.initializingPhysics, progress: 1.0)
         }
@@ -1288,6 +1292,15 @@ public final class VRMModel: VRMSceneContent, @unchecked Sendable {
         syntheticColliders source: SyntheticColliderSource,
         limits: VRMLoaderLimits = .default
     ) throws {
+        switch source {
+        case .synthesize:
+            springBoneColliderAugmentationRequested = true
+        case .omit:
+            springBoneColliderAugmentationRequested = false
+        case .keep:
+            break
+        }
+
         guard springBone != nil else {
             return // No SpringBone data in this model
         }
@@ -1669,6 +1682,7 @@ public final class VRMModel: VRMSceneContent, @unchecked Sendable {
         }
 
         clone.enableSpringBoneSegmentCollision = enableSpringBoneSegmentCollision
+        clone.springBoneColliderAugmentationRequested = springBoneColliderAugmentationRequested
         clone.textures = clonedTextures
         clone.materials = clonedMaterials
         clone.meshes = clonedMeshes
@@ -1685,7 +1699,9 @@ public final class VRMModel: VRMSceneContent, @unchecked Sendable {
                 // An initialised blueprint already holds the colliders its load options asked for.
                 try clone.initializeSpringBoneGPUSystem(
                     device: dev,
-                    syntheticColliders: springBoneBuffers == nil ? .synthesize : .keep
+                    syntheticColliders: springBoneBuffers == nil
+                        ? (springBoneColliderAugmentationRequested ? .synthesize : .omit)
+                        : .keep
                 )
             }
         }

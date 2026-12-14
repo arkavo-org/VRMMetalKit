@@ -106,7 +106,7 @@ struct ReferenceChainDesc {
     float3 rootLiveTranslation;       // offset 16 (padded to 32)
     float3 rootLiveScale;             // offset 32 (padded to 48)
     uint parentDepBoneIndex;          // offset 48 (0xFFFFFFFF = independent)
-    uint _pad0;                       // offset 52
+    uint enhancedFlags;               // offset 52: bit 0 = syntheticEnabled, bit 1 = hasRingNeighbors
     uint _pad1;                       // offset 56
     uint _pad2;                       // offset 60
     float4x4 rootParentWorld;         // offset 64 (64 bytes -> 128)
@@ -150,5 +150,23 @@ struct ReferenceSegmentTraceHeader {
     uint tailOffset;         // offset 24
     uint _pad0;              // offset 28
 };                           // stride 32
+
+struct ReferenceEnhancedParams {
+    uint enabled;                // offset 0: 0 = authored-only standard, 1 = VMK enhanced
+    uint numSyntheticColliders;  // offset 4
+    uint hasPrevColliders;       // offset 8: 1 when prevP0/prevP1 carry previous-frame world positions
+    uint _pad0;                  // offset 12
+};                               // stride 16
+
+struct ReferenceSyntheticCollider {
+    float3 p0;                   // offset 0 (padded to 16)
+    float3 p1;                   // offset 16 (padded to 32)
+    float3 prevP0;               // offset 32 (padded to 48)
+    float3 prevP1;               // offset 48 (padded to 64)
+    float radius;                // offset 64
+    uint shapeType;              // offset 68: 0=sphere, 1=insideSphere, 2=capsule, 3=insideCapsule
+    float responseScale;         // offset 72
+    uint _pad0;                  // offset 76
+};                               // stride 80
 
 #endif // SPRING_BONE_TYPES_H
