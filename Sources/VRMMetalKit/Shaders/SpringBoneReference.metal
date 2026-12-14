@@ -16,6 +16,10 @@
 
 #include "SpringBoneTypes.h"
 
+constant uint kRefChainSyntheticEnabled = 1u << 0;
+constant uint kRefChainHasRingNeighbors = 1u << 1;
+constant uint kRefAuxSegmentContact = 1u << 1;
+
 static inline float4 refQuatMul(float4 a, float4 b) {
     return float4(
         a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
@@ -181,6 +185,578 @@ static inline void refEvaluateCollider(ReferenceCollider col,
     }
 }
 
+// MARK: - Enhanced Collision Geometry & Length-Preserving Solvers
+
+struct RefSegmentClosest {
+    float3 c1;
+    float3 c2;
+    float s;
+    float t;
+    float distSq;
+};
+
+static inline float refClosestParamOnSegment(float3 p, float3 a, float3 b) {
+    float3 ab = b - a;
+    float abLenSq = dot(ab, ab);
+    return (abLenSq > 1e-12f) ? clamp(dot(p - a, ab) / abLenSq, 0.0f, 1.0f) : 0.0f;
+}
+
+static inline float3 refClosestPointOnSegment(float3 p, float3 a, float3 b) {
+    float t = refClosestParamOnSegment(p, a, b);
+    return a + (b - a) * t;
+}
+
+static inline RefSegmentClosest refSegmentSegmentClosest(float3 p1, float3 q1, float3 p2, float3 q2) {
+    const float eps = 1e-9f;
+    float3 d1 = q1 - p1;
+    float3 d2 = q2 - p2;
+    float3 r = p1 - p2;
+    float a = dot(d1, d1);
+    float e = dot(d2, d2);
+    float f = dot(d2, r);
+    float s = 0.0f;
+    float t = 0.0f;
+    if (a <= eps && e <= eps) {
+        s = 0.0f;
+        t = 0.0f;
+    } else if (a <= eps) {
+        s = 0.0f;
+        t = clamp(f / e, 0.0f, 1.0f);
+    } else {
+        float c = dot(d1, r);
+        if (e <= eps) {
+            t = 0.0f;
+            s = clamp(-c / a, 0.0f, 1.0f);
+        } else {
+            float b = dot(d1, d2);
+            float denom = a * e - b * b;
+            s = (denom > eps) ? clamp((b * f - c * e) / denom, 0.0f, 1.0f) : 0.0f;
+            t = (b * s + f) / e;
+            if (t < 0.0f) {
+                t = 0.0f;
+                s = clamp(-c / a, 0.0f, 1.0f);
+            } else if (t > 1.0f) {
+                t = 1.0f;
+                s = clamp((b - c) / a, 0.0f, 1.0f);
+            }
+        }
+    }
+    float3 c1 = p1 + d1 * s;
+    float3 c2 = p2 + d2 * t;
+    float3 diff = c1 - c2;
+    RefSegmentClosest out;
+    out.c1 = c1;
+    out.c2 = c2;
+    out.s = s;
+    out.t = t;
+    out.distSq = dot(diff, diff);
+    return out;
+}
+
+static inline float refRaySphereEntryDist(float3 ro, float3 rdn, float3 center, float r) {
+    float3 oc = ro - center;
+    float b = dot(rdn, oc);
+    float c = dot(oc, oc) - r * r;
+    float h = b * b - c;
+    if (h < 0.0f) return -1.0f;
+    return -b - sqrt(h);
+}
+
+static inline float refSweptCapsuleEntryDist(float3 ro, float3 rdn, float3 pa, float3 pb, float r) {
+    float3 ba = pb - pa;
+    float3 oa = ro - pa;
+    float baba = dot(ba, ba);
+    float bard = dot(ba, rdn);
+    float baoa = dot(ba, oa);
+    float rdoa = dot(rdn, oa);
+    float oaoa = dot(oa, oa);
+    float a = baba - bard * bard;
+    if (a <= 1e-9f) {
+        float s0 = refRaySphereEntryDist(ro, rdn, pa, r);
+        float s1 = refRaySphereEntryDist(ro, rdn, pb, r);
+        float best = -1.0f;
+        if (s0 >= 0.0f) best = s0;
+        if (s1 >= 0.0f && (best < 0.0f || s1 < best)) best = s1;
+        return best;
+    }
+    float b = baba * rdoa - baoa * bard;
+    float c = baba * oaoa - baoa * baoa - r * r * baba;
+    float h = b * b - a * c;
+    if (h >= 0.0f) {
+        float s = (-b - sqrt(h)) / a;
+        float y = baoa + s * bard;
+        if (y > 0.0f && y < baba) return s;
+        float3 oc = (y <= 0.0f) ? oa : (ro - pb);
+        float cb = dot(rdn, oc);
+        float cc = dot(oc, oc) - r * r;
+        float ch = cb * cb - cc;
+        if (ch > 0.0f) return -cb - sqrt(ch);
+    }
+    return -1.0f;
+}
+
+static inline float3 refOrthogonalUnit(float3 u, float3 hintA, float3 hintB, float3 hintC) {
+    float3 v = hintA - u * dot(hintA, u);
+    float vLen = length(v);
+    if (vLen > 1e-6f) return v / vLen;
+
+    v = hintB - u * dot(hintB, u);
+    vLen = length(v);
+    if (vLen > 1e-6f) return v / vLen;
+
+    v = hintC - u * dot(hintC, u);
+    vLen = length(v);
+    if (vLen > 1e-6f) return v / vLen;
+
+    float3 basis = (abs(u.x) < 0.9f) ? float3(1.0f, 0.0f, 0.0f) : float3(0.0f, 1.0f, 0.0f);
+    return normalize(cross(u, basis));
+}
+
+// Projects `target` onto the bone sphere S(headPos, boneLength) outside
+// S(center, R), preserving exact bone length.
+// Returns `currentTail` unchanged when S(headPos, boneLength) is already
+// completely disjoint from S(center, R) (unreachable entry surface at length L).
+static inline bool refProjectOutsideSphereOnBoneSphere(
+    float3 currentTail,
+    float3 target,
+    float3 prevWorld,
+    float3 headPos,
+    float boneLength,
+    float3 worldAxis,
+    float angleLimit,
+    float3 center,
+    float R,
+    float responseScale,
+    thread float3& outResolved
+) {
+    if (boneLength <= 1e-6f || R <= 1e-6f) {
+        outResolved = currentTail;
+        return false;
+    }
+
+    float3 D = center - headPos;
+    float d = length(D);
+
+    // Entire bone sphere is outside the collider: no length-preserving point on
+    // S(headPos, L) touches S(center, R).
+    if (d >= boneLength + R - 1e-6f) {
+        outResolved = currentTail;
+        return false;
+    }
+
+    float3 resolved;
+    if (d + boneLength <= R + 1e-6f) {
+        // Entire bone sphere sits inside the collider: point maximally away from center.
+        float3 awayDir;
+        if (d > 1e-6f) {
+            awayDir = -D / d;
+        } else {
+            float3 fallback = target - center;
+            float fbLen = length(fallback);
+            awayDir = (fbLen > 1e-6f) ? (fallback / fbLen) : worldAxis;
+        }
+        resolved = headPos + awayDir * boneLength;
+    } else if (d <= boneLength - R + 1e-6f) {
+        // Collider sits strictly inside B(headPos, L): project target radially onto
+        // S(headPos, L), tilting out of the tangent cone if headPos is outside R.
+        float3 toTarget = target - headPos;
+        float tLen = length(toTarget);
+        float3 dir = (tLen > 1e-6f) ? (toTarget / tLen) : worldAxis;
+        if (d > R + 1e-5f) {
+            float3 u = D / d;
+            float sinAlpha = clamp(R / d, 0.0f, 1.0f);
+            float cosAlpha = sqrt(max(0.0f, 1.0f - sinAlpha * sinAlpha));
+            if (dot(dir, u) > cosAlpha) {
+                float3 perp = refOrthogonalUnit(u, dir, prevWorld - headPos, worldAxis);
+                dir = u * cosAlpha + perp * sinAlpha;
+            }
+        }
+        resolved = headPos + dir * boneLength;
+    } else {
+        // Exact circle intersection ∂S(headPos, L) ∩ ∂S(center, R).
+        float3 u = D / d;
+        float x = (d * d + boneLength * boneLength - R * R) / (2.0f * d);
+        x = clamp(x, -boneLength, boneLength);
+        float rCircle = sqrt(max(0.0f, boneLength * boneLength - x * x));
+        float3 M = headPos + u * x;
+        float3 w = refOrthogonalUnit(u, target - M, prevWorld - M, worldAxis);
+        resolved = M + w * rCircle;
+    }
+
+    if (responseScale < 1.0f - 1e-5f) {
+        resolved = mix(currentTail, resolved, clamp(responseScale, 0.0f, 1.0f));
+        resolved = refProjectTail(resolved, headPos, boneLength, worldAxis, angleLimit);
+    } else if (angleLimit > 1e-4f) {
+        resolved = refProjectTail(resolved, headPos, boneLength, worldAxis, angleLimit);
+    }
+
+    outResolved = resolved;
+    return true;
+}
+
+static inline bool refProjectInsideSphereOnBoneSphere(
+    float3 currentTail,
+    float3 headPos,
+    float boneLength,
+    float3 worldAxis,
+    float angleLimit,
+    float3 center,
+    float innerR,
+    thread float3& outResolved
+) {
+    float3 toTail = currentTail - center;
+    float dist = length(toTail);
+    if (innerR <= 1e-6f || dist <= innerR) {
+        outResolved = currentTail;
+        return false;
+    }
+    float3 D = center - headPos;
+    float d = length(D);
+    float3 resolved;
+    if (d <= 1e-6f || d + boneLength <= innerR) {
+        outResolved = currentTail;
+        return false;
+    } else if (d >= boneLength + innerR) {
+        resolved = headPos + (D / d) * boneLength;
+    } else if (boneLength >= d + innerR) {
+        resolved = headPos + (D / d) * boneLength;
+    } else {
+        float3 u = D / d;
+        float x = clamp((d * d + boneLength * boneLength - innerR * innerR) / (2.0f * d), -boneLength, boneLength);
+        float rCircle = sqrt(max(0.0f, boneLength * boneLength - x * x));
+        float3 M = headPos + u * x;
+        float3 w = refOrthogonalUnit(u, currentTail - M, worldAxis, float3(0.0f, 1.0f, 0.0f));
+        resolved = M + w * rCircle;
+    }
+    if (angleLimit > 1e-4f) {
+        resolved = refProjectTail(resolved, headPos, boneLength, worldAxis, angleLimit);
+    }
+    outResolved = resolved;
+    return true;
+}
+
+static inline bool refResolveSyntheticSphere(
+    thread float3& nextTail,
+    float3 prevWorld,
+    float3 headPos,
+    float boneLength,
+    float3 worldAxis,
+    float angleLimit,
+    float hitRadius,
+    ReferenceSyntheticCollider col,
+    bool hasPrevColliders,
+    bool allowSweep
+) {
+    if (col.shapeType == 1u) {
+        float innerR = max(0.0f, col.radius - hitRadius);
+        float3 resolved;
+        if (refProjectInsideSphereOnBoneSphere(nextTail, headPos, boneLength, worldAxis, angleLimit,
+                                               col.p0, innerR, resolved)) {
+            nextTail = resolved;
+            return true;
+        }
+        return false;
+    }
+
+    float R = col.radius + hitRadius;
+    float3 relPrev = hasPrevColliders ? (prevWorld + (col.p0 - col.prevP0)) : prevWorld;
+    float3 toCenter = nextTail - col.p0;
+    float dist = length(toCenter);
+
+    if (dist < R) {
+        float3 target = nextTail;
+        if (allowSweep) {
+            float3 seg = nextTail - relPrev;
+            float3 m = relPrev - col.p0;
+            float a = dot(seg, seg);
+            float c = dot(m, m) - R * R;
+            if (a > 1e-12f && c > 0.0f) {
+                float tClose = clamp(-dot(m, seg) / a, 0.0f, 1.0f);
+                float distClose = length(m + tClose * seg);
+                if (distClose < col.radius) {
+                    float b = 2.0f * dot(m, seg);
+                    float disc = b * b - 4.0f * a * c;
+                    if (disc >= 0.0f) {
+                        float t = (-b - sqrt(disc)) / (2.0f * a);
+                        if (t >= 0.0f && t <= 1.0f) {
+                            float3 entry = relPrev + t * seg;
+                            // Deep cross-center landing: redirect back to the entry hemisphere.
+                            if (dot(toCenter, entry - col.p0) < 0.0f) {
+                                target = entry;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        float3 resolved;
+        if (refProjectOutsideSphereOnBoneSphere(nextTail, target, relPrev, headPos, boneLength,
+                                                worldAxis, angleLimit, col.p0, R, col.responseScale,
+                                                resolved)) {
+            nextTail = resolved;
+            return true;
+        }
+        return false;
+    }
+
+    if (!allowSweep) return false;
+
+    // Endpoint is outside: sweep relPrev -> nextTail with solid-core depth gate.
+    float3 seg = nextTail - relPrev;
+    float3 m = relPrev - col.p0;
+    float a = dot(seg, seg);
+    float c = dot(m, m) - R * R;
+    if (a > 1e-12f && c > 0.0f) {
+        float tClose = clamp(-dot(m, seg) / a, 0.0f, 1.0f);
+        float distClose = length(m + tClose * seg);
+        if (distClose < col.radius) {
+            float b = 2.0f * dot(m, seg);
+            float disc = b * b - 4.0f * a * c;
+            if (disc >= 0.0f) {
+                float t = (-b - sqrt(disc)) / (2.0f * a);
+                if (t >= 0.0f && t <= 1.0f) {
+                    float3 entry = relPrev + t * seg;
+                    float3 resolved;
+                    if (refProjectOutsideSphereOnBoneSphere(nextTail, entry, relPrev, headPos, boneLength,
+                                                            worldAxis, angleLimit, col.p0, R, col.responseScale,
+                                                            resolved)) {
+                        nextTail = resolved;
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    return false;
+}
+
+static inline bool refProjectOutsideCapsuleOnBoneSphere(
+    float3 currentTail,
+    float3 target,
+    float3 prevWorld,
+    float3 headPos,
+    float boneLength,
+    float3 worldAxis,
+    float angleLimit,
+    float3 p0,
+    float3 p1,
+    float R,
+    float responseScale,
+    thread float3& outResolved
+) {
+    float3 candidate = currentTail;
+    float3 desired = target;
+    bool moved = false;
+    for (uint iter = 0u; iter < 2u; ++iter) {
+        float3 axisPt = refClosestPointOnSegment((iter == 0u) ? desired : candidate, p0, p1);
+        float3 resolved;
+        if (!refProjectOutsideSphereOnBoneSphere(candidate, (iter == 0u) ? desired : candidate,
+                                                 prevWorld, headPos, boneLength, worldAxis,
+                                                 angleLimit, axisPt, R, responseScale, resolved)) {
+            break;
+        }
+        candidate = resolved;
+        moved = true;
+        float3 checkAxis = refClosestPointOnSegment(candidate, p0, p1);
+        if (length(candidate - checkAxis) >= R - 1e-5f) {
+            break;
+        }
+    }
+    outResolved = candidate;
+    return moved;
+}
+
+static inline bool refResolveSyntheticCapsule(
+    thread float3& nextTail,
+    float3 prevWorld,
+    float3 headPos,
+    float boneLength,
+    float3 worldAxis,
+    float angleLimit,
+    float hitRadius,
+    ReferenceSyntheticCollider col,
+    bool hasPrevColliders,
+    bool allowSweep
+) {
+    if (col.shapeType == 3u) {
+        float innerR = max(0.0f, col.radius - hitRadius);
+        float3 axisPt = refClosestPointOnSegment(nextTail, col.p0, col.p1);
+        float3 resolved;
+        if (refProjectInsideSphereOnBoneSphere(nextTail, headPos, boneLength, worldAxis, angleLimit,
+                                               axisPt, innerR, resolved)) {
+            nextTail = resolved;
+            return true;
+        }
+        return false;
+    }
+
+    float R = col.radius + hitRadius;
+    float3 relPrev = prevWorld;
+    if (hasPrevColliders) {
+        float uPrev = refClosestParamOnSegment(prevWorld, col.prevP0, col.prevP1);
+        float3 prevAxisPt = mix(col.prevP0, col.prevP1, uPrev);
+        float3 currAxisPt = mix(col.p0, col.p1, uPrev);
+        relPrev = prevWorld + (currAxisPt - prevAxisPt);
+    }
+
+    float3 axisPt = refClosestPointOnSegment(nextTail, col.p0, col.p1);
+    float3 toAxis = nextTail - axisPt;
+    float dist = length(toAxis);
+
+    if (dist < R) {
+        float3 target = nextTail;
+        if (allowSweep) {
+            float3 prevAxis = refClosestPointOnSegment(relPrev, col.p0, col.p1);
+            float3 seg = nextTail - relPrev;
+            float segLen = length(seg);
+            if (length(relPrev - prevAxis) > R && segLen > 1e-6f) {
+                float axisApproach = sqrt(refSegmentSegmentClosest(relPrev, nextTail, col.p0, col.p1).distSq);
+                if (axisApproach < col.radius) {
+                    float3 rdn = seg / segLen;
+                    float sHit = refSweptCapsuleEntryDist(relPrev, rdn, col.p0, col.p1, R);
+                    if (sHit >= 0.0f && sHit <= segLen) {
+                        float3 entry = relPrev + rdn * sHit;
+                        float3 entryAxis = refClosestPointOnSegment(entry, col.p0, col.p1);
+                        if (dot(toAxis, entry - entryAxis) < 0.0f) {
+                            target = entry;
+                        }
+                    }
+                }
+            }
+        }
+        float3 resolved;
+        if (refProjectOutsideCapsuleOnBoneSphere(nextTail, target, relPrev, headPos, boneLength,
+                                                 worldAxis, angleLimit, col.p0, col.p1, R,
+                                                 col.responseScale, resolved)) {
+            nextTail = resolved;
+            return true;
+        }
+        return false;
+    }
+
+    if (!allowSweep) return false;
+
+    float3 seg = nextTail - relPrev;
+    float segLen = length(seg);
+    if (segLen > 1e-6f) {
+        float axisApproach = sqrt(refSegmentSegmentClosest(relPrev, nextTail, col.p0, col.p1).distSq);
+        if (axisApproach < col.radius) {
+            float3 rdn = seg / segLen;
+            float sHit = refSweptCapsuleEntryDist(relPrev, rdn, col.p0, col.p1, R);
+            if (sHit >= 0.0f && sHit <= segLen) {
+                float3 entry = relPrev + rdn * sHit;
+                float3 resolved;
+                if (refProjectOutsideCapsuleOnBoneSphere(nextTail, entry, relPrev, headPos, boneLength,
+                                                         worldAxis, angleLimit, col.p0, col.p1, R,
+                                                         col.responseScale, resolved)) {
+                    nextTail = resolved;
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+// Length-preserving tangent-cone resolution for bone segment [headPos, nextTail]
+// against outside sphere (a == b) or capsule [a, b] of inflated radius R.
+static inline bool refResolveSegmentSpanLengthPreserving(
+    thread float3& nextTail,
+    float3 headPos,
+    float boneLength,
+    float3 worldAxis,
+    float angleLimit,
+    float3 a,
+    float3 b,
+    float R,
+    float responseScale
+) {
+    if (boneLength <= 1e-6f || R <= 1e-6f) return false;
+    RefSegmentClosest cp = refSegmentSegmentClosest(headPos, nextTail, a, b);
+    if (cp.distSq >= R * R || cp.s <= 0.0f || cp.s >= 1.0f) return false;
+
+    float3 Q = cp.c2;
+    float3 D = Q - headPos;
+    float d = length(D);
+    float3 resolved;
+
+    if (d > R + 1e-5f) {
+        float3 u = D / d;
+        float sinAlpha = clamp(R / d, 0.0f, 1.0f);
+        float cosAlpha = sqrt(max(0.0f, 1.0f - sinAlpha * sinAlpha));
+        float3 dir = normalize(nextTail - headPos);
+        if (dot(dir, u) <= cosAlpha) return false;
+        float3 outwardHint = (cp.distSq > 1e-10f) ? (cp.c1 - cp.c2) : (nextTail - Q);
+        float3 perp = refOrthogonalUnit(u, outwardHint, dir, worldAxis);
+        float3 newDir = u * cosAlpha + perp * sinAlpha;
+        resolved = headPos + newDir * boneLength;
+    } else {
+        float dist = sqrt(cp.distSq);
+        float3 normal = (dist > 1e-5f)
+            ? ((cp.c1 - cp.c2) / dist)
+            : refOrthogonalUnit(normalize(nextTail - headPos), worldAxis, float3(0.0f, 1.0f, 0.0f), float3(1.0f, 0.0f, 0.0f));
+        resolved = refProjectTail(nextTail + normal * (R - dist), headPos, boneLength, worldAxis, angleLimit);
+    }
+
+    if (responseScale < 1.0f - 1e-5f) {
+        resolved = refProjectTail(mix(nextTail, resolved, clamp(responseScale, 0.0f, 1.0f)),
+                                  headPos, boneLength, worldAxis, angleLimit);
+    } else if (angleLimit > 1e-4f) {
+        resolved = refProjectTail(resolved, headPos, boneLength, worldAxis, angleLimit);
+    }
+
+    nextTail = resolved;
+    return true;
+}
+
+static inline void refApplyCenterVelocityCorrection(
+    thread float3& prevCenter,
+    float3 newCurrCenter,
+    float3 unadjustedCenter
+) {
+    float3 corr = newCurrCenter - unadjustedCenter;
+    float corrLen = length(corr);
+    if (corrLen <= 1e-7f) return;
+    float3 n = corr / corrLen;
+    prevCenter += corr;
+    float vn = dot(newCurrCenter - prevCenter, n);
+    if (vn < 0.0f) {
+        prevCenter += n * vn;
+    }
+}
+
+static inline bool refResolveRingChordAgainstCapsule(
+    thread float3& tailPos,
+    float3 prevWorld,
+    float3 nbPos,
+    ReferenceSyntheticCollider col,
+    float syntheticBoneRadius
+) {
+    float R = col.radius + syntheticBoneRadius;
+    RefSegmentClosest cp = refSegmentSegmentClosest(tailPos, nbPos, col.p0, col.p1);
+    if (cp.distSq >= R * R) return false;
+
+    float oneMinusS = 1.0f - cp.s;
+    float denom = oneMinusS * oneMinusS + cp.s * cp.s;
+    float weight = clamp(oneMinusS / max(denom, 1e-6f), 0.0f, 1.0f);
+    if (weight <= 1e-4f) return false;
+
+    float dist = sqrt(cp.distSq);
+    float penetration = R - dist;
+    float3 outward;
+    if (dist > 1e-5f) {
+        outward = (cp.c1 - cp.c2) / dist;
+    } else {
+        float3 fb = prevWorld - cp.c2;
+        float fbLen = length(fb);
+        outward = (fbLen > 1e-5f) ? (fb / fbLen) : float3(0.0f, 0.0f, 1.0f);
+    }
+    tailPos += outward * (penetration * weight * col.responseScale);
+    return true;
+}
+
+// MARK: - Pass 1: Per-Chain Reference Verlet + Enhanced Collision Kernel
+
 // Per-chain VRMC_springBone 1.0 reference Verlet integration kernel.
 // Chains are ordered by hierarchy dependency level and dispatched one level
 // at a time (`levelSlice = (startIndex, count)`). Each thread advances one
@@ -203,6 +779,10 @@ kernel void springBoneReferenceStep(
     device float4x4* jointWorldMatrices [[buffer(12)]],
     constant uint2& levelSlice [[buffer(13)]],
     device float3* outTailSnapshot [[buffer(14)]],
+    constant ReferenceEnhancedParams& enhancedParams [[buffer(15)]],
+    constant ReferenceSyntheticCollider* syntheticColliders [[buffer(16)]],
+    constant SpringBoneCollisionAux* collisionAux [[buffer(17)]],
+    device float3* preChordWorldPos [[buffer(18)]],
     uint tid [[thread_position_in_grid]]
 ) {
     if (tid >= levelSlice.y) return;
@@ -226,6 +806,7 @@ kernel void springBoneReferenceStep(
             float3 prevRootPos = bonePosCurr[chain.boneStart];
             bonePosPrev[chain.boneStart] = prevRootPos;
             bonePosCurr[chain.boneStart] = rootPos;
+            preChordWorldPos[chain.boneStart] = rootPos;
             jointWorldMatrices[chain.boneStart] = rootWorld;
             outRotations[chain.boneStart] = rootJoint.initialLocalRotation;
             outTailSnapshot[chain.boneStart] = refPrevTail[chain.boneStart];
@@ -235,6 +816,9 @@ kernel void springBoneReferenceStep(
         }
         return;
     }
+
+    bool enhancedEnabled = (enhancedParams.enabled != 0u);
+    bool chainSyntheticEnabled = enhancedEnabled && ((chain.enhancedFlags & kRefChainSyntheticEnabled) != 0u);
 
     for (uint j = 0u; j + 1u < chain.boneCount; ++j) {
         uint headIdx = chain.boneStart + j;
@@ -254,6 +838,7 @@ kernel void springBoneReferenceStep(
             float3 prevHeadPos = bonePosCurr[headIdx];
             bonePosPrev[headIdx] = prevHeadPos;
             bonePosCurr[headIdx] = headWorldPos;
+            preChordWorldPos[headIdx] = headWorldPos;
             outTailSnapshot[headIdx] = refPrevTail[headIdx];
             outTailSnapshot[params.numBones + headIdx] = refCurrTail[headIdx];
             outTailSnapshot[2u * params.numBones + headIdx] = prevHeadPos;
@@ -292,7 +877,7 @@ kernel void springBoneReferenceStep(
             traceTails[joint.traceTailOffset] = nextTail;
         }
 
-        // 3. Per-collider push + length projection after each colliding collider.
+        // 3. Per-collider push + length projection after each colliding authored collider.
         for (uint ci = 0u; ci < chain.colliderCount; ++ci) {
             uint colIdx = chainColliderIndices[chain.colliderStart + ci];
             ReferenceCollider col = colliders[colIdx];
@@ -308,19 +893,147 @@ kernel void springBoneReferenceStep(
             }
         }
 
-        // 4. Persist center-space tail state, per-frame readback snapshot, and world-space positions.
-        float3 newCurrTailCenter = (chain.worldToCenter * float4(nextTail, 1.0f)).xyz;
         float3 prevTailWorld = bonePosCurr[tailIdx];
-        refPrevTail[tailIdx] = currTailCenter;
+        float3 tailAfterAuthored = nextTail;
+        bool enhancedTriggered = false;
+
+        // 4. VMK Enhanced Collision Protection (strictly after authored colliders).
+        //    When no enhanced collider or segment guard fires, `nextTail` and
+        //    center-space velocity history remain bit-identical to standard reference.
+        if (enhancedEnabled) {
+            bool hasPrevCols = (enhancedParams.hasPrevColliders != 0u);
+            float3 prevForSweep = hasPrevCols
+                ? prevTailWorld
+                : (chain.centerToWorld * float4(currTailCenter, 1.0f)).xyz;
+            SpringBoneCollisionAux aux = collisionAux[tailIdx];
+            float syntheticHitRadius = max(joint.hitRadius, aux.syntheticRadius);
+            bool hasSegmentContact = (aux.flags & kRefAuxSegmentContact) != 0u;
+
+            if (chainSyntheticEnabled && enhancedParams.numSyntheticColliders > 0u) {
+                for (uint si = 0u; si < enhancedParams.numSyntheticColliders; ++si) {
+                    ReferenceSyntheticCollider col = syntheticColliders[si];
+                    bool didHit = false;
+                    if (col.shapeType <= 1u) {
+                        didHit = refResolveSyntheticSphere(
+                            nextTail, prevForSweep, headWorldPos, boneLength,
+                            worldSpaceBoneAxis, joint.angleLimit, syntheticHitRadius,
+                            col, hasPrevCols, true);
+                    } else {
+                        didHit = refResolveSyntheticCapsule(
+                            nextTail, prevForSweep, headWorldPos, boneLength,
+                            worldSpaceBoneAxis, joint.angleLimit, syntheticHitRadius,
+                            col, hasPrevCols, true);
+                    }
+                    if (didHit) {
+                        enhancedTriggered = true;
+                    }
+                }
+
+                // Local discrete refinement when multiple overlapping synthetic colliders touch the same bone.
+                if (enhancedTriggered && enhancedParams.numSyntheticColliders > 1u) {
+                    for (uint refine = 0u; refine < 2u; ++refine) {
+                        bool anyAdjusted = false;
+                        for (uint si = 0u; si < enhancedParams.numSyntheticColliders; ++si) {
+                            ReferenceSyntheticCollider col = syntheticColliders[si];
+                            bool didHit = false;
+                            if (col.shapeType <= 1u) {
+                                didHit = refResolveSyntheticSphere(
+                                    nextTail, prevForSweep, headWorldPos, boneLength,
+                                    worldSpaceBoneAxis, joint.angleLimit, syntheticHitRadius,
+                                    col, hasPrevCols, false);
+                            } else {
+                                didHit = refResolveSyntheticCapsule(
+                                    nextTail, prevForSweep, headWorldPos, boneLength,
+                                    worldSpaceBoneAxis, joint.angleLimit, syntheticHitRadius,
+                                    col, hasPrevCols, false);
+                            }
+                            if (didHit) anyAdjusted = true;
+                        }
+                        if (!anyAdjusted) break;
+                    }
+                }
+            }
+
+            // Garment spring-segment span protection (length-preserving tangent cone).
+            if (hasSegmentContact) {
+                bool segAdjusted = false;
+                for (uint ci = 0u; ci < chain.colliderCount; ++ci) {
+                    uint colIdx = chainColliderIndices[chain.colliderStart + ci];
+                    ReferenceCollider col = colliders[colIdx];
+                    if (col.shapeType == 0u) {
+                        if (refResolveSegmentSpanLengthPreserving(
+                            nextTail, headWorldPos, boneLength, worldSpaceBoneAxis, joint.angleLimit,
+                            col.p0, col.p0, col.radius + joint.hitRadius, 1.0f)) {
+                            segAdjusted = true;
+                        }
+                    } else if (col.shapeType == 2u) {
+                        if (refResolveSegmentSpanLengthPreserving(
+                            nextTail, headWorldPos, boneLength, worldSpaceBoneAxis, joint.angleLimit,
+                            col.p0, col.p1, col.radius + joint.hitRadius, 1.0f)) {
+                            segAdjusted = true;
+                        }
+                    }
+                }
+                if (chainSyntheticEnabled) {
+                    for (uint si = 0u; si < enhancedParams.numSyntheticColliders; ++si) {
+                        ReferenceSyntheticCollider col = syntheticColliders[si];
+                        if (col.shapeType == 0u) {
+                            if (refResolveSegmentSpanLengthPreserving(
+                                nextTail, headWorldPos, boneLength, worldSpaceBoneAxis, joint.angleLimit,
+                                col.p0, col.p0, col.radius + syntheticHitRadius, col.responseScale)) {
+                                segAdjusted = true;
+                            }
+                        } else if (col.shapeType == 2u) {
+                            if (refResolveSegmentSpanLengthPreserving(
+                                nextTail, headWorldPos, boneLength, worldSpaceBoneAxis, joint.angleLimit,
+                                col.p0, col.p1, col.radius + syntheticHitRadius, col.responseScale)) {
+                                segAdjusted = true;
+                            }
+                        }
+                    }
+                }
+                if (segAdjusted) {
+                    enhancedTriggered = true;
+                    if (chainSyntheticEnabled) {
+                        for (uint si = 0u; si < enhancedParams.numSyntheticColliders; ++si) {
+                            ReferenceSyntheticCollider col = syntheticColliders[si];
+                            if (col.shapeType <= 1u) {
+                                refResolveSyntheticSphere(
+                                    nextTail, prevForSweep, headWorldPos, boneLength,
+                                    worldSpaceBoneAxis, joint.angleLimit, syntheticHitRadius,
+                                    col, hasPrevCols, false);
+                            } else {
+                                refResolveSyntheticCapsule(
+                                    nextTail, prevForSweep, headWorldPos, boneLength,
+                                    worldSpaceBoneAxis, joint.angleLimit, syntheticHitRadius,
+                                    col, hasPrevCols, false);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 5. Persist center-space tail state (with gated contact velocity correction),
+        //    per-frame readback snapshot, and world-space positions.
+        float3 newCurrTailCenter = (chain.worldToCenter * float4(nextTail, 1.0f)).xyz;
+        float3 newPrevTailCenter = currTailCenter;
+        if (enhancedTriggered && length(nextTail - tailAfterAuthored) > 1e-7f) {
+            float3 tailAfterAuthoredCenter = (chain.worldToCenter * float4(tailAfterAuthored, 1.0f)).xyz;
+            refApplyCenterVelocityCorrection(newPrevTailCenter, newCurrTailCenter, tailAfterAuthoredCenter);
+        }
+
+        refPrevTail[tailIdx] = newPrevTailCenter;
         refCurrTail[tailIdx] = newCurrTailCenter;
         bonePosPrev[tailIdx] = prevTailWorld;
         bonePosCurr[tailIdx] = nextTail;
-        outTailSnapshot[tailIdx] = currTailCenter;
+        preChordWorldPos[tailIdx] = nextTail;
+        outTailSnapshot[tailIdx] = newPrevTailCenter;
         outTailSnapshot[params.numBones + tailIdx] = newCurrTailCenter;
         outTailSnapshot[2u * params.numBones + tailIdx] = prevTailWorld;
         outTailSnapshot[3u * params.numBones + tailIdx] = nextTail;
 
-        // 5. Compute exact head rotation (no deadzone) and propagate parentWorldMatrix.
+        // 6. Compute exact head rotation (no deadzone) and propagate parentWorldMatrix.
         float4x4 worldSpaceInitialMatrixInv = refInverseAffine(worldSpaceInitialMatrix);
         float3 localNextTail = (worldSpaceInitialMatrixInv * float4(nextTail, 1.0f)).xyz;
         float localLen = length(localNextTail);
@@ -342,4 +1055,168 @@ kernel void springBoneReferenceStep(
     uint lastIdx = chain.boneStart + chain.boneCount - 1u;
     jointWorldMatrices[lastIdx] = parentWorldMatrix * joints[lastIdx].initialLocalMatrix;
     outRotations[lastIdx] = joints[lastIdx].initialLocalRotation;
+}
+
+// MARK: - Pass 2: Race-Free Skirt Ring-Span Chord Resolution
+
+// Dispatched after Pass 1 only when enhanced collision is active and at least one
+// chain in `levelSlice` participates in a cloth ring sheet (`SpringBoneSkirtRingDetector`).
+// Reads immutable post-Pass-1 world positions from `preChordWorldPos` so neighbor
+// lookups never race across SIMD groups, then projects any chord-displaced joint
+// length-preservingly back onto its bone sphere and updates rotations/state.
+kernel void springBoneReferenceRingChords(
+    device float3* bonePosPrev [[buffer(0)]],
+    device float3* bonePosCurr [[buffer(1)]],
+    device float3* refPrevTail [[buffer(2)]],
+    device float3* refCurrTail [[buffer(3)]],
+    device float4* outRotations [[buffer(4)]],
+    constant ReferenceStepParams& params [[buffer(5)]],
+    constant ReferenceChainDesc* chains [[buffer(6)]],
+    constant ReferenceJointDesc* joints [[buffer(7)]],
+    device float4x4* jointWorldMatrices [[buffer(12)]],
+    constant uint2& levelSlice [[buffer(13)]],
+    device float3* outTailSnapshot [[buffer(14)]],
+    constant ReferenceEnhancedParams& enhancedParams [[buffer(15)]],
+    constant ReferenceSyntheticCollider* syntheticColliders [[buffer(16)]],
+    constant SpringBoneCollisionAux* collisionAux [[buffer(17)]],
+    device const float3* preChordWorldPos [[buffer(18)]],
+    uint tid [[thread_position_in_grid]]
+) {
+    if (tid >= levelSlice.y) return;
+    uint chainIdx = levelSlice.x + tid;
+    if (chainIdx >= params.numChains) return;
+    if (params.deltaTime <= 0.0f || enhancedParams.enabled == 0u || enhancedParams.numSyntheticColliders == 0u) return;
+
+    ReferenceChainDesc chain = chains[chainIdx];
+    if (chain.boneCount < 2u) return;
+    if ((chain.enhancedFlags & kRefChainSyntheticEnabled) == 0u) return;
+    if ((chain.enhancedFlags & kRefChainHasRingNeighbors) == 0u) return;
+
+    float4x4 parentWorldMatrix = (chain.parentDepBoneIndex != 0xFFFFFFFFu)
+        ? (jointWorldMatrices[chain.parentDepBoneIndex] * chain.parentDepRelativePrefix)
+        : chain.rootParentWorld;
+
+    bool chainModified = false;
+
+    for (uint j = 0u; j + 1u < chain.boneCount; ++j) {
+        uint headIdx = chain.boneStart + j;
+        uint tailIdx = headIdx + 1u;
+        ReferenceJointDesc joint = joints[headIdx];
+        SpringBoneCollisionAux aux = collisionAux[tailIdx];
+
+        bool hasLeft = (aux.ringLeft < params.numBones);
+        bool hasRight = (aux.ringRight < params.numBones);
+
+        if (!chainModified && !hasLeft && !hasRight) {
+            parentWorldMatrix = jointWorldMatrices[headIdx] * joint.childRelativePrefix;
+            continue;
+        }
+
+        float3 headT = (j == 0u) ? chain.rootLiveTranslation : joint.initialTranslation;
+        float3 headS = (j == 0u) ? chain.rootLiveScale : joint.initialScale;
+        float4x4 localInit = (j == 0u)
+            ? refComposeTRS(headT, joint.initialLocalRotation, headS)
+            : joint.initialLocalMatrix;
+        float4x4 worldSpaceInitialMatrix = parentWorldMatrix * localInit;
+        float3 headWorldPos = worldSpaceInitialMatrix[3].xyz;
+
+        float3 restChildWorldPos = (worldSpaceInitialMatrix * float4(joint.initialLocalChildPos, 1.0f)).xyz;
+        float boneLength = length(restChildWorldPos - headWorldPos);
+
+        float3 rawAxis = (worldSpaceInitialMatrix * float4(joint.boneAxis, 0.0f)).xyz;
+        float rawAxisLen = length(rawAxis);
+        float3 worldSpaceBoneAxis = (rawAxisLen > 1e-7f)
+            ? (rawAxis / rawAxisLen)
+            : float3(0.0f, -1.0f, 0.0f);
+
+        float3 baseTail = preChordWorldPos[tailIdx];
+        float3 nextTail = chainModified
+            ? refProjectTail(baseTail, headWorldPos, boneLength, worldSpaceBoneAxis, joint.angleLimit)
+            : baseTail;
+
+        float syntheticHitRadius = max(joint.hitRadius, aux.syntheticRadius);
+        bool segmentAdjusted = chainModified;
+
+        if (hasLeft || hasRight) {
+            float3 leftPos = hasLeft ? preChordWorldPos[aux.ringLeft] : float3(0.0f);
+            float3 rightPos = hasRight ? preChordWorldPos[aux.ringRight] : float3(0.0f);
+            float3 prevWorld = bonePosPrev[tailIdx];
+            float3 pushedTail = nextTail;
+            bool chordHit = false;
+
+            for (uint si = 0u; si < enhancedParams.numSyntheticColliders; ++si) {
+                ReferenceSyntheticCollider col = syntheticColliders[si];
+                if (col.shapeType != 2u) continue;
+                if (hasLeft && refResolveRingChordAgainstCapsule(pushedTail, prevWorld, leftPos, col, syntheticHitRadius)) {
+                    chordHit = true;
+                }
+                if (hasRight && refResolveRingChordAgainstCapsule(pushedTail, prevWorld, rightPos, col, syntheticHitRadius)) {
+                    chordHit = true;
+                }
+            }
+
+            if (chordHit) {
+                nextTail = refProjectTail(pushedTail, headWorldPos, boneLength, worldSpaceBoneAxis, joint.angleLimit);
+                segmentAdjusted = true;
+            }
+        }
+
+        if (!segmentAdjusted) {
+            parentWorldMatrix = jointWorldMatrices[headIdx] * joint.childRelativePrefix;
+            continue;
+        }
+
+        // Preserve endpoint clearance against synthetic colliders after chord displacement.
+        float3 prevWorld = bonePosPrev[tailIdx];
+        for (uint si = 0u; si < enhancedParams.numSyntheticColliders; ++si) {
+            ReferenceSyntheticCollider col = syntheticColliders[si];
+            if (col.shapeType <= 1u) {
+                refResolveSyntheticSphere(
+                    nextTail, prevWorld, headWorldPos, boneLength,
+                    worldSpaceBoneAxis, joint.angleLimit, syntheticHitRadius,
+                    col, false, false);
+            } else {
+                refResolveSyntheticCapsule(
+                    nextTail, prevWorld, headWorldPos, boneLength,
+                    worldSpaceBoneAxis, joint.angleLimit, syntheticHitRadius,
+                    col, false, false);
+            }
+        }
+
+        chainModified = true;
+
+        float3 newCurrTailCenter = (chain.worldToCenter * float4(nextTail, 1.0f)).xyz;
+        float3 updatedPrevTailCenter = refPrevTail[tailIdx];
+        if (length(nextTail - baseTail) > 1e-7f) {
+            float3 baseTailCenter = (chain.worldToCenter * float4(baseTail, 1.0f)).xyz;
+            refApplyCenterVelocityCorrection(updatedPrevTailCenter, newCurrTailCenter, baseTailCenter);
+        }
+
+        refPrevTail[tailIdx] = updatedPrevTailCenter;
+        refCurrTail[tailIdx] = newCurrTailCenter;
+        bonePosCurr[tailIdx] = nextTail;
+        outTailSnapshot[tailIdx] = updatedPrevTailCenter;
+        outTailSnapshot[params.numBones + tailIdx] = newCurrTailCenter;
+        outTailSnapshot[3u * params.numBones + tailIdx] = nextTail;
+
+        float4x4 worldSpaceInitialMatrixInv = refInverseAffine(worldSpaceInitialMatrix);
+        float3 localNextTail = (worldSpaceInitialMatrixInv * float4(nextTail, 1.0f)).xyz;
+        float localLen = length(localNextTail);
+        float4 newRot = joint.initialLocalRotation;
+        if (localLen > 1e-7f) {
+            float4 swing = refQuatFromTo(joint.boneAxis, localNextTail / localLen);
+            newRot = normalize(refQuatMul(joint.initialLocalRotation, swing));
+        }
+        outRotations[headIdx] = newRot;
+
+        float4x4 headLocalMatrix = refComposeTRS(headT, newRot, headS);
+        float4x4 headWorldMatrix = parentWorldMatrix * headLocalMatrix;
+        jointWorldMatrices[headIdx] = headWorldMatrix;
+        parentWorldMatrix = headWorldMatrix * joint.childRelativePrefix;
+    }
+
+    if (chainModified) {
+        uint lastIdx = chain.boneStart + chain.boneCount - 1u;
+        jointWorldMatrices[lastIdx] = parentWorldMatrix * joints[lastIdx].initialLocalMatrix;
+    }
 }

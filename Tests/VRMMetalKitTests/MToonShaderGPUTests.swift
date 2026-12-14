@@ -254,6 +254,7 @@ final class MToonShaderGPUTests: XCTestCase {
         "springBoneDistance",
         "springBoneKinematic",
         "springBonePredict",
+        "springBoneReferenceRingChords",
         "springBoneReferenceStep",
         // SpriteShader.metal
         "sprite_fragment",

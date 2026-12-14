@@ -54,6 +54,7 @@ public final class SpringBoneBuffers: @unchecked Sendable {
     var parentPosCurr: MTLBuffer?
     var boneParams: MTLBuffer?
     var collisionAux: MTLBuffer?
+    internal private(set) var collisionAuxRevision: UInt64 = 0
     var restLengths: MTLBuffer?
     var bindDirections: MTLBuffer?  // Bind pose directions for stiffness spring force
     var sphereColliders: MTLBuffer?
@@ -159,6 +160,7 @@ public final class SpringBoneBuffers: @unchecked Sendable {
             let defaultAux = SpringBoneCollisionAux()
             for i in 0..<numBones { ptr[i] = defaultAux }
         }
+        collisionAuxRevision &+= 1
         restLengths = device.makeBuffer(length: restLengthSize, options: [.storageModeShared])
         restLengths?.label = "SpringBone RestLengths"
         bindDirectionsStride = bonePosSize > 0 ? Self.alignedStride(bonePosSize) : 0
@@ -220,6 +222,7 @@ public final class SpringBoneBuffers: @unchecked Sendable {
             from: aux,
             byteCount: MemoryLayout<SpringBoneCollisionAux>.stride * numBones
         )
+        collisionAuxRevision &+= 1
         return true
     }
 

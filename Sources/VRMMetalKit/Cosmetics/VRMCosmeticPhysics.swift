@@ -209,7 +209,7 @@ internal struct ComposedSpringBoneLayout {
             // Host had no base springBone; synthesize host-only colliders once and cache.
             if let existing = model.cachedHostSyntheticColliders {
                 cachedSynthetic = existing
-            } else if model.humanoid != nil && totalAuthoredGroups < 30 {
+            } else if model.springBoneColliderAugmentationRequested && model.humanoid != nil && totalAuthoredGroups < 30 {
                 var synth = SpringBoneColliderAugmentor.synthesize(model: model)
                 let prefixCount = synth.count
                 let meshFitted = SpringBoneMeshFit.computeAll(model: model)

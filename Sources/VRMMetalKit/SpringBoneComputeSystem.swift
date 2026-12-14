@@ -63,6 +63,7 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
     private var collideCapsulesPipeline: MTLComputePipelineState?
     private var collidePlanesPipeline: MTLComputePipelineState?
     var referenceStepPipeline: MTLComputePipelineState?
+    var referenceRingChordsPipeline: MTLComputePipelineState?
 
     /// Selects between VRMMetalKit's default GPU XPBD solver (`.pbd`) and the
     /// explicit `VRMC_springBone` 1.0 reference Verlet path (`.vrm1Reference`).
@@ -72,6 +73,25 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
     /// Integration mode that last ran on this compute system; used inside
     /// `updateCore` to detect mode switches and transition solver state cleanly.
     var lastExecutedIntegrationMode: VRMSpringBoneIntegrationMode = .pbd
+    /// Selects the collision-protection policy independently of `integrationMode`.
+    /// Changes take effect cleanly on the next simulation, populate, or warmup step.
+    var collisionPolicy: VRMSpringBoneCollisionPolicy = .automatic
+    /// Concrete collision policy (`.standard` or `.enhanced`) active for the
+    /// current `integrationMode`.
+    var effectiveCollisionPolicy: VRMSpringBoneCollisionPolicy {
+        collisionPolicy.resolved(for: integrationMode)
+    }
+    /// Concrete collision policy that last ran on this compute system.
+    var lastExecutedCollisionPolicy: VRMSpringBoneCollisionPolicy = .enhanced
+    /// Tracks whether the one-time diagnostic warning for `.enhanced` on a model
+    /// loaded with `augmentSpringBoneColliders: false` has fired for the active load.
+    internal private(set) var warnedAugmentationOptOut: Bool = false
+    internal private(set) var augmentationOptOutWarningCount: Int = 0
+    /// Immutable zero-feature `SpringBoneCollisionAux` buffer bound at index 20
+    /// when `effectiveCollisionPolicy == .standard` so PBD skips skirt ring chords,
+    /// synthetic radius inflation, and segment-span contacts without mutating
+    /// `buffers.collisionAux` or racing in-flight frames.
+    private var standardCollisionAuxBuffer: MTLBuffer?
     /// When `true` in `.vrm1Reference` mode, records pre-collider and per-collider
     /// length-projected tail positions for each segment into `latestReferenceStepTrace`.
     var captureReferenceTrace: Bool = false
@@ -219,6 +239,7 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
         let radius: Float
         let groupMask: UInt32
         let inside: Bool
+        let isSynthetic: Bool
     }
     private struct CachedCapsuleEntry {
         let node: VRMNode
@@ -227,6 +248,7 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
         let radius: Float
         let groupMask: UInt32
         let inside: Bool
+        let isSynthetic: Bool
     }
     private struct CachedPlaneEntry {
         let node: VRMNode
@@ -350,6 +372,7 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
     /// Previous-frame global params for wake-on-force-change detection.
     private var previousGlobalParamsForSleep: SpringBoneGlobalParams?
     private var previousQualityForSleep: VRMConstants.SpringBoneQuality?
+    private var previousCollisionPolicyForSleep: VRMSpringBoneCollisionPolicy?
     /// Previous-frame foreign (cross-avatar) collider set AS APPLIED (clamped to
     /// the reserved tail budget), for wake-on-foreign detection (F1). A moving or
     /// newly-appeared partner body wakes settled chains that the own-motion
@@ -526,8 +549,9 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
             let hasCollide = lib.makeFunction(name: "springBoneCollideSpheres") != nil
             let hasCopyParents = lib.makeFunction(name: "springBoneCopyParentPositions") != nil
             let hasReferenceStep = lib.makeFunction(name: "springBoneReferenceStep") != nil
+            let hasReferenceRingChords = lib.makeFunction(name: "springBoneReferenceRingChords") != nil
 
-            if hasKinematic && hasPredict && hasDistance && hasCollide && hasCopyParents && hasReferenceStep {
+            if hasKinematic && hasPredict && hasDistance && hasCollide && hasCopyParents && hasReferenceStep && hasReferenceRingChords {
                 vrmLog("[SpringBone] ✅ Loaded from default library")
             } else {
                 library = nil  // Missing functions, try .metallib
@@ -558,7 +582,8 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
               let collideCapsulesFunction = library.makeFunction(name: "springBoneCollideCapsules"),
               let collidePlanesFunction = library.makeFunction(name: "springBoneCollidePlanes"),
               let centerDeltaFunction = library.makeFunction(name: "springBoneApplyCenterDelta"),
-              let referenceStepFunction = library.makeFunction(name: "springBoneReferenceStep") else {
+              let referenceStepFunction = library.makeFunction(name: "springBoneReferenceStep"),
+              let referenceRingChordsFunction = library.makeFunction(name: "springBoneReferenceRingChords") else {
             vrmLog("[SpringBone] ❌ Failed to find shader functions in library")
             throw SpringBoneError.failedToLoadShaders
         }
@@ -579,6 +604,7 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
         collidePlanesPipeline = try makePipeline(collidePlanesFunction)
         centerDeltaPipeline = try makePipeline(centerDeltaFunction)
         referenceStepPipeline = try makePipeline(referenceStepFunction)
+        referenceRingChordsPipeline = try makePipeline(referenceRingChordsFunction)
         #else
         kinematicPipeline = try (try? VRMPipelineCache.shared.getComputePipelineState(device: device, functionName: "springBoneKinematic"))
             ?? device.makeComputePipelineState(function: kinematicFunction)
@@ -598,6 +624,8 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
             ?? device.makeComputePipelineState(function: centerDeltaFunction)
         referenceStepPipeline = try (try? VRMPipelineCache.shared.getComputePipelineState(device: device, functionName: "springBoneReferenceStep"))
             ?? device.makeComputePipelineState(function: referenceStepFunction)
+        referenceRingChordsPipeline = try (try? VRMPipelineCache.shared.getComputePipelineState(device: device, functionName: "springBoneReferenceRingChords"))
+            ?? device.makeComputePipelineState(function: referenceRingChordsFunction)
         #endif
 
         // Global params: one 256-byte-aligned slot per substep per in-flight frame.
@@ -743,6 +771,43 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
         return Array(colliders.prefix(budget))
     }
 
+    /// Logs a one-time diagnostic warning when `.enhanced` collision policy is
+    /// active on a model explicitly loaded with `augmentSpringBoneColliders: false`.
+    /// The load-time opt-out is preserved (no synthetic colliders are generated on demand).
+    func warnIfAugmentationOptedOut(model: VRMModel) {
+        guard effectiveCollisionPolicy == .enhanced,
+              !model.springBoneColliderAugmentationRequested,
+              (activeLayout?.syntheticColliders.isEmpty ?? true),
+              !warnedAugmentationOptOut else {
+            return
+        }
+        warnedAugmentationOptOut = true
+        augmentationOptOutWarningCount += 1
+        vrmLogPhysics(
+            "⚠️ [SpringBone] Effective collision policy is .enhanced, but the model was loaded " +
+            "with augmentSpringBoneColliders: false; synthetic body colliders remain disabled."
+        )
+    }
+
+    func ensureStandardCollisionAuxBuffer(numBones: Int) -> MTLBuffer? {
+        let count = max(1, numBones)
+        let requiredBytes = MemoryLayout<SpringBoneCollisionAux>.stride * count
+        if let existing = standardCollisionAuxBuffer, existing.length >= requiredBytes {
+            return existing
+        }
+        guard let buffer = device.makeBuffer(length: requiredBytes, options: [.storageModeShared]) else {
+            return nil
+        }
+        buffer.label = "SpringBone StandardCollisionAux"
+        let ptr = buffer.contents().bindMemory(to: SpringBoneCollisionAux.self, capacity: count)
+        let defaultAux = SpringBoneCollisionAux()
+        for i in 0..<count {
+            ptr[i] = defaultAux
+        }
+        standardCollisionAuxBuffer = buffer
+        return buffer
+    }
+
     /// Run spring-bone simulation. If `commandBuffer` is non-nil, all substep compute
     /// passes are encoded into it (no internal `makeCommandBuffer`/`commit`) — caller
     /// owns the buffer's lifecycle. If `nil`, the legacy path is used (one fresh
@@ -834,6 +899,9 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
             )
             return
         }
+
+        lastExecutedCollisionPolicy = effectiveCollisionPolicy
+        warnIfAugmentationOptedOut(model: model)
 
         // #283: On the self-committed path the previous update()'s per-substep
         // command buffers read `animatedRootPositionsBuffer` and
@@ -967,7 +1035,9 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
                             globalParams: globalParams,
                             foreign: clampedForeign,
                             external: clampedExternal)
-            synchronizeRingSleepInputs()
+            if effectiveCollisionPolicy == .enhanced {
+                synchronizeRingSleepInputs()
+            }
             sleepGate.apply(velocities: wakeVelocitiesScratch,
                             wakeMask: wakeMaskScratch,
                             ranges: chainRanges,
@@ -1286,7 +1356,11 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
         computeEncoder.setBuffer(buffers.restLengths, offset: 0, index: 4)
         computeEncoder.setBuffer(buffers.parentPosPrev, offset: 0, index: 18)
         computeEncoder.setBuffer(buffers.parentPosCurr, offset: 0, index: 19)
-        if let collisionAux = buffers.collisionAux {
+        let useEnhancedCollision = effectiveCollisionPolicy == .enhanced
+        let activeCollisionAux = useEnhancedCollision
+            ? buffers.collisionAux
+            : ensureStandardCollisionAuxBuffer(numBones: numBones)
+        if let collisionAux = activeCollisionAux {
             computeEncoder.setBuffer(collisionAux, offset: 0, index: 20)
         }
 
@@ -1411,23 +1485,27 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
         // Collision resolution (step 3: push tips out of colliders)
         // VRM spec: collision runs AFTER distance constraint and is the FINAL step
         // This prevents distance constraint from pulling hair back into colliders
+        let activeSweptMask: UInt32 = useEnhancedCollision ? sweptColliderGroupMask : 0
+        let activeSegmentContacts = useEnhancedCollision && hasSegmentContacts
+        let activeRingNeighbors = useEnhancedCollision && hasRingNeighbors
+
         if globalParams.numSpheres > 0 {
-            if hasSegmentContacts { copyParentPositions() }
+            if activeSegmentContacts { copyParentPositions() }
             computeEncoder.setComputePipelineState(collideSpheresPipeline)
             // Scope swept (continuous) collision to the synthetic group (#313).
-            var sweptGroup = sweptColliderGroupMask
+            var sweptGroup = activeSweptMask
             computeEncoder.setBytes(&sweptGroup, length: MemoryLayout<UInt32>.size, index: 15)
             dispatchBones()
         }
 
         if globalParams.numCapsules > 0 {
-            if hasRingNeighbors || hasSegmentContacts {
+            if activeRingNeighbors || activeSegmentContacts {
                 // Ring chords and spring segments share the same immutable post-sphere snapshot.
                 copyParentPositions()
             }
             computeEncoder.setComputePipelineState(collideCapsulesPipeline)
             // Scope swept (continuous) collision to the synthetic group (#313).
-            var sweptGroupCaps = sweptColliderGroupMask
+            var sweptGroupCaps = activeSweptMask
             computeEncoder.setBytes(&sweptGroupCaps, length: MemoryLayout<UInt32>.size, index: 15)
             dispatchBones()
         }
@@ -1589,6 +1667,9 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
             globalWake = true
         }
         if let prevQuality = previousQualityForSleep, prevQuality != quality {
+            globalWake = true
+        }
+        if let prevPolicy = previousCollisionPolicyForSleep, prevPolicy != effectiveCollisionPolicy {
             globalWake = true
         }
         if let prev = previousGlobalParamsForSleep {
@@ -1849,6 +1930,7 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
                        moved: motion.planes, refreshAll: refreshColliders)
         previousGlobalParamsForSleep = globalParams
         previousQualityForSleep = quality
+        previousCollisionPolicyForSleep = effectiveCollisionPolicy
         // Foreign/external anchors follow the collider rule. The stored sets
         // are the CLAMPED ones (what `writeForeignTail` applied this frame), so
         // over-budget colliders that were never written can't trigger a wake.
@@ -2370,6 +2452,8 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
             previousForeignForSleep = snapshot.previousForeignForSleep
             previousExternalForSleep = snapshot.previousExternalForSleep
         } else {
+            warnedAugmentationOptOut = false
+            previousCollisionPolicyForSleep = nil
             pendingForeignSnapshot = ForeignColliderSnapshot()
             pendingExternalColliders = ForeignColliderSnapshot()
             previousForeignForSleep = ForeignColliderSnapshot()
@@ -2470,6 +2554,7 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
         allocateSleepBuffers(numBones: boneIndex, chainCount: chainRanges.count)
 
         // Build world-space colliders (authored host + attachment, then cached host synthetic).
+        let allowSyntheticColliders = effectiveCollisionPolicy == .enhanced
         func appendCollider(_ collider: ComposedCollider) {
             let wm = collider.node.worldMatrix
             let worldRotation = simd_float3x3(
@@ -2478,19 +2563,20 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
                 SIMD3<Float>(wm[2][0], wm[2][1], wm[2][2])
             )
             let worldPos = collider.node.worldPosition
+            let groupMask: UInt32 = (collider.isSynthetic && !allowSyntheticColliders) ? 0 : collider.groupMask
 
             switch collider.shape {
             case .sphere(let offset, let radius):
                 sphereColliders.append(SphereCollider(
                     center: worldPos + worldRotation * offset,
                     radius: radius,
-                    groupMask: collider.groupMask
+                    groupMask: groupMask
                 ))
             case .insideSphere(let offset, let radius):
                 sphereColliders.append(SphereCollider(
                     center: worldPos + worldRotation * offset,
                     radius: radius,
-                    groupMask: collider.groupMask,
+                    groupMask: groupMask,
                     inside: true
                 ))
             case .capsule(let offset, let radius, let tail):
@@ -2498,14 +2584,14 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
                     p0: worldPos + worldRotation * offset,
                     p1: worldPos + worldRotation * tail,
                     radius: radius,
-                    groupMask: collider.groupMask
+                    groupMask: groupMask
                 ))
             case .insideCapsule(let offset, let radius, let tail):
                 capsuleColliders.append(CapsuleCollider(
                     p0: worldPos + worldRotation * offset,
                     p1: worldPos + worldRotation * tail,
                     radius: radius,
-                    groupMask: collider.groupMask,
+                    groupMask: groupMask,
                     inside: true
                 ))
             case .plane(let offset, let normal):
@@ -2514,7 +2600,7 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
                 planeColliders.append(PlaneCollider(
                     point: worldPos + worldRotation * offset,
                     normal: normalizedNormal,
-                    groupMask: collider.groupMask
+                    groupMask: groupMask
                 ))
             }
         }
@@ -2549,6 +2635,9 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
             for i in 0..<hostBones { combinedAux[i].flags |= SpringBoneCollisionAux.segmentContact }
         }
         let auxUploaded = buffers.updateCollisionAux(combinedAux)
+        if effectiveCollisionPolicy == .standard {
+            _ = ensureStandardCollisionAuxBuffer(numBones: boneIndex)
+        }
         hasSegmentContacts = auxUploaded && useSegments
         hasRingNeighbors = auxUploaded && ringDetection.hasRingNeighbors
         ringChainComponents = hasRingNeighbors ? ringDetection.ringChainComponents : []
@@ -2769,6 +2858,7 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
         rebuildTargetCaptureCaches(model: model, layout: layout)
 
         lastExecutedIntegrationMode = integrationMode
+        lastExecutedCollisionPolicy = effectiveCollisionPolicy
         if integrationMode == .vrm1Reference {
             prepareReferenceStateForPopulate(
                 model: model,
@@ -2792,6 +2882,7 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
            !newChainIndices.isEmpty,
            let globalParams = model.springBoneGlobalParams,
            let sleepBuf = chainSleepBuffer {
+            warnIfAugmentationOptedOut(model: model)
             currentFrameBufferSlot = 0
             let newChainSet = Set(newChainIndices)
             let sleepPtr = sleepBuf.contents().bindMemory(to: UInt32.self, capacity: chainRanges.count)
@@ -3646,16 +3737,16 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
             switch collider.shape {
             case .sphere(let offset, let radius):
                 cachedSphereColliders.append(CachedSphereEntry(
-                    node: collider.node, offset: offset, radius: radius, groupMask: collider.groupMask, inside: false))
+                    node: collider.node, offset: offset, radius: radius, groupMask: collider.groupMask, inside: false, isSynthetic: collider.isSynthetic))
             case .insideSphere(let offset, let radius):
                 cachedSphereColliders.append(CachedSphereEntry(
-                    node: collider.node, offset: offset, radius: radius, groupMask: collider.groupMask, inside: true))
+                    node: collider.node, offset: offset, radius: radius, groupMask: collider.groupMask, inside: true, isSynthetic: collider.isSynthetic))
             case .capsule(let offset, let radius, let tail):
                 cachedCapsuleColliders.append(CachedCapsuleEntry(
-                    node: collider.node, offset: offset, tail: tail, radius: radius, groupMask: collider.groupMask, inside: false))
+                    node: collider.node, offset: offset, tail: tail, radius: radius, groupMask: collider.groupMask, inside: false, isSynthetic: collider.isSynthetic))
             case .insideCapsule(let offset, let radius, let tail):
                 cachedCapsuleColliders.append(CachedCapsuleEntry(
-                    node: collider.node, offset: offset, tail: tail, radius: radius, groupMask: collider.groupMask, inside: true))
+                    node: collider.node, offset: offset, tail: tail, radius: radius, groupMask: collider.groupMask, inside: true, isSynthetic: collider.isSynthetic))
             case .plane(let offset, let normal):
                 cachedPlaneColliders.append(CachedPlaneEntry(
                     node: collider.node, offset: offset, normal: normal, groupMask: collider.groupMask))
@@ -3721,6 +3812,8 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
         targetCapsuleColliders.removeAll(keepingCapacity: true)
         targetPlaneColliders.removeAll(keepingCapacity: true)
 
+        let allowSynthetic = effectiveCollisionPolicy == .enhanced
+
         targetSphereColliders.reserveCapacity(cachedSphereColliders.count)
         for entry in cachedSphereColliders {
             let wm = entry.node.worldMatrix
@@ -3731,8 +3824,9 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
             )
             let worldPos = SIMD3<Float>(wm[3][0], wm[3][1], wm[3][2])
             let worldCenter = worldPos + worldRotation * entry.offset
+            let mask: UInt32 = (entry.isSynthetic && !allowSynthetic) ? 0 : entry.groupMask
             targetSphereColliders.append(SphereCollider(
-                center: worldCenter, radius: entry.radius, groupMask: entry.groupMask, inside: entry.inside))
+                center: worldCenter, radius: entry.radius, groupMask: mask, inside: entry.inside))
         }
 
         targetCapsuleColliders.reserveCapacity(cachedCapsuleColliders.count)
@@ -3746,8 +3840,9 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
             let worldPos = SIMD3<Float>(wm[3][0], wm[3][1], wm[3][2])
             let worldP0 = worldPos + worldRotation * entry.offset
             let worldP1 = worldPos + worldRotation * entry.tail
+            let mask: UInt32 = (entry.isSynthetic && !allowSynthetic) ? 0 : entry.groupMask
             targetCapsuleColliders.append(CapsuleCollider(
-                p0: worldP0, p1: worldP1, radius: entry.radius, groupMask: entry.groupMask, inside: entry.inside))
+                p0: worldP0, p1: worldP1, radius: entry.radius, groupMask: mask, inside: entry.inside))
         }
 
         targetPlaneColliders.reserveCapacity(cachedPlaneColliders.count)
@@ -4280,6 +4375,11 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
             }
             clearStalePBDHistoryForModeSwitch(model: nil)
             lastExecutedIntegrationMode = .pbd
+        }
+        lastExecutedCollisionPolicy = effectiveCollisionPolicy
+        previousCollisionPolicyForSleep = effectiveCollisionPolicy
+        if steps > 0 {
+            warnIfAugmentationOptedOut(model: model)
         }
 
         guard let buffers = model.springBoneBuffers,
