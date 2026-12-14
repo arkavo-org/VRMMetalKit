@@ -98,6 +98,36 @@ final class Group4SpringBoneSleepTests: XCTestCase {
         XCTAssertGreaterThan(chain.worldPositions[1].x, 0.01)
     }
 
+    func testQueuedFramesCannotCountTheSameCompletedSampleTwice() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("No Metal device") }
+        let queue = try XCTUnwrap(device.makeCommandQueue())
+        let (model, system) = try SpringBoneTestFixtures.makePopulatedSystem(device: device)
+        XCTAssertEqual(system.sleepDelayFrames, 5)
+        try SpringBoneTestFixtures.runFrames(4, system: system, model: model, commandQueue: queue)
+        XCTAssertEqual(system.testSleepCounters, [3])
+
+        // Only the first encode can consume the fourth completed sample.
+        var pending: [MTLCommandBuffer] = []
+        for slot in 0..<SpringBoneBuffers.maxBufferedFrames {
+            let cb = try XCTUnwrap(queue.makeCommandBuffer())
+            var encoder: MTLComputeCommandEncoder?
+            system.updateSharingEncoder(model: model, deltaTime: 1.0 / 60.0, commandBuffer: cb,
+                                        sharedEncoder: &encoder, frameBufferSlot: slot)
+            encoder?.endEncoding()
+            pending.append(cb)
+            XCTAssertEqual(system.testSleepCounters, [4])
+            XCTAssertEqual(system.testChainAsleep, [false])
+        }
+        for cb in pending { cb.commit() }
+        for cb in pending {
+            cb.waitUntilCompleted()
+            XCTAssertEqual(cb.status, .completed)
+        }
+        try SpringBoneTestFixtures.runFrame(system: system, model: model, commandQueue: queue)
+        XCTAssertEqual(system.testSleepCounters, [5])
+        XCTAssertEqual(system.testChainAsleep, [true])
+    }
+
     func testVelocitiesComeFromCompletedSnapshots() {
         let curr: [SIMD3<Float>] = [
             SIMD3(0, 0, 0), SIMD3(0, 0.01, 0), SIMD3(0, 0.02, 0),

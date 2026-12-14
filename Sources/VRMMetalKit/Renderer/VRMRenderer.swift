@@ -696,10 +696,12 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
     /// - Note: The model must have spring bone data for this to have any effect.
     public var enableSpringBone: Bool = false
 
-    /// Override for the spring-bone simulation timestep. When `nil` (the default),
-    /// the renderer measures actual wall-clock elapsed time between draws via
-    /// `CACurrentMediaTime()`. When set, this exact value (seconds) is passed
-    /// to the compute system each frame.
+    /// Explicit SpringBone timestep in seconds. The solver receives this value
+    /// unchanged, including during raw conformance replay.
+    ///
+    /// With no override, synchronous playback uses 1/60 s. Live playback measures
+    /// elapsed time between draws. Fixed playback accumulates that interval, while
+    /// the single raw step is capped at 1/30 s to bound motion after a stall.
     ///
     /// Use this when:
     /// - **Offline rendering** drives frames faster (or slower) than the
@@ -916,6 +918,18 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
     public var skipPreDrawTransformUpdate: Bool = false
 
     private var lastUpdateTime: CFTimeInterval = 0
+
+    func simulationTimesteps(at time: CFTimeInterval) -> (frame: Float, physics: TimeInterval) {
+        defer { lastUpdateTime = time }
+        if let override = simulationDeltaTime { return (Float(override), override) }
+        guard !config.synchronousSpringBone, lastUpdateTime > 0 else {
+            return (1.0 / 60.0, 1.0 / 60.0)
+        }
+        let elapsed = time - lastUpdateTime
+        let bounded = min(elapsed, 1.0 / 30.0)
+        return (Float(bounded), springBoneIntegrationMode == .vrm1Fixed60 ? elapsed : bounded)
+    }
+
     var temporaryGravity: SIMD3<Float>?
     var temporaryWind: SIMD3<Float>?
     var forceTimer: Float = 0
@@ -2754,22 +2768,7 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
             materialSlotEpoch &+= 1
             baseMToonUniformsByMaterial.removeAll(keepingCapacity: true)
 
-            let clampedDeltaTime: Float
-            let physicsDelta: TimeInterval
-            if let override = simulationDeltaTime {
-                physicsDelta = override
-                clampedDeltaTime = Float(override)
-                lastUpdateTime = CACurrentMediaTime()
-            } else if config.synchronousSpringBone {
-                physicsDelta = 1.0 / 60.0
-                clampedDeltaTime = 1.0 / 60.0
-                lastUpdateTime = CACurrentMediaTime()
-            } else {
-                let currentTime = CACurrentMediaTime()
-                physicsDelta = lastUpdateTime > 0 ? currentTime - lastUpdateTime : 1.0 / 60.0
-                lastUpdateTime = currentTime
-                clampedDeltaTime = Float(min(physicsDelta, 1.0 / 30.0))
-            }
+            let (clampedDeltaTime, physicsDelta) = simulationTimesteps(at: CACurrentMediaTime())
             frameDeltaTime = clampedDeltaTime
             uvAnimationTime += TimeInterval(clampedDeltaTime)
 

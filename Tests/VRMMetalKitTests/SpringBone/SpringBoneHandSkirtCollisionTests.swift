@@ -923,29 +923,62 @@ final class SpringBoneHandSkirtCollisionTests: XCTestCase {
         let system = try SpringBoneComputeSystem(device: device)
         try system.populateSpringBoneData(model: model)
 
-        // Run shared-command-buffer (async sleep-gate enabled) frames until the entire ring sleeps.
-        for _ in 0..<80 {
-            try SpringBoneTestFixtures.runFrame(system: system, model: model, commandQueue: commandQueue)
+        XCTAssertEqual(system.sleepThreshold, 0.001)
+        XCTAssertEqual(system.sleepDelayFrames, 5)
+        func step(_ frame: Int) throws -> Bool {
+            let cb = try SpringBoneTestFixtures.runFrame(system: system, model: model, commandQueue: commandQueue)
+            XCTAssertEqual(cb.status, .completed)
+            let asleep = try XCTUnwrap(system.testChainAsleep.first)
+            XCTAssertEqual(system.testChainAsleep, Array(repeating: asleep, count: 6),
+                           "Ring split on frame \(frame)")
+            return asleep
         }
-        XCTAssertEqual(system.testChainAsleep.count, 6)
-        XCTAssertTrue(system.testChainAsleep.allSatisfy { $0 },
-                      "Settled ring chains must all transition to sleep together (asleep=\(system.testChainAsleep))")
+        var settled = false
+        for frame in 1...80 {
+            let asleep = try step(frame)
+            if frame <= 5 { XCTAssertFalse(asleep) }
+            if settled { XCTAssertTrue(asleep, "Unforced wake on frame \(frame)") }
+            settled = asleep
+        }
+        XCTAssertTrue(settled)
 
         // Move ONLY chain 0's root (node 1). Ring connected-component synchronization must wake
         // ALL 6 ring chains in lockstep so mid-span chords never run one-sided against a sleeping neighbor.
         model.nodes[1].translation.x += 0.05
         model.nodes[1].updateLocalMatrix()
         hips.updateWorldTransform()
-        try SpringBoneTestFixtures.runFrame(system: system, model: model, commandQueue: commandQueue)
-        XCTAssertTrue(system.testChainAsleep.allSatisfy { !$0 },
-                      "Waking chain 0 must wake every chain in its ring connected component in lockstep (asleep=\(system.testChainAsleep))")
+        XCTAssertFalse(try step(0))
+        XCTAssertEqual(system.testSleepCounters, Array(repeating: 0, count: 6))
 
-        // After settling again with no motion, all 6 chains must return to sleep together.
-        for _ in 0..<80 {
-            try SpringBoneTestFixtures.runFrame(system: system, model: model, commandQueue: commandQueue)
+        // The gate consumes the previous completed tick before encoding the next one.
+        var quietSamples = 0
+        var firstQuietFrame: Int?
+        var sleepFrame: Int?
+        for frame in 1...85 {
+            let asleep = try step(frame)
+            XCTAssertEqual(asleep, quietSamples >= 5, "Unexpected transition on frame \(frame)")
+            XCTAssertEqual(system.testSleepCounters, Array(repeating: quietSamples, count: 6))
+            if asleep {
+                if sleepFrame == nil { sleepFrame = frame }
+                continue
+            }
+            XCTAssertEqual(system.lastExecutedSubstepCount, 1)
+            let snapshot = system.latestSolverSnapshot()
+            XCTAssertEqual(snapshot.count, 6)
+            let speeds = snapshot.flatMap { chain in
+                zip(chain.worldPositions, chain.previousWorldPositions).map { simd_distance($0, $1) * 60 }
+            }
+            XCTAssertEqual(speeds.count, totalBones)
+            XCTAssertTrue(speeds.allSatisfy(\.isFinite))
+            if try XCTUnwrap(speeds.max()) < 0.001 {
+                if firstQuietFrame == nil { firstQuietFrame = frame }
+                quietSamples += 1
+            } else {
+                quietSamples = 0
+            }
         }
-        XCTAssertTrue(system.testChainAsleep.allSatisfy { $0 },
-                      "Ring component must return to sleep together once settled (asleep=\(system.testChainAsleep))")
+        XCTAssertLessThanOrEqual(try XCTUnwrap(firstQuietFrame), 80)
+        XCTAssertLessThanOrEqual(try XCTUnwrap(sleepFrame), 85)
     }
 
     func testLowerBodyHemInheritanceStopsAtChestAndRequiresDownwardHang() throws {

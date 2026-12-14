@@ -44,6 +44,8 @@ final class VRMShaderLibraryLoaderTests: XCTestCase {
         XCTAssertFalse(library.functionNames.isEmpty, "Loaded library should expose at least one function")
         XCTAssertTrue(library.functionNames.contains("springBoneReferenceStep"),
                       "Bundled library should contain springBoneReferenceStep compute kernel")
+        XCTAssertTrue(library.functionNames.contains("springBoneReferenceRingChords"),
+                      "Bundled library should contain springBoneReferenceRingChords compute kernel")
         XCTAssertTrue(library.functionNames.contains("morph_accumulate_positions"),
                       "Bundled library should contain morph_accumulate_positions compute kernel")
     }

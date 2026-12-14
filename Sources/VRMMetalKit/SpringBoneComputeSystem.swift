@@ -176,6 +176,7 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
     public var sleepingBoneCount: Int { sleepGate.sleepingBoneCount }
     /// Test hook: per-chain asleep flags.
     var testChainAsleep: [Bool] { sleepGate.asleep }
+    var testSleepCounters: [Int] { sleepGate.counters }
     /// Test the level barriers by dispatching each chain separately.
     var testSerializeBoneDispatches = false
     /// Test hook: per-chain collider-group masks, same indexing as `testChainAsleep`.

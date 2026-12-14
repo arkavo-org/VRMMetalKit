@@ -17,7 +17,9 @@ One Metal integrator implements the VRM 1.0 SpringBone algorithm. Each chain adv
 
 Enable ``VRMRenderer/enableSpringBone`` to run physics. Override either setting independently to isolate timing or collision effects. For example, compare `.standard` and `.enhanced` at fixed cadence using identical inputs, including the load pose and warmup history.
 
-At 90 Hz some presentation frames have no simulation tick. At 30 Hz two ticks are due per frame. The solver samples root, parent, center and collider transforms at the actual tick times, retaining the fractional remainder. After a stall it processes at most 60 ticks and drops older whole ticks. Interpolation cannot reconstruct animation events that fall entirely between input samples. Supply a pose per simulation tick for exact offline comparisons.
+Set ``VRMRenderer/simulationDeltaTime`` to replay an explicit timestep. Raw playback uses that value unchanged. Without an override, synchronous playback uses 1/60 s. Live playback caps the raw step at 1/30 s and passes the full elapsed interval to the fixed-step accumulator.
+
+In fixed playback at 90 Hz some presentation frames have no simulation tick. At 30 Hz two ticks are due per frame. The solver samples root, parent, center and collider transforms at the actual tick times, retaining the fractional remainder. After a stall it processes at most 60 ticks and drops older whole ticks. Interpolation cannot reconstruct animation events that fall entirely between input samples. Supply a pose per simulation tick for exact offline comparisons.
 
 All active quality tiers preserve the same timestep and authored parameters. They change the amount of conservative CPU contact culling. `.off` suspends integration. Call ``VRMRenderer/resetPhysics()`` after a discontinuous pose change to seed the next update from that pose.
 

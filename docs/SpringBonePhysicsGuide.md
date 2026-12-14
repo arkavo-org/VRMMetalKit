@@ -24,6 +24,8 @@ renderer.loadModelWithoutWarmup(model)
 
 The [VRMC_springBone 1.0 reference algorithm](https://github.com/vrm-c/vrm-specification/blob/master/specification/VRMC_springBone-1.0/README.md#springbone-algorithm) advances once per input delta. For a production comparison keep the same initial state, select `.vrm1Fixed60` and pass the actual interval between presented poses. Compare frames at matching accumulated simulation ticks. To measure the additional effect of protection, repeat with `.enhanced`.
 
+Set `simulationDeltaTime` for each recorded frame to replay its exact raw timestep, including intervals longer than 1/30 s. Without an override, synchronous playback uses 1/60 s. Live playback caps a single raw step at 1/30 s after a stall. Fixed playback accumulates elapsed time and processes up to 60 ticks per update.
+
 ## Choose collision eligibility
 
 | Chain | Authored groups | Generated body | Neighbors | Props and runtime floor |
