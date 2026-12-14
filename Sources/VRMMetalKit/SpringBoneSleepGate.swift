@@ -142,7 +142,8 @@ public struct SpringBoneSleepGate: Equatable, Sendable {
         wakeMask: [Bool],
         ranges: [Range<Int>],
         threshold: Float,
-        delay: Int
+        delay: Int,
+        advance: Bool = true
     ) {
         let n = min(asleep.count, min(velocities.count, wakeMask.count))
         var boneCount = 0
@@ -156,6 +157,7 @@ public struct SpringBoneSleepGate: Equatable, Sendable {
                 boneCount += i < ranges.count ? ranges[i].count : 0
                 continue
             }
+            guard advance else { continue }
             if velocities[i] < threshold {
                 counters[i] += 1
                 if counters[i] >= delay {

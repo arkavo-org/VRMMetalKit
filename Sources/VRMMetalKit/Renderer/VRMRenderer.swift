@@ -2779,16 +2779,20 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
             baseMToonUniformsByMaterial.removeAll(keepingCapacity: true)
 
             let clampedDeltaTime: Float
+            let physicsDelta: TimeInterval
             if let override = simulationDeltaTime {
+                physicsDelta = override
                 clampedDeltaTime = Float(override)
                 lastUpdateTime = CACurrentMediaTime()
             } else if config.synchronousSpringBone {
+                physicsDelta = 1.0 / 60.0
                 clampedDeltaTime = 1.0 / 60.0
                 lastUpdateTime = CACurrentMediaTime()
             } else {
                 let currentTime = CACurrentMediaTime()
                 let deltaTime = lastUpdateTime > 0 ? Float(currentTime - lastUpdateTime) : 1.0 / 60.0
                 lastUpdateTime = currentTime
+                physicsDelta = TimeInterval(deltaTime)
                 clampedDeltaTime = min(deltaTime, 1.0 / 30.0)
             }
             frameDeltaTime = clampedDeltaTime
@@ -2836,11 +2840,11 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
                     springBoneCompute.setChainTravelLimits(springBoneChainTravelLimits)
                     springBoneCompute.performanceTracker = performanceTracker
                     if recordSpringBoneSolverTrace {
-                        springBoneCompute.beginSolverTraceFrame(deltaTime: TimeInterval(clampedDeltaTime))
+                        springBoneCompute.beginSolverTraceFrame(deltaTime: physicsDelta)
                     }
                     if config.synchronousSpringBone {
                         springBoneCompute.update(model: model,
-                                                 deltaTime: TimeInterval(clampedDeltaTime),
+                                                 deltaTime: physicsDelta,
                                                  commandBuffer: nil)
                         springBoneCompute.waitForPendingFrame()
                         springBoneCompute.writeBonesToNodes(model: model)
@@ -2848,7 +2852,7 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
                         withActiveComputeEncoder { sharedComputeEncoder in
                             springBoneCompute.updateSharingEncoder(
                                 model: model,
-                                deltaTime: TimeInterval(clampedDeltaTime),
+                                deltaTime: physicsDelta,
                                 commandBuffer: commandBuffer,
                                 sharedEncoder: &sharedComputeEncoder,
                                 frameBufferSlot: currentUniformBufferIndex

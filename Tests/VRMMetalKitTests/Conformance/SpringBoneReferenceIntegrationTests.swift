@@ -55,10 +55,10 @@ final class SpringBoneReferenceIntegrationTests: XCTestCase {
     // MARK: - 1. Metal ABI Layout Parity
 
     func testReferenceStructLayoutsMatchMetalHeader() {
-        XCTAssertEqual(MemoryLayout<ReferenceStepParamsGPU>.stride, 32)
+        XCTAssertEqual(MemoryLayout<ReferenceStepParamsGPU>.stride, 64)
         XCTAssertEqual(MemoryLayout<ReferenceStepParamsGPU>.alignment, 16)
 
-        XCTAssertEqual(MemoryLayout<ReferenceChainDescGPU>.stride, 320)
+        XCTAssertEqual(MemoryLayout<ReferenceChainDescGPU>.stride, 336)
         XCTAssertEqual(MemoryLayout<ReferenceChainDescGPU>.alignment, 16)
 
         XCTAssertEqual(MemoryLayout<ReferenceJointDescGPU>.stride, 256)

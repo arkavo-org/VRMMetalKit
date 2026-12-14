@@ -128,7 +128,9 @@ struct ReferenceStepParams {
     uint numChains;          // offset 20
     uint traceEnabled;       // offset 24
     uint numBones;           // offset 28
-};                           // stride 32
+    float3 wind;
+    float dragMultiplier;
+};                           // stride 64
 
 struct ReferenceChainDesc {
     uint boneStart;                   // offset 0
@@ -139,13 +141,14 @@ struct ReferenceChainDesc {
     float3 rootLiveScale;             // offset 32 (padded to 48)
     uint parentDepBoneIndex;          // offset 48 (0xFFFFFFFF = independent)
     uint enhancedFlags;               // offset 52: bit 0 = syntheticEnabled, bit 1 = hasRingNeighbors
-    uint _pad1;                       // offset 56
+    uint asleep;                      // offset 56
     uint _pad2;                       // offset 60
     float4x4 rootParentWorld;         // offset 64 (64 bytes -> 128)
     float4x4 parentDepRelativePrefix; // offset 128 (64 bytes -> 192)
     float4x4 centerToWorld;           // offset 192 (64 bytes -> 256)
     float4x4 worldToCenter;           // offset 256 (64 bytes -> 320)
-};                                    // stride 320
+    float3 inertia;                   // velocity not represented in skeletal motion
+};                                    // stride 336
 
 struct ReferenceJointDesc {
     float4 initialLocalRotation;  // offset 0 (x, y, z, w)

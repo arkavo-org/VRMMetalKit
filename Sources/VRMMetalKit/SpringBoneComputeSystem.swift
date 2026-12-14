@@ -334,6 +334,8 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
     /// desynchronize snapshot capture from allocated buffers.
     internal var committedLayout: ComposedSpringBoneLayout?
     /// Honest sleep/wake policy. Velocities come from completed GPU snapshots.
+    private var lastSleepSample: UInt64 = 0
+    private var sleepOrientations: [float3x3] = []
     private var sleepGate = SpringBoneSleepGate(chainCount: 0)
     /// Velocity threshold in units/sec below which a chain may fall asleep.
     /// Host-settable via ``VRMRenderer/springBoneSleepThreshold``. Zero disables
@@ -1775,6 +1777,92 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
     /// Builds a per-chain wake mask from completed-frame heuristics into `mask`.
     /// Global events (settling, quality, wind/force, explicit wake) wake every
     /// chain. Root and collider motion wake only the chains they actually affect.
+    func appliedContacts() -> (crowd: ForeignColliderSnapshot, external: ForeignColliderSnapshot) {
+        let empty = ForeignColliderSnapshot()
+        guard ignoredCrowdReason == nil else {
+            activeForeignSpheres = 0
+            activeForeignCapsules = 0
+            return (empty, empty)
+        }
+        let crowd = crowdColliders(
+            sphereBudget: VRMConstants.Physics.maxContactPartners * VRMConstants.Physics.foreignSphereSlotsPerPartner,
+            capsuleBudget: VRMConstants.Physics.maxContactPartners * VRMConstants.Physics.foreignCapsuleSlotsPerPartner)
+        let external = ForeignColliderSnapshot(
+            spheres: clampForeign(pendingExternalColliders.spheres, to: VRMConstants.Physics.externalColliderSphereSlots,
+                                  label: "external spheres"),
+            capsules: clampForeign(pendingExternalColliders.capsules, to: VRMConstants.Physics.externalColliderCapsuleSlots,
+                                   label: "external capsules"))
+        func responding(_ snapshot: ForeignColliderSnapshot) -> ForeignColliderSnapshot {
+            ForeignColliderSnapshot(spheres: snapshot.spheres.filter { $0.responseScale > 0 && $0.radius > 0 },
+                                    capsules: snapshot.capsules.filter { $0.responseScale > 0 && $0.radius > 0 })
+        }
+        let applied = (responding(crowd), responding(external))
+        activeForeignSpheres = applied.0.spheres.count + applied.1.spheres.count
+        activeForeignCapsules = applied.0.capsules.count + applied.1.capsules.count
+        return applied
+    }
+
+    func detectReferenceTeleport() -> Bool {
+        guard integrationMode == .vrm1Fixed60 else {
+            lastRootPositions.removeAll(keepingCapacity: true)
+            return false
+        }
+        targetRootPositions.removeAll(keepingCapacity: true)
+        for node in cachedRootNodes { targetRootPositions.append(node.worldPosition) }
+        let threshold = teleportationThreshold * max(1, cachedModelScale)
+        let jumped = lastRootPositions.count == targetRootPositions.count && zip(lastRootPositions, targetRootPositions)
+            .contains { simd_distance_squared($0, $1) > threshold * threshold }
+        lastRootPositions = targetRootPositions
+        return jumped
+    }
+
+    func updateReferenceSleep(
+        model: VRMModel, params: SpringBoneGlobalParams,
+        contacts: (crowd: ForeignColliderSnapshot, external: ForeignColliderSnapshot),
+        enabled: Bool, hasTick: Bool
+    ) -> [Bool] {
+        guard enabled, sleepThreshold > 0, referenceState.levelRanges.count == 1 else {
+            if sleepingBoneCount > 0 { wakeAllChains() }
+            return sleepGate.asleep
+        }
+        ensureTargetCaptureCaches(model: model)
+        populateTargetColliderTransforms()
+        var inputs = params
+        inputs.settlingFrames = 0
+        computeWakeMask(into: &wakeMaskScratch, globalParams: inputs,
+                        foreign: contacts.crowd, external: contacts.external)
+        // A rotating parent or changing scale can move every bind target
+        // while leaving its chain's anchor stationary.
+        if sleepOrientations.count != chainRanges.count {
+            sleepOrientations = Array(repeating: matrix_identity_float3x3, count: chainRanges.count)
+        }
+        for (index, node) in cachedRootNodes.enumerated() where index < chainRanges.count {
+            let parent = node.parent?.worldMatrix ?? matrix_identity_float4x4
+            let basis = SpringBoneBoneGeometry.upperLeft3x3(parent) * float3x3(diagonal: node.scale)
+            if basis != sleepOrientations[index] {
+                sleepOrientations[index] = basis
+                wakeMaskScratch[index] = true
+            }
+        }
+        let fresh = snapshotLock.withLock {
+            guard hasTick, latestCompletedFrame > lastSleepSample else { return false }
+            lastSleepSample = latestCompletedFrame
+            SpringBoneSleepGate.fillChainMaxVelocities(
+                into: &wakeVelocitiesScratch, curr: latestPositionsSnapshot, prev: latestPrevPositionsSnapshot,
+                ranges: chainRanges, invDt: 60)
+            return true
+        }
+        if !fresh {
+            wakeVelocitiesScratch = Array(repeating: .greatestFiniteMagnitude, count: chainRanges.count)
+        }
+        if effectiveCollisionPolicy == .enhanced { synchronizeRingSleepInputs() }
+        sleepGate.apply(velocities: wakeVelocitiesScratch, wakeMask: wakeMaskScratch,
+                        ranges: chainRanges, threshold: sleepThreshold, delay: sleepDelayFrames, advance: fresh)
+        captureSleepSnapshots(model: model, globalParams: inputs, foreign: contacts.crowd, external: contacts.external)
+        uploadChainSleepFlags()
+        return sleepGate.asleep
+    }
+
     private func computeWakeMask(into mask: inout [Bool],
                                  globalParams: SpringBoneGlobalParams,
                                  foreign: ForeignColliderSnapshot,
@@ -1799,6 +1887,8 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
         if let prev = previousGlobalParamsForSleep {
             if simd_distance_squared(prev.gravity, globalParams.gravity) > 0.001 * 0.001 ||
                abs(prev.windAmplitude - globalParams.windAmplitude) > 0.001 ||
+               (globalParams.windAmplitude != 0 &&
+                (prev.windFrequency != globalParams.windFrequency || prev.windPhase != globalParams.windPhase)) ||
                simd_distance_squared(prev.windDirection, globalParams.windDirection) > 0.01 * 0.01 ||
                simd_distance_squared(prev.externalVelocity, globalParams.externalVelocity) > 0.001 * 0.001 ||
                abs(prev.dragMultiplier - globalParams.dragMultiplier) > 0.001 {
@@ -1863,6 +1953,9 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
             }
         }
 
+        if effectiveCollisionPolicy == .standard {
+            combinedColliderMask &= ~(activeLayout?.syntheticGroupBit ?? 0)
+        }
         SpringBoneSleepGate.fillWakeMask(
             into: &mask,
             chainCount: chainRanges.count,
@@ -2685,6 +2778,8 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
         }
 
         chainRanges = computeChainRanges(numBones: boneIndex)
+        lastSleepSample = 0
+        sleepOrientations.removeAll(keepingCapacity: true)
         sleepGate = SpringBoneSleepGate(chainCount: chainRanges.count)
         allocateSleepBuffers(numBones: boneIndex, chainCount: chainRanges.count)
 

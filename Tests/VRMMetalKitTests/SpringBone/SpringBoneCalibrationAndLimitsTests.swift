@@ -156,6 +156,107 @@ final class SpringBoneCalibrationAndLimitsTests: XCTestCase {
         return (model, model.nodes[0], tipNodes)
     }
 
+    func testEnhancedAsyncSleepAndSimultaneousContactSources() throws {
+        let (model, _, _) = try makeTranslatedAnchorModel(lengths: Array(repeating: 0.08, count: 5))
+        model.springBone?.springs[0].excludeSyntheticColliders = true
+        model.springBone?.syntheticColliders = [
+            VRMCollider(node: 0, shape: .sphere(offset: [-0.025, -0.08, 0], radius: 0.05)),
+            VRMCollider(node: 0, shape: .sphere(offset: [-0.025, -0.08, 0.25], radius: 0.05))
+        ]
+        try model.initializeSpringBoneGPUSystem(device: device, syntheticColliders: .keep)
+        let system = try SpringBoneComputeSystem(device: device)
+        system.integrationMode = .vrm1Fixed60
+        system.collisionPolicy = .enhanced
+        try system.populateSpringBoneData(model: model)
+        var frame = 0
+        func tick(_ times: Int = 1) throws {
+            for _ in 0..<times {
+                let cb = try XCTUnwrap(commandQueue.makeCommandBuffer())
+                var encoder: MTLComputeCommandEncoder?
+                system.updateSharingEncoder(model: model, deltaTime: 1.0 / 60, commandBuffer: cb,
+                                            sharedEncoder: &encoder, frameBufferSlot: frame % 3)
+                encoder?.endEncoding()
+                cb.commit()
+                cb.waitUntilCompleted()
+                XCTAssertNil(cb.error)
+                frame += 1
+            }
+        }
+        try tick(120)
+        XCTAssertTrue(system.testChainAsleep.allSatisfy { $0 })
+        let offscreen = SphereCollider(center: [10, 0, 0], radius: 0.1)
+        var ghost = SphereCollider(center: [-0.025, 0.92, 1], radius: 0.05)
+        ghost.responseScale = 0
+        system.setExternalColliders(.init(spheres: [ghost]))
+        try tick()
+        XCTAssertTrue(system.testChainAsleep.allSatisfy { $0 })
+        let peers = VRMConstants.Physics.maxContactPartners
+        XCTAssertEqual(peers, 6)
+        var spheres = Array(repeating: offscreen, count: peers * VRMConstants.Physics.foreignSphereSlotsPerPartner)
+        spheres[spheres.count - 1] = SphereCollider(center: [-0.025, 0.92, 0.5], radius: 0.05)
+        let far = CapsuleCollider(p0: [10, 0, 0], p1: [10, 1, 0], radius: 0.1)
+        let capsules = Array(repeating: far, count: peers * VRMConstants.Physics.foreignCapsuleSlotsPerPartner)
+        system.setForeignColliders(.init(spheres: spheres, capsules: capsules))
+        system.setExternalColliders(.init(spheres: [
+            SphereCollider(center: [-0.025, 0.92, 0.75], radius: 0.05),
+            SphereCollider(center: [-0.025, 0.92, 0], radius: 0.05)
+        ], capsules: [CapsuleCollider(p0: [-0.025, 0.92, 0.95], p1: [-0.025, 0.92, 1.05], radius: 0.05)]))
+        try tick(2)
+        XCTAssertEqual(system.activeForeignSpheres, spheres.count + 2)
+        XCTAssertEqual(system.activeForeignCapsules, capsules.count + 1)
+        XCTAssertTrue(system.testChainAsleep[0])
+        let samples = system.latestSolverSnapshot()
+        XCTAssertEqual(samples.count, 5)
+        XCTAssertLessThan(try XCTUnwrap(samples.first).tipDisplacementFromRest, 1e-6)
+        for sample in samples.dropFirst() {
+            XCTAssertGreaterThan(sample.tipDisplacementFromRest, 0.01)
+            XCTAssertEqual(sample.segmentLength(at: 0), 0.08, accuracy: 1e-6)
+        }
+        system.setExternalColliders(.init())
+        system.setForeignColliders(.init())
+        try tick(120)
+        XCTAssertTrue(system.testChainAsleep.allSatisfy { $0 })
+        for sample in system.latestSolverSnapshot().dropFirst(2) {
+            XCTAssertLessThan(sample.tipDisplacementFromRest, 0.001)
+        }
+        model.springBoneGlobalParams?.windAmplitude = 0.3
+        model.springBoneGlobalParams?.windDirection = [1, 0, 0]
+        try tick()
+        XCTAssertFalse(system.testChainAsleep.contains(true))
+    }
+
+    func testVelocityDoesNotDuplicateRootTravelAndRawIgnoresEnvironment() throws {
+        func run(_ mode: VRMSpringBoneIntegrationMode, speed: Float, moving: Bool,
+                 wind: Float = 0, braking: Float = 1) throws -> [SIMD3<Float>] {
+            let (model, anchor, _) = try makeTranslatedAnchorModel(lengths: [0.08])
+            let system = try SpringBoneComputeSystem(device: device)
+            system.integrationMode = mode
+            system.collisionPolicy = .standard
+            try system.populateSpringBoneData(model: model)
+            var tips: [SIMD3<Float>] = []
+            for i in 1...20 {
+                if moving { anchor.translation.x = Float(i) * 0.01 }
+                model.updateNodeTransforms()
+                model.springBoneGlobalParams?.externalVelocity = [speed, 0, 0]
+                model.springBoneGlobalParams?.windAmplitude = wind
+                model.springBoneGlobalParams?.windFrequency = 3
+                model.springBoneGlobalParams?.windPhase = Float(i) / 60
+                model.springBoneGlobalParams?.dragMultiplier = braking
+                system.update(model: model, deltaTime: 1.0 / 60)
+                system.waitForPendingFrame()
+                tips.append(try XCTUnwrap(system.latestSolverSnapshot().first).tipOffsetFromRest)
+            }
+            return tips
+        }
+        let rootOnly = try run(.vrm1Fixed60, speed: 0, moving: true)
+        XCTAssertEqual(try run(.vrm1Fixed60, speed: 0.6, moving: true), rootOnly)
+        XCTAssertLessThan(try run(.vrm1Fixed60, speed: 0.6, moving: false)[0].x, -0.001)
+        XCTAssertGreaterThan(try run(.vrm1Fixed60, speed: 0, moving: false, wind: 0.3)[0].x, 0.001)
+        XCTAssertNotEqual(try run(.vrm1Fixed60, speed: 0, moving: true, braking: 2), rootOnly)
+        XCTAssertEqual(try run(.vrm1Reference, speed: 0.6, moving: true, wind: 1, braking: 2),
+                       try run(.vrm1Reference, speed: 0, moving: true))
+    }
+
     /// Piecewise-linear anchor trajectory:
     /// - `0 <= t < moveDuration`: constant-velocity translation along `+X` (`x = speed * t`)
     /// - `t >= moveDuration`: sudden stop at `x = speed * moveDuration`, followed by free decay.

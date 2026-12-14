@@ -779,6 +779,7 @@ kernel void springBoneReferenceStep(
     constant ReferenceSyntheticCollider* syntheticColliders [[buffer(16)]],
     constant SpringBoneCollisionAux* collisionAux [[buffer(17)]],
     device float3* preChordWorldPos [[buffer(18)]],
+    device float4* settledRotations [[buffer(19)]],
     uint tid [[thread_position_in_grid]]
 ) {
     if (tid >= levelSlice.y) return;
@@ -790,6 +791,19 @@ kernel void springBoneReferenceStep(
     float4x4 parentWorldMatrix = (chain.parentDepBoneIndex != 0xFFFFFFFFu)
         ? (jointWorldMatrices[chain.parentDepBoneIndex] * chain.parentDepRelativePrefix)
         : chain.rootParentWorld;
+
+    // The readback slot rotates even for a frozen chain. Copy the live pose
+    // without advancing Verlet history or testing any contacts.
+    if (chain.asleep != 0u) {
+        for (uint i = chain.boneStart; i < chain.boneStart + chain.boneCount; ++i) {
+            outRotations[i] = settledRotations[i];
+            outTailSnapshot[i] = refPrevTail[i];
+            outTailSnapshot[params.numBones + i] = refCurrTail[i];
+            outTailSnapshot[2u * params.numBones + i] = bonePosCurr[i];
+            outTailSnapshot[3u * params.numBones + i] = bonePosCurr[i];
+        }
+        return;
+    }
 
     if (chain.boneCount < 2u) {
         if (chain.boneCount == 1u) {
@@ -804,7 +818,7 @@ kernel void springBoneReferenceStep(
             bonePosCurr[chain.boneStart] = rootPos;
             preChordWorldPos[chain.boneStart] = rootPos;
             jointWorldMatrices[chain.boneStart] = rootWorld;
-            outRotations[chain.boneStart] = rootJoint.initialLocalRotation;
+            settledRotations[chain.boneStart] = outRotations[chain.boneStart] = rootJoint.initialLocalRotation;
             outTailSnapshot[chain.boneStart] = refPrevTail[chain.boneStart];
             outTailSnapshot[params.numBones + chain.boneStart] = refCurrTail[chain.boneStart];
             outTailSnapshot[2u * params.numBones + chain.boneStart] = prevRootPos;
@@ -855,10 +869,14 @@ kernel void springBoneReferenceStep(
         //    world-space stiffness and gravity/external forces.
         float3 currTailCenter = refCurrTail[tailIdx];
         float3 prevTailCenter = refPrevTail[tailIdx];
-        float3 nextTailCenter = currTailCenter + (currTailCenter - prevTailCenter) * (1.0f - joint.dragForce);
+        float drag = saturate(joint.dragForce * params.dragMultiplier);
+        float3 nextTailCenter = currTailCenter + (currTailCenter - prevTailCenter) * (1.0f - drag);
         float3 nextTail = (chain.centerToWorld * float4(nextTailCenter, 1.0f)).xyz;
         nextTail += worldSpaceBoneAxis * (joint.stiffness * params.deltaTime);
         nextTail += (joint.gravityDir * joint.gravityPower + params.externalForce) * params.deltaTime;
+
+        float windExposure = smoothstep(0.15f, 0.35f, joint.dragForce);
+        nextTail += (windExposure * params.wind + chain.inertia) * params.deltaTime;
 
         // 2. Length projection before collision.
         nextTail = refProjectTail(nextTail, headWorldPos, boneLength, worldSpaceBoneAxis, joint.angleLimit);
@@ -1044,7 +1062,7 @@ kernel void springBoneReferenceStep(
             float4 swing = springQuatFromTo(joint.boneAxis, localNextTail / localLen);
             newRot = normalize(springQuatMul(joint.initialLocalRotation, swing));
         }
-        outRotations[headIdx] = newRot;
+        settledRotations[headIdx] = outRotations[headIdx] = newRot;
 
         float4x4 headLocalMatrix = refComposeTRS(headT, newRot, headS);
         float4x4 headWorldMatrix = parentWorldMatrix * headLocalMatrix;
@@ -1056,7 +1074,7 @@ kernel void springBoneReferenceStep(
     // rooted at or below the terminal tail joint also sees the same-frame pose.
     uint lastIdx = chain.boneStart + chain.boneCount - 1u;
     jointWorldMatrices[lastIdx] = parentWorldMatrix * joints[lastIdx].initialLocalMatrix;
-    outRotations[lastIdx] = joints[lastIdx].initialLocalRotation;
+    settledRotations[lastIdx] = outRotations[lastIdx] = joints[lastIdx].initialLocalRotation;
 }
 
 // MARK: - Pass 2: Race-Free Skirt Ring-Span Chord Resolution
@@ -1082,6 +1100,7 @@ kernel void springBoneReferenceRingChords(
     constant ReferenceSyntheticCollider* syntheticColliders [[buffer(16)]],
     constant SpringBoneCollisionAux* collisionAux [[buffer(17)]],
     device const float3* preChordWorldPos [[buffer(18)]],
+    device float4* settledRotations [[buffer(19)]],
     uint tid [[thread_position_in_grid]]
 ) {
     if (tid >= levelSlice.y) return;
@@ -1090,7 +1109,7 @@ kernel void springBoneReferenceRingChords(
     if (params.deltaTime <= 0.0f || enhancedParams.enabled == 0u) return;
 
     ReferenceChainDesc chain = chains[chainIdx];
-    if (chain.boneCount < 2u) return;
+    if (chain.asleep != 0u || chain.boneCount < 2u) return;
     uint2 protection = refProtectionRange(chain.enhancedFlags, enhancedParams);
     if (protection.x == protection.y) return;
     if ((chain.enhancedFlags & kRefChainHasRingNeighbors) == 0u) return;
@@ -1215,7 +1234,7 @@ kernel void springBoneReferenceRingChords(
             float4 swing = springQuatFromTo(joint.boneAxis, localNextTail / localLen);
             newRot = normalize(springQuatMul(joint.initialLocalRotation, swing));
         }
-        outRotations[headIdx] = newRot;
+        settledRotations[headIdx] = outRotations[headIdx] = newRot;
 
         float4x4 headLocalMatrix = refComposeTRS(headT, newRot, headS);
         float4x4 headWorldMatrix = parentWorldMatrix * headLocalMatrix;
