@@ -207,4 +207,46 @@ final class PreviewParityTests: XCTestCase {
             try assertEqual(captures(live, height: 5), captures(reloaded, height: 5), "\(mode.rawValue) far")
         }
     }
+
+    func testSingleSampleQuadDerivativePreservationPolicyAndParity() async throws {
+        XCTAssertTrue(VRMRenderer.requiresDeterministicSingleSampleQuads(deviceName: "Apple Paravirtual device", isSimulator: false))
+        XCTAssertTrue(VRMRenderer.requiresDeterministicSingleSampleQuads(deviceName: "Apple iOS simulator GPU", isSimulator: true))
+        XCTAssertFalse(VRMRenderer.requiresDeterministicSingleSampleQuads(deviceName: "Apple M4 Max", isSimulator: false))
+        XCTAssertFalse(VRMRenderer.requiresDeterministicSingleSampleQuads(deviceName: "Apple A18 Pro GPU", isSimulator: false))
+
+        let avatar = try ParityAvatar()
+        let modelA = try await avatar.direct(device)
+        let modelB = try await avatar.reload(device)
+
+        func makeConfiguredRenderer(_ model: VRMModel, enableMaterialization: Bool, preserveQuads: Bool) -> VRMRenderer {
+            var config = RendererConfig(synchronousSpringBone: true)
+            config.sampleCount = 1
+            config.alphaToCoverageForMASK = false
+            config.colorPixelFormat = .bgra8Unorm
+            config.enableMaterialization = enableMaterialization
+            let r = VRMRenderer(device: device, config: config)
+            r.preserveSingleSampleQuadDerivatives = preserveQuads
+            r.loadModel(model)
+            r.setLight(0, direction: [0.3, -0.4, -0.85], color: [1, 0.97, 0.92], intensity: 1)
+            r.setLight(1, direction: [-0.6, 0, -0.5], color: [0.5, 0.6, 0.9], intensity: 0.4)
+            r.disableLight(2)
+            r.setAmbientColor([0.15, 0.15, 0.18])
+            VRMReviewCamera(target: [0, 1.2, 0], direction: [0.12, 0.05, 1], height: 1.1).apply(to: r, viewport: [640, 384])
+            return r
+        }
+
+        let preserved = makeConfiguredRenderer(modelA, enableMaterialization: false, preserveQuads: true)
+        let hsrDisabledRef = makeConfiguredRenderer(modelB, enableMaterialization: true, preserveQuads: false)
+        let capture = try VRMFrameCapture(device: device, width: 640, height: 384, config: preserved.config)
+
+        for layer in [VRMCaptureLayer.beauty, .surfacesOnly] {
+            let a = try capture.capture([preserved], layer: layer)
+            let b = try capture.capture([hsrDisabledRef], layer: layer)
+            let diff = try XCTUnwrap(VRMFrameDifference(a, b, threshold: 0))
+            XCTAssertEqual(
+                diff.maximum, 0,
+                "Single-sample specialized OPAQUE with preserveSingleSampleQuadDerivatives=true must match per-triangle 2x2 quad shading on \(layer.rawValue): \(diff)"
+            )
+        }
+    }
 }

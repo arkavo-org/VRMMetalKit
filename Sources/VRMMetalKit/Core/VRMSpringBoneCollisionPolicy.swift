@@ -22,7 +22,8 @@ import Foundation
 /// The default ``automatic`` policy preserves each integration mode's default
 /// collision behavior:
 /// - ``VRMSpringBoneIntegrationMode/pbd`` resolves to ``enhanced``.
-/// - ``VRMSpringBoneIntegrationMode/vrm1Reference`` resolves to ``standard``.
+/// - ``VRMSpringBoneIntegrationMode/vrm1Reference`` and
+///   ``VRMSpringBoneIntegrationMode/vrm1Fixed60`` resolve to ``standard``.
 ///
 /// Select ``standard`` to evaluate authored `VRMC_springBone` colliders only
 /// (disabling synthetic body colliders, swept continuous collision, skirt
@@ -36,7 +37,8 @@ import Foundation
 public enum VRMSpringBoneCollisionPolicy: String, Sendable, Equatable, Codable, CaseIterable {
     /// Uses the default collision policy for the active ``VRMSpringBoneIntegrationMode``:
     /// ``enhanced`` for ``VRMSpringBoneIntegrationMode/pbd`` and ``standard`` for
-    /// ``VRMSpringBoneIntegrationMode/vrm1Reference``.
+    /// ``VRMSpringBoneIntegrationMode/vrm1Reference`` and
+    /// ``VRMSpringBoneIntegrationMode/vrm1Fixed60``.
     case automatic
     /// Evaluates authored `VRMC_springBone` colliders only.
     case standard
@@ -52,7 +54,7 @@ public enum VRMSpringBoneCollisionPolicy: String, Sendable, Equatable, Codable, 
             switch integrationMode {
             case .pbd:
                 return .enhanced
-            case .vrm1Reference:
+            case .vrm1Reference, .vrm1Fixed60:
                 return .standard
             }
         case .standard:

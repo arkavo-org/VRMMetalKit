@@ -22,32 +22,245 @@ import simd
 /// Collision protection is configured independently through
 /// ``VRMSpringBoneCollisionPolicy`` on ``VRMRenderer/springBoneCollisionPolicy``.
 ///
-/// The default ``pbd`` path runs VRMMetalKit's GPU XPBD fixed-substep solver,
-/// preserving existing behavior for production clients.
-///
-/// Opt into ``vrm1Reference`` for cross-player calibration against UniVRM and
-/// three-vrm. It implements the non-normative `VRMC_springBone` 1.0 reference
-/// Verlet algorithm directly with each frame's `deltaTime`, center-space
-/// inertia `(currentTail - prevTail) * (1 - dragForce)`, world-space
-/// directional stiffness `worldBoneAxis * stiffness * deltaTime` and gravity
-/// `gravityDir * gravityPower * deltaTime`, length projection before collision
-/// and after each colliding collider in exact authored group order, topological
-/// parent-before-child evaluation for nested spring chains, and deadzone-free
-/// quaternion writeback.
+/// - ``pbd`` (default): runs VRMMetalKit's GPU XPBD fixed-substep solver at
+///   ``VRMRenderer/springBoneQuality``'s substep cadence, preserving the explicit
+///   compatibility path for existing hair and cloth assets.
+/// - ``vrm1Reference``: implements the non-normative `VRMC_springBone` 1.0
+///   reference Verlet algorithm directly with each frame's raw `deltaTime` for
+///   cross-player parity against UniVRM and three-vrm.
+/// - ``vrm1Fixed60``: executes the same `VRMC_springBone` 1.0 reference Verlet
+///   algorithm on a fixed 60 Hz (`1/60 s`) timestep accumulator with substep
+///   transform interpolation, keeping a calibrated 60 Hz spring response (with
+///   physical `1 / L` inverse rest-length scaling) across 30/60/120 Hz
+///   presentation rates and across render quality tiers (`springBoneQuality`,
+///   except `.off`).
 ///
 /// Non-spec PBD force and crowd extensions — wind forces, `characterVelocity`
 /// inertia, and cross-avatar/external colliders (`setExternalColliders`,
-/// `joinContactGroup`) — are intentionally not applied in ``vrm1Reference``
-/// mode and log a one-time diagnostic warning when set.
+/// `joinContactGroup`) — are intentionally not applied in ``vrm1Reference`` or
+/// ``vrm1Fixed60`` mode and log a one-time diagnostic warning when set.
 public enum VRMSpringBoneIntegrationMode: String, Sendable, Equatable, Codable, CaseIterable {
-    /// VRMMetalKit's default GPU XPBD fixed-substep solver.
+    /// VRMMetalKit's default GPU XPBD fixed-substep solver (compatibility path for
+    /// existing hair and cloth).
     case pbd
-    /// Explicit `VRMC_springBone` 1.0 reference Verlet integration path.
+    /// Explicit `VRMC_springBone` 1.0 reference Verlet integration path stepped once
+    /// per frame with raw `deltaTime`.
     case vrm1Reference
+    /// Calibrated 60 Hz fixed-timestep `VRMC_springBone` 1.0 reference Verlet path,
+    /// invariant to presentation frame rate and `springBoneQuality` tier (except `.off`).
+    case vrm1Fixed60
+
+    /// `true` for integration modes backed by the `VRMC_springBone` 1.0 reference
+    /// Verlet solver (``vrm1Reference`` and ``vrm1Fixed60``).
+    var usesReferenceSolver: Bool {
+        switch self {
+        case .pbd:
+            return false
+        case .vrm1Reference, .vrm1Fixed60:
+            return true
+        }
+    }
+}
+
+/// Per-chain travel limit enforced on the final SpringBone pose after collision
+/// resolution and length projection across all ``VRMSpringBoneIntegrationMode`` modes.
+///
+/// Both angular (cone half-angle around each segment's bind direction) and linear
+/// (chordal tail displacement on the bone sphere relative to the segment's bind-pose
+/// tail target) bounds may be specified; when both or an authored joint `angleLimit`
+/// are present, the tightest active bound wins while preserving exact bone length.
+public struct VRMSpringBoneChainTravelLimit: Sendable, Equatable, Hashable, Codable {
+    /// Maximum swing half-angle in radians from each segment's bind direction.
+    /// Non-positive or `nil` values leave angular travel unconstrained.
+    public var maxAngleRadians: Float?
+
+    /// Maximum chordal displacement in metres from each segment's bind-pose tail
+    /// target on its bone sphere. Converted per segment into the length-preserving
+    /// cone half-angle `2 * asin(clamp(d / (2 * L), 0, 1))`.
+    /// Non-positive or `nil` values leave linear travel unconstrained.
+    public var maxDisplacementMeters: Float?
+
+    public init(
+        maxAngleRadians: Float? = nil,
+        maxDisplacementMeters: Float? = nil
+    ) {
+        self.maxAngleRadians = maxAngleRadians
+        self.maxDisplacementMeters = maxDisplacementMeters
+    }
+
+    /// Creates an angular travel limit in radians.
+    public static func angle(radians: Float) -> VRMSpringBoneChainTravelLimit {
+        VRMSpringBoneChainTravelLimit(maxAngleRadians: radians)
+    }
+
+    /// Creates an angular travel limit in degrees.
+    public static func angle(degrees: Float) -> VRMSpringBoneChainTravelLimit {
+        VRMSpringBoneChainTravelLimit(maxAngleRadians: degrees * .pi / 180.0)
+    }
+
+    /// Creates a linear tail-displacement travel limit in metres.
+    public static func displacement(meters: Float) -> VRMSpringBoneChainTravelLimit {
+        VRMSpringBoneChainTravelLimit(maxDisplacementMeters: meters)
+    }
+
+    /// Resolves the effective length-preserving cone half-angle (in radians) for a
+    /// segment of length `boneLength` and authored `authoredAngleLimit` (`0` = none).
+    /// Returns `0` when no active bound restricts the segment below `π`.
+    public func effectiveAngleLimit(boneLength: Float, authoredAngleLimit: Float = 0) -> Float {
+        var best: Float = .pi
+        var hasLimit = false
+
+        if authoredAngleLimit.isFinite && authoredAngleLimit > 1e-4 {
+            best = min(best, authoredAngleLimit)
+            hasLimit = true
+        }
+        if let angle = maxAngleRadians, angle.isFinite && angle > 1e-4 {
+            best = min(best, angle)
+            hasLimit = true
+        }
+        if let disp = maxDisplacementMeters, disp.isFinite && disp > 0, boneLength > 1e-6 {
+            let ratio = min(max(disp / (2.0 * boneLength), 0.0), 1.0)
+            let dispAngle = 2.0 * asin(ratio)
+            if dispAngle < .pi - 1e-5 {
+                best = min(best, max(dispAngle, 1.01e-4))
+                hasLimit = true
+            }
+        }
+
+        guard hasLimit, best < .pi - 1e-5 else { return 0 }
+        return best
+    }
+}
+
+/// Raw GPU solver position snapshot for one SpringBone chain after the most
+/// recent completed simulation step (post-collision, post-length-projection,
+/// and post-travel-limit, unaffected by PBD rotation writeback thresholds).
+public struct VRMSpringBoneChainSolverSnapshot: Sendable, Equatable {
+    /// Chain index in the active layout (`0 ..< chainCount`).
+    public var chainIndex: Int
+    /// Authored spring chain name, if present.
+    public var chainName: String?
+    /// Integration mode that produced this snapshot.
+    public var integrationMode: VRMSpringBoneIntegrationMode
+    /// World-space solver positions for every joint in the chain (`[root, ..., tip]`).
+    public var worldPositions: [SIMD3<Float>]
+    /// Previous-step world-space solver positions for every joint in the chain.
+    public var previousWorldPositions: [SIMD3<Float>]
+    /// Bind-pose (rest) world-space target positions for every joint in the chain,
+    /// anchored at the current frame's root and parent transforms.
+    public var restWorldPositions: [SIMD3<Float>]
+    /// World-space unit bind direction for each segment (`0 ..< max(0, worldPositions.count - 1)`),
+    /// matching the direction used by stiffness and travel-limit enforcement.
+    public var segmentBindDirections: [SIMD3<Float>]
+    /// World-space bind rest length for each joint (`0` for root, segment length for tails).
+    public var restLengths: [Float]
+
+    public init(
+        chainIndex: Int,
+        chainName: String?,
+        integrationMode: VRMSpringBoneIntegrationMode,
+        worldPositions: [SIMD3<Float>],
+        previousWorldPositions: [SIMD3<Float>],
+        restWorldPositions: [SIMD3<Float>],
+        segmentBindDirections: [SIMD3<Float>],
+        restLengths: [Float]
+    ) {
+        self.chainIndex = chainIndex
+        self.chainName = chainName
+        self.integrationMode = integrationMode
+        self.worldPositions = worldPositions
+        self.previousWorldPositions = previousWorldPositions
+        self.restWorldPositions = restWorldPositions
+        self.segmentBindDirections = segmentBindDirections
+        self.restLengths = restLengths
+    }
+
+    /// Signed world-space offset of the terminal tip relative to its bind-pose rest position
+    /// (`tipWorldPosition - tipRestWorldPosition`), or `.zero` if the chain is empty.
+    public var tipOffsetFromRest: SIMD3<Float> {
+        guard let tip = worldPositions.last, let rest = restWorldPositions.last else { return .zero }
+        return tip - rest
+    }
+
+    /// World-space distance from the terminal tip to its bind-pose rest position.
+    public var tipDisplacementFromRest: Float {
+        simd_length(tipOffsetFromRest)
+    }
+
+    /// Actual world-space length of segment `segmentIndex` (`head -> tail`), or `0` if out of range.
+    public func segmentLength(at segmentIndex: Int) -> Float {
+        guard segmentIndex >= 0, segmentIndex + 1 < worldPositions.count else { return 0 }
+        return simd_distance(worldPositions[segmentIndex], worldPositions[segmentIndex + 1])
+    }
+
+    /// Swing angle in radians of segment `segmentIndex` relative to its world-space
+    /// bind direction, or `0` if out of range or degenerate.
+    public func segmentSwingAngleRadians(at segmentIndex: Int) -> Float {
+        guard segmentIndex >= 0,
+              segmentIndex + 1 < worldPositions.count,
+              segmentIndex < segmentBindDirections.count else {
+            return 0
+        }
+        let delta = worldPositions[segmentIndex + 1] - worldPositions[segmentIndex]
+        let len = simd_length(delta)
+        guard len > 1e-6 else { return 0 }
+        let dir = delta / len
+        let bindDir = segmentBindDirections[segmentIndex]
+        guard simd_length_squared(bindDir) > 1e-6 else { return 0 }
+        let cosTheta = min(max(simd_dot(dir, simd_normalize(bindDir)), -1.0), 1.0)
+        return acos(cosTheta)
+    }
+
+    /// Chordal displacement in metres of segment `segmentIndex`'s tail from its
+    /// segment-local bind-pose target (`head + bindDir * restLength`).
+    public func segmentDisplacementFromBindTarget(at segmentIndex: Int) -> Float {
+        guard segmentIndex >= 0,
+              segmentIndex + 1 < worldPositions.count,
+              segmentIndex < segmentBindDirections.count,
+              segmentIndex + 1 < restLengths.count else {
+            return 0
+        }
+        let head = worldPositions[segmentIndex]
+        let tail = worldPositions[segmentIndex + 1]
+        let bindTarget = head + segmentBindDirections[segmentIndex] * restLengths[segmentIndex + 1]
+        return simd_distance(tail, bindTarget)
+    }
+}
+
+/// One frame's recorded entry in a SpringBone solver position trace for offline tuning.
+public struct VRMSpringBoneSolverTraceSample: Sendable, Equatable {
+    /// Monotonic simulation time in seconds accumulated across recorded steps.
+    public var time: TimeInterval
+    /// Frame delta time passed to the simulation step.
+    public var deltaTime: TimeInterval
+    /// Active integration mode for this frame.
+    public var integrationMode: VRMSpringBoneIntegrationMode
+    /// Active quality tier for this frame.
+    public var quality: VRMConstants.SpringBoneQuality
+    /// Number of physics substeps executed during this frame.
+    public var substepsExecuted: Int
+    /// Per-chain raw GPU solver snapshots after this frame's final step.
+    public var chains: [VRMSpringBoneChainSolverSnapshot]
+
+    public init(
+        time: TimeInterval,
+        deltaTime: TimeInterval,
+        integrationMode: VRMSpringBoneIntegrationMode,
+        quality: VRMConstants.SpringBoneQuality,
+        substepsExecuted: Int,
+        chains: [VRMSpringBoneChainSolverSnapshot]
+    ) {
+        self.time = time
+        self.deltaTime = deltaTime
+        self.integrationMode = integrationMode
+        self.quality = quality
+        self.substepsExecuted = substepsExecuted
+        self.chains = chains
+    }
 }
 
 /// Per-segment diagnostic snapshot captured during a ``VRMSpringBoneIntegrationMode/vrm1Reference``
-/// simulation step.
+/// or ``VRMSpringBoneIntegrationMode/vrm1Fixed60`` simulation step.
 ///
 /// Records the length-projected world-space tail position of a joint pair
 /// (`head -> tail`) immediately before collision resolution and after each

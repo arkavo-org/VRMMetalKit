@@ -88,6 +88,11 @@ struct CenterDeltaRecord {
     float4x4 delta;
 };
 
+struct TravelLimitChainDesc {
+    uint boneStart;
+    uint boneCount;
+};
+
 // VRMC_springBone 1.0 reference integration payload types.
 // Layouts must match the Swift *GPU mirrors in SpringBoneComputeSystem.swift.
 struct ReferenceStepParams {

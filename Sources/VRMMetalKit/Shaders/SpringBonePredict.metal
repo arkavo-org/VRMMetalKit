@@ -202,10 +202,11 @@ kernel void springBonePredict(
         stiffness *= settlingStiffnessScale;
 
         if (stiffness > 0.001) {
-            // PBD stiffness: blend factor determines % of error corrected per substep
-            // K=0.15 tuned so: stiffness=1.0 → 15% correction, stiffness=0.1 → 1.5% correction
-            // This is dt-independent and consistent across frame rates
-            stiffnessBlendFactor = stiffness * 0.15;
+            // PBD stiffness: blend factor determines % of error corrected per substep.
+            // K=0.15 tuned so: stiffness=1.0 → 15% correction, stiffness=0.1 → 1.5% correction.
+            // Clamp to 1.0 so high VRM 1.0 stiffness (> 6.67) snaps to rest instead of
+            // extrapolating past stiffnessTargetPos via mix(newPos, target, >1.0).
+            stiffnessBlendFactor = min(stiffness * 0.15, 1.0);
         }
     }
 

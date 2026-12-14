@@ -87,27 +87,65 @@ Spring parameters are interrelated, and that is the single biggest pitfall when 
 
 When you do have to tune, work in the order **drag → stiffness → gravity**: damping first so chains stop ringing, then stiffness to set the response curve, and gravity last because it changes the equilibrium that the first two parameters were tuned against. Record the baseline values before you start so you can revert.
 
-## VRMC_springBone 1.0 reference integration mode and collision policy
+## Integration modes, quality tiers, and collision policy
 
 Numerical integration (``VRMRenderer/springBoneIntegrationMode``) and collision protection (``VRMRenderer/springBoneCollisionPolicy``) are configured independently:
 
-- ``VRMSpringBoneCollisionPolicy/automatic`` (default): resolves to ``VRMSpringBoneCollisionPolicy/enhanced`` for ``VRMSpringBoneIntegrationMode/pbd`` and ``VRMSpringBoneCollisionPolicy/standard`` for ``VRMSpringBoneIntegrationMode/vrm1Reference``.
+- ``VRMSpringBoneCollisionPolicy/automatic`` (default): resolves to ``VRMSpringBoneCollisionPolicy/enhanced`` for ``VRMSpringBoneIntegrationMode/pbd`` and ``VRMSpringBoneCollisionPolicy/standard`` for ``VRMSpringBoneIntegrationMode/vrm1Reference`` and ``VRMSpringBoneIntegrationMode/vrm1Fixed60``.
 - ``VRMSpringBoneCollisionPolicy/standard``: evaluates authored `VRMC_springBone` colliders only, disabling synthetic body colliders, swept continuous collision, skirt ring-span chords, and segment contacts without reloading the model.
 - ``VRMSpringBoneCollisionPolicy/enhanced``: enables VRMMetalKit's collision protection layer alongside authored colliders (models loaded with `VRMLoadingOptions(augmentSpringBoneColliders: false)` retain their load-time opt-out and log a one-time diagnostic warning).
 
-For cross-player calibration against UniVRM and three-vrm, opt into ``VRMSpringBoneIntegrationMode/vrm1Reference`` on ``VRMRenderer/springBoneIntegrationMode`` (defaults to ``VRMSpringBoneIntegrationMode/pbd`` to preserve existing GPU XPBD behavior):
+### Default `.pbd` mapping and compatibility path
+
+``VRMSpringBoneIntegrationMode/pbd`` is the default compatibility path for existing hair and cloth assets. Each fixed substep (`dtSub = 1 / springBoneQuality.substepRateHz`) runs:
+
+1. **Verlet inertia & drag:** `dragFactor = clamp(1 - effectiveDrag * dtSub * 60, 0.01, 1.0)` and `newPos = pos + velocity * dragFactor + external * dtSub`.
+2. **Positional stiffness blend:** `stiffnessBlendFactor = min(stiffness * 0.15, 1.0)` applied via `mix(newPos, stiffnessTargetPos, stiffnessBlendFactor)`. Clamping to `1.0` prevents joints with high VRM 1.0 stiffness (`> 6.67`) from overshooting past the bind target.
+3. **Distance & collision projection:** Hard rest-length projection followed by authored/synthetic collision resolution.
+
+Because the `.pbd` stiffness blend is a per-substep fractional pull toward `stiffnessTargetPos` with neither a `dtSub` time factor nor the `1 / L` inverse rest-length scaling of a directional pull followed by projection, **changing `VRMRenderer/springBoneQuality` changes spring frequency and peak displacement in `.pbd` mode** (for example, at `stiffness = 1.0, drag = 0.4`, `.medium` 60 Hz oscillates near ~2.95 Hz while `.ultra` 120 Hz oscillates near ~7.30 Hz, independent of segment length). Keep `.pbd` when reproducing legacy hair and cloth tuned against VRMMetalKit's XPBD solver.
+
+### Calibrated 60 Hz mode (`.vrm1Fixed60`) and raw-deltaTime reference mode (`.vrm1Reference`)
+
+To keep a calibrated 60 Hz `VRMC_springBone` 1.0 spring response — with physical `1 / L` rest-length dependence — invariant across **both** presentation frame rates (30 / 60 / 120 Hz) and render quality tiers (``VRMRenderer/springBoneQuality`` `.low`, `.medium`, `.high`, `.ultra`, `.extreme`; `.off` still disables simulation), opt into ``VRMSpringBoneIntegrationMode/vrm1Fixed60``:
 
 ```swift
 var config = RendererConfig()
 config.synchronousSpringBone = true
 let renderer = VRMRenderer(device: device, config: config)
 renderer.enableSpringBone = true
-renderer.springBoneIntegrationMode = .vrm1Reference
-renderer.springBoneCollisionPolicy = .standard
+renderer.springBoneIntegrationMode = .vrm1Fixed60
+renderer.springBoneCollisionPolicy = .standard // or .enhanced for VMK body protection
 renderer.loadModelWithoutWarmup(model)
 ```
 
-In ``VRMSpringBoneIntegrationMode/vrm1Reference`` mode, each frame runs a single Verlet step using the supplied `deltaTime` directly (no fixed-rate substep resampling), evaluates nested chains in topological parent-before-child order, computes center-space inertia `(currentTail - prevTail) * (1 - dragForce)`, applies world-space directional stiffness `worldBoneAxis * stiffness * deltaTime` and gravity `gravityDir * gravityPower * deltaTime`, projects tail length before collision and after each colliding authored collider in `(colliderGroup, collider)` order (including bound host colliders for cosmetic attachments), solves any `VRMC_node_constraint` helpers before the spring step, and writes back exact quaternions without deadzone blending. When ``VRMRenderer/springBoneCollisionPolicy`` resolves to ``VRMSpringBoneCollisionPolicy/enhanced``, an additional protection stage runs strictly after authored colliders — adding synthetic body colliders, relative-motion swept sphere and capsule detection, exact length-preserving sphere/capsule/tangent-cone resolution, center-space contact velocity correction, garment segment-span protection, and a race-free skirt ring-span chord pass — while remaining bit-identical to ``VRMSpringBoneCollisionPolicy/standard`` whenever enhanced protection makes no correction. Set ``VRMRenderer/captureSpringBoneReferenceTrace`` to inspect pre-collider and post-each-collider length-projected tails via ``VRMRenderer/latestSpringBoneReferenceTrace``. Non-spec PBD force and crowd extensions — wind (`applySpringBoneForce(wind:)`), `characterVelocity`, and foreign/external colliders (`setExternalColliders`, `joinContactGroup`) — are intentionally ignored in `.vrm1Reference` mode and emit a one-time diagnostic warning if supplied.
+For raw frame-by-frame cross-player calibration against UniVRM and three-vrm (where each frame runs a single Verlet step with the caller's exact `deltaTime` and no fixed-rate accumulator), opt into ``VRMSpringBoneIntegrationMode/vrm1Reference``.
+
+Both ``VRMSpringBoneIntegrationMode/vrm1Reference`` and ``VRMSpringBoneIntegrationMode/vrm1Fixed60`` evaluate nested chains in topological parent-before-child order, compute center-space inertia `(currentTail - prevTail) * (1 - dragForce)`, apply world-space directional stiffness `worldBoneAxis * stiffness * dt` and gravity `gravityDir * gravityPower * dt`, project tail length before collision and after each colliding authored collider in `(colliderGroup, collider)` order (including bound host colliders for cosmetic attachments), solve any `VRMC_node_constraint` helpers before the spring step, and write back exact quaternions without deadzone blending. When ``VRMRenderer/springBoneCollisionPolicy`` resolves to ``VRMSpringBoneCollisionPolicy/enhanced``, an additional protection stage runs strictly after authored colliders — adding synthetic body colliders, relative-motion swept sphere and capsule detection, exact length-preserving sphere/capsule/tangent-cone resolution, center-space contact velocity correction, garment segment-span protection, and a race-free skirt ring-span chord pass — while remaining bit-identical to ``VRMSpringBoneCollisionPolicy/standard`` whenever enhanced protection makes no correction. Set ``VRMRenderer/captureSpringBoneReferenceTrace`` to inspect pre-collider and post-each-collider length-projected tails via ``VRMRenderer/latestSpringBoneReferenceTrace``. Non-spec PBD force and crowd extensions — wind (`applySpringBoneForce(wind:)`), `characterVelocity`, and foreign/external colliders (`setExternalColliders`, `joinContactGroup`) — are intentionally ignored in reference modes and emit a one-time diagnostic warning if supplied.
+
+## Per-chain travel limits and solver position trace
+
+For offline tuning and bounded secondary motion, configure per-chain travel limits via ``VRMRenderer/springBoneChainTravelLimits`` (or ``VRMRenderer/setSpringBoneTravelLimit(_:forChainNamed:)``) using ``VRMSpringBoneChainTravelLimit``:
+
+```swift
+// Bound chain 0 to 12° of swing (or 15 mm of chordal travel on its bone sphere).
+renderer.springBoneChainTravelLimits[0] = .angle(degrees: 12)
+renderer.springBoneChainTravelLimits[1] = .displacement(meters: 0.015)
+```
+
+Travel limits are enforced on the **final pose after collision resolution and length projection** across `.pbd`, `.vrm1Reference`, and `.vrm1Fixed60`, preserving exact segment length while keeping swing angle and chordal tail displacement within the configured bound.
+
+In `.pbd` mode, node rotation writeback applies a small-angle stabilization threshold (`dot(initialAxis, targetDir) > 0.9998`, ~1.15°, corresponding to ~1.4 mm on a 7 cm bone) that can hide the final millimetres of free decay when measuring `VRMNode/worldPosition` directly. To inspect raw GPU solver positions unaffected by writeback thresholds across any mode, read ``VRMRenderer/latestSpringBoneSolverSnapshot`` or enable multi-frame recording via ``VRMRenderer/recordSpringBoneSolverTrace`` and read ``VRMRenderer/springBoneSolverTrace``:
+
+```swift
+renderer.recordSpringBoneSolverTrace = true
+renderer.clearSpringBoneSolverTrace()
+// Step offline frames via advanceSimulation(commandBuffer:)...
+for sample in renderer.springBoneSolverTrace {
+    let tipOffset = sample.chains[0].tipOffsetFromRest
+    // Exact signed tip offset in metres relative to the current anchor rest pose.
+}
+```
 
 ## Topics
 
@@ -133,7 +171,16 @@ In ``VRMSpringBoneIntegrationMode/vrm1Reference`` mode, each frame runs a single
 - ``VRMRenderer/applySpringBoneForce(gravity:wind:duration:)``
 - ``VRMSpringBoneIntegrationMode``
 - ``VRMSpringBoneCollisionPolicy``
+- ``VRMSpringBoneChainTravelLimit``
+- ``VRMSpringBoneChainSolverSnapshot``
+- ``VRMSpringBoneSolverTraceSample``
 - ``VRMSpringBoneReferenceSegmentTrace``
+- ``VRMRenderer/springBoneChainTravelLimits``
+- ``VRMRenderer/setSpringBoneTravelLimit(_:forChainNamed:)``
+- ``VRMRenderer/latestSpringBoneSolverSnapshot``
+- ``VRMRenderer/recordSpringBoneSolverTrace``
+- ``VRMRenderer/springBoneSolverTrace``
+- ``VRMRenderer/clearSpringBoneSolverTrace()``
 
 ### Cross-avatar & external collision
 

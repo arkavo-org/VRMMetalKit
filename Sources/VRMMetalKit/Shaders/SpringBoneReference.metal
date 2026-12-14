@@ -1014,6 +1014,11 @@ kernel void springBoneReferenceStep(
             }
         }
 
+        // Final travel-limit and length projection after all authored and enhanced colliders.
+        if (joint.angleLimit > 1e-4f) {
+            nextTail = refProjectTail(nextTail, headWorldPos, boneLength, worldSpaceBoneAxis, joint.angleLimit);
+        }
+
         // 5. Persist center-space tail state (with gated contact velocity correction),
         //    per-frame readback snapshot, and world-space positions.
         float3 newCurrTailCenter = (chain.worldToCenter * float4(nextTail, 1.0f)).xyz;
@@ -1181,6 +1186,10 @@ kernel void springBoneReferenceRingChords(
                     worldSpaceBoneAxis, joint.angleLimit, syntheticHitRadius,
                     col, false, false);
             }
+        }
+
+        if (joint.angleLimit > 1e-4f) {
+            nextTail = refProjectTail(nextTail, headWorldPos, boneLength, worldSpaceBoneAxis, joint.angleLimit);
         }
 
         chainModified = true;

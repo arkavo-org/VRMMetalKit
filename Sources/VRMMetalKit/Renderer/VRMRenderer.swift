@@ -753,9 +753,12 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
     /// Selects the SpringBone numerical integration path.
     ///
     /// Defaults to ``VRMSpringBoneIntegrationMode/pbd`` to preserve VRMMetalKit's
-    /// existing GPU XPBD fixed-substep behavior. Set to
-    /// ``VRMSpringBoneIntegrationMode/vrm1Reference`` for cross-player calibration
-    /// against UniVRM and three-vrm.
+    /// existing GPU XPBD fixed-substep behavior for hair and cloth. Set to
+    /// ``VRMSpringBoneIntegrationMode/vrm1Reference`` for raw-`deltaTime`
+    /// cross-player parity against UniVRM and three-vrm, or
+    /// ``VRMSpringBoneIntegrationMode/vrm1Fixed60`` to keep a calibrated 60 Hz
+    /// VRM 1.0 spring response (with physical `1 / L` length scaling) invariant
+    /// across presentation rates and ``springBoneQuality`` tiers.
     ///
     /// This property does not acquire the model lock or touch GPU buffers; changes
     /// take effect safely under the model lock on the next draw, simulation step,
@@ -769,7 +772,8 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
     /// ``VRMSpringBoneCollisionPolicy/enhanced`` for
     /// ``VRMSpringBoneIntegrationMode/pbd`` and
     /// ``VRMSpringBoneCollisionPolicy/standard`` for
-    /// ``VRMSpringBoneIntegrationMode/vrm1Reference``.
+    /// ``VRMSpringBoneIntegrationMode/vrm1Reference`` and
+    /// ``VRMSpringBoneIntegrationMode/vrm1Fixed60``.
     ///
     /// This property does not acquire the model lock or touch GPU buffers; changes
     /// take effect safely under the model lock on the next draw, simulation step,
@@ -783,17 +787,90 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
         springBoneCollisionPolicy.resolved(for: springBoneIntegrationMode)
     }
 
-    /// When `true` and ``springBoneIntegrationMode`` is
-    /// ``VRMSpringBoneIntegrationMode/vrm1Reference``, captures per-segment
+    /// Per-chain travel limits keyed by chain index (`0 ..< chainCount` in the
+    /// active spring layout: host `model.springBone.springs` followed by attached
+    /// cosmetic springs).
+    ///
+    /// Enforced on the final pose after collision resolution and length projection
+    /// across every ``VRMSpringBoneIntegrationMode`` (`.pbd`, `.vrm1Reference`,
+    /// and `.vrm1Fixed60`). Changes take effect safely on the next simulation step,
+    /// warmup, or ``commitSpringBoneChanges()`` without reloading the model.
+    public var springBoneChainTravelLimits: [Int: VRMSpringBoneChainTravelLimit] = [:]
+
+    /// Assigns or removes a travel limit for every host or attached spring chain
+    /// matching `name`. Requires a model to be loaded (`loadModel(_:)`).
+    ///
+    /// - Returns: The chain indices updated.
+    @discardableResult
+    public func setSpringBoneTravelLimit(
+        _ limit: VRMSpringBoneChainTravelLimit?,
+        forChainNamed name: String
+    ) -> [Int] {
+        guard let model else { return [] }
+        let matchedIndices: [Int] = model.withLock {
+            var indices: [Int] = []
+            var cursor = 0
+            if let springs = model.springBone?.springs {
+                for spring in springs {
+                    if spring.name == name {
+                        indices.append(cursor)
+                    }
+                    cursor += 1
+                }
+            }
+            for attachment in model.attachments {
+                guard let springs = attachment.springBone?.springs else { continue }
+                for spring in springs {
+                    if spring.name == name {
+                        indices.append(cursor)
+                    }
+                    cursor += 1
+                }
+            }
+            return indices
+        }
+        for idx in matchedIndices {
+            springBoneChainTravelLimits[idx] = limit
+        }
+        return matchedIndices
+    }
+
+    /// When `true` and ``springBoneIntegrationMode`` uses the reference solver
+    /// (``VRMSpringBoneIntegrationMode/vrm1Reference`` or
+    /// ``VRMSpringBoneIntegrationMode/vrm1Fixed60``), captures per-segment
     /// length-projected tail positions before collision and after each collider
     /// into ``latestSpringBoneReferenceTrace``.
     public var captureSpringBoneReferenceTrace: Bool = false
 
     /// Most recently captured per-segment reference step trace when
-    /// ``captureSpringBoneReferenceTrace`` is enabled in
-    /// ``VRMSpringBoneIntegrationMode/vrm1Reference`` mode.
+    /// ``captureSpringBoneReferenceTrace`` is enabled in a reference solver mode.
     public var latestSpringBoneReferenceTrace: [VRMSpringBoneReferenceSegmentTrace] {
         springBoneComputeSystem?.latestReferenceStepTrace ?? []
+    }
+
+    /// Most recent raw GPU solver position snapshot for every active SpringBone
+    /// chain, captured directly from the solver's final post-collision,
+    /// post-length-projection, and post-travel-limit state (unaffected by PBD
+    /// rotation writeback deadzones).
+    public var latestSpringBoneSolverSnapshot: [VRMSpringBoneChainSolverSnapshot] {
+        springBoneComputeSystem?.latestSolverSnapshot() ?? []
+    }
+
+    /// When `true`, appends a ``VRMSpringBoneSolverTraceSample`` containing raw
+    /// GPU solver positions for every chain on each simulation step into
+    /// ``springBoneSolverTrace``. Defaults to `false` for zero runtime overhead.
+    public var recordSpringBoneSolverTrace: Bool = false
+
+    /// Accumulated trace of raw GPU solver positions recorded while
+    /// ``recordSpringBoneSolverTrace`` is `true` (for offline tuning and decay analysis).
+    public private(set) var springBoneSolverTrace: [VRMSpringBoneSolverTraceSample] = []
+
+    private var springBoneSolverTraceElapsedTime: TimeInterval = 0
+
+    /// Clears ``springBoneSolverTrace`` and resets its accumulated simulation clock to zero.
+    public func clearSpringBoneSolverTrace() {
+        springBoneSolverTrace.removeAll(keepingCapacity: true)
+        springBoneSolverTraceElapsedTime = 0
     }
 
     /// Runtime clamps applied to spring-bone joint parameters at `loadModel` time.
@@ -925,7 +1002,9 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
         springBoneComputeSystem?.integrationMode = springBoneIntegrationMode
         springBoneComputeSystem?.collisionPolicy = springBoneCollisionPolicy
         springBoneComputeSystem?.captureReferenceTrace = captureSpringBoneReferenceTrace
+        springBoneComputeSystem?.setChainTravelLimits(springBoneChainTravelLimits)
         springBoneComputeSystem?.warmupPhysics(model: model, steps: steps)
+        springBoneComputeSystem?.captureSolverSnapshot(model: model)
     }
 
     /// When spring simulation is enabled, uploads pending spring edits and runs
@@ -940,7 +1019,9 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
             springBoneComputeSystem?.integrationMode = springBoneIntegrationMode
             springBoneComputeSystem?.collisionPolicy = springBoneCollisionPolicy
             springBoneComputeSystem?.captureReferenceTrace = captureSpringBoneReferenceTrace
+            springBoneComputeSystem?.setChainTravelLimits(springBoneChainTravelLimits)
             springBoneComputeSystem?.warmupPhysics(model: model, steps: steps)
+            springBoneComputeSystem?.captureSolverSnapshot(model: model)
         }
     }
 
@@ -952,6 +1033,7 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
             springBoneComputeSystem?.integrationMode = springBoneIntegrationMode
             springBoneComputeSystem?.collisionPolicy = springBoneCollisionPolicy
             springBoneComputeSystem?.captureReferenceTrace = captureSpringBoneReferenceTrace
+            springBoneComputeSystem?.setChainTravelLimits(springBoneChainTravelLimits)
             try springBoneComputeSystem?.rebuildSpringBoneData(model: model, warmupNewChainSteps: 15)
         } catch {
             vrmLogPhysics("⚠️ [VRMRenderer] Dynamic SpringBone rebuild failed: \(error)")
@@ -1287,6 +1369,7 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
             springBoneCompute.integrationMode = self.springBoneIntegrationMode
             springBoneCompute.collisionPolicy = self.springBoneCollisionPolicy
             springBoneCompute.captureReferenceTrace = self.captureSpringBoneReferenceTrace
+            springBoneCompute.setChainTravelLimits(self.springBoneChainTravelLimits)
             try springBoneCompute.rebuildSpringBoneData(
                 model: model,
                 warmupNewChainSteps: warmupNewChainSteps,
@@ -1510,8 +1593,29 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
         self.init(device: device, config: config, managePipelineArchive: true)
     }
 
+    /// Whether single-sample opaque MToon pipelines opt into per-triangle 2×2
+    /// quad derivatives to avoid non-deterministic Apple TBDR cross-triangle
+    /// HSR quad merging on virtualized/simulator GPUs.
+    var preserveSingleSampleQuadDerivatives: Bool
+
+    static func requiresDeterministicSingleSampleQuads(deviceName: String, isSimulator: Bool) -> Bool {
+        if isSimulator {
+            return true
+        }
+        return deviceName.localizedCaseInsensitiveContains("paravirtual")
+    }
+
+    static func requiresDeterministicSingleSampleQuads(device: MTLDevice) -> Bool {
+        #if targetEnvironment(simulator)
+        return requiresDeterministicSingleSampleQuads(deviceName: device.name, isSimulator: true)
+        #else
+        return requiresDeterministicSingleSampleQuads(deviceName: device.name, isSimulator: false)
+        #endif
+    }
+
     init(device: MTLDevice, config: RendererConfig, managePipelineArchive: Bool) {
         self.device = device
+        self.preserveSingleSampleQuadDerivatives = Self.requiresDeterministicSingleSampleQuads(device: device)
         self.commandQueue = MetalQueueFactory.makeCommandQueue(device: device)!
         self.config = config
         self.strict = config.strict
@@ -1720,6 +1824,7 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
                 springBoneComputeSystem?.integrationMode = self.springBoneIntegrationMode
                 springBoneComputeSystem?.collisionPolicy = self.springBoneCollisionPolicy
                 springBoneComputeSystem?.captureReferenceTrace = self.captureSpringBoneReferenceTrace
+                springBoneComputeSystem?.setChainTravelLimits(self.springBoneChainTravelLimits)
                 if model.springBoneBuffers != nil && model.attachments.allSatisfy({ $0.springBone == nil }) {
                     try springBoneComputeSystem?.populateSpringBoneData(model: model)
                 } else {
@@ -2577,7 +2682,7 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
             if !skipPreDrawTransformUpdate {
                 performanceTracker?.beginPhase(.transformUpdate)
                 model.updateNodeTransformsHierarchyOnly()
-                if springBoneIntegrationMode == .vrm1Reference && !model.nodeConstraints.isEmpty {
+                if springBoneIntegrationMode.usesReferenceSolver && !model.nodeConstraints.isEmpty {
                     referenceConstraintSolver.solve(constraints: model.nodeConstraints, nodes: model.nodes)
                     model.updateNodeTransformsHierarchyOnly()
                 }
@@ -2730,6 +2835,7 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
                     springBoneCompute.integrationMode = springBoneIntegrationMode
                     springBoneCompute.collisionPolicy = springBoneCollisionPolicy
                     springBoneCompute.captureReferenceTrace = captureSpringBoneReferenceTrace
+                    springBoneCompute.setChainTravelLimits(springBoneChainTravelLimits)
                     springBoneCompute.performanceTracker = performanceTracker
                     if config.synchronousSpringBone {
                         springBoneCompute.update(model: model,
@@ -2751,6 +2857,23 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
                         // its descendants directly, so a second full-skeleton walk over
                         // untouched bones is redundant.
                         springBoneCompute.writeBonesToNodes(model: model)
+                    }
+                    let solverSnapshot: [VRMSpringBoneChainSolverSnapshot]
+                    if springBoneCompute.lastExecutedSubstepCount > 0 || springBoneCompute.latestSolverSnapshot().isEmpty {
+                        solverSnapshot = springBoneCompute.captureSolverSnapshot(model: model)
+                    } else {
+                        solverSnapshot = springBoneCompute.latestSolverSnapshot()
+                    }
+                    if recordSpringBoneSolverTrace {
+                        springBoneSolverTraceElapsedTime += TimeInterval(clampedDeltaTime)
+                        springBoneSolverTrace.append(VRMSpringBoneSolverTraceSample(
+                            time: springBoneSolverTraceElapsedTime,
+                            deltaTime: TimeInterval(clampedDeltaTime),
+                            integrationMode: springBoneIntegrationMode,
+                            quality: springBoneQuality,
+                            substepsExecuted: springBoneCompute.lastExecutedSubstepCount,
+                            chains: solverSnapshot
+                        ))
                     }
                     performanceTracker?.recordSleepingBones(springBoneCompute.sleepingBoneCount)
                 }
@@ -5686,6 +5809,9 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
         let usingA2C = materialAlphaMode == .mask && config.alphaToCoverageForMASK && usesMultisampling
         guard !usingA2C, mtoonUniforms.alphaMode <= 2 else { return nil }
         guard config.enableMToonFunctionConstants else { return nil }
+        if !usesMultisampling && features.alphaMode == 0 && preserveSingleSampleQuadDerivatives {
+            features.preserveTriangleQuadDerivatives = true
+        }
         return specializedMToonPipelineState(isSkinned: isSkinned, features: features)
     }
 

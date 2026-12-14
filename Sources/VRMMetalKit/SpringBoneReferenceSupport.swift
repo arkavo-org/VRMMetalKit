@@ -135,10 +135,44 @@ final class SpringBoneReferenceState: @unchecked Sendable {
         let tailOffset: Int
     }
 
+    struct JointLimitMeta {
+        let layoutChainIndex: Int
+        let segmentLength: Float
+        let authoredAngleLimit: Float
+    }
+
+    struct Fixed60ChainTransform {
+        let rootParentWorld: float4x4
+        let rootLiveTranslation: SIMD3<Float>
+        let rootLiveScale: SIMD3<Float>
+        let depPrefix: float4x4
+        let centerToWorld: float4x4
+        let hasCenter: Bool
+    }
+
     var builtLayoutGeneration: UInt64 = .max
     var builtSpringBoneRevision: UInt64 = .max
     var builtParentHierarchyRevision: UInt64 = .max
     var builtCollisionAuxRevision: UInt64 = .max
+    var builtTravelLimitsRevision: UInt64 = .max
+
+    /// Cached base joint descriptors (with authored `angleLimit`) and per-joint
+    /// chain/length metadata so runtime `chainTravelLimits` updates can publish
+    /// a fresh immutable `jointDescsBuffer` without rebuilding or reseeding tails.
+    var baseJointDescs: [ReferenceJointDescGPU] = []
+    var jointLimitMeta: [JointLimitMeta] = []
+
+    /// Fixed-60 Hz accumulator and previous-tick transform snapshots for `.vrm1Fixed60`.
+    var fixed60TimeAccumulator: TimeInterval = 0
+    var prevFixed60ChainTransforms: [Fixed60ChainTransform] = []
+    var prevFixed60AuthoredColliders: [ReferenceColliderGPU] = []
+    var prevFixed60Synthetics: [ReferenceSyntheticColliderGPU] = []
+
+    func clearFixed60InterpolationHistory() {
+        prevFixed60ChainTransforms.removeAll(keepingCapacity: true)
+        prevFixed60AuthoredColliders.removeAll(keepingCapacity: true)
+        prevFixed60Synthetics.removeAll(keepingCapacity: true)
+    }
 
     /// Cached `(physicsLayoutGeneration, model.springBoneRevision)` whose spring
     /// setup no longer matched the allocated solver state, preventing repeated
@@ -217,6 +251,11 @@ final class SpringBoneReferenceState: @unchecked Sendable {
         builtSpringBoneRevision = .max
         builtParentHierarchyRevision = .max
         builtCollisionAuxRevision = .max
+        builtTravelLimitsRevision = .max
+        baseJointDescs.removeAll(keepingCapacity: true)
+        jointLimitMeta.removeAll(keepingCapacity: true)
+        fixed60TimeAccumulator = 0
+        clearFixed60InterpolationHistory()
         failedLayoutGeneration = .max
         failedSpringBoneRevision = .max
         warnedIgnoredInputs.removeAll()
@@ -266,6 +305,8 @@ final class SpringBoneReferenceState: @unchecked Sendable {
 
 extension SpringBoneComputeSystem {
     private static let refBufferAlignment = 256
+    static let fixed60SubstepDuration: TimeInterval = 1.0 / 60.0
+    static let maxFixed60SubstepsPerFrame: Int = 6
 
     private static func refAlignedStride(_ raw: Int) -> Int {
         guard raw > 0 else { return refBufferAlignment }
@@ -491,8 +532,11 @@ extension SpringBoneComputeSystem {
             referenceState.latestTraceSnapshot.removeAll(keepingCapacity: true)
             latestCompletedFrame = 0
             lastAppliedFrame = 0
+            latestSolverSnapshotCache.removeAll(keepingCapacity: true)
             snapshotLock.unlock()
         }
+        referenceState.fixed60TimeAccumulator = 0
+        captureFixed60BaselineTransforms(priorRootPositions: nil)
     }
 
     private func ensureReferenceState(
@@ -606,6 +650,8 @@ extension SpringBoneComputeSystem {
         // ObjectIdentifier so we can detect nested/dependent spring chains.
         var jointDescs: [ReferenceJointDescGPU] = []
         jointDescs.reserveCapacity(numBones)
+        var jointLimitMeta: [SpringBoneReferenceState.JointLimitMeta] = []
+        jointLimitMeta.reserveCapacity(numBones)
         var chainColliderIndices: [UInt32] = []
         var unsortedChains: [(
             layoutChainIndex: Int,
@@ -702,6 +748,23 @@ extension SpringBoneComputeSystem {
                     traceTailCursor += 1 + colliderCount
                 }
 
+                let segmentLength: Float
+                if let headNode, let childNode {
+                    segmentLength = Self.computeBindRestLength(parent: headNode, child: childNode)
+                } else {
+                    segmentLength = childLen
+                }
+                let effectiveAngle = chainTravelLimits[chainIdx]?.effectiveAngleLimit(
+                    boneLength: segmentLength,
+                    authoredAngleLimit: joint.angleLimit
+                ) ?? joint.angleLimit
+
+                jointLimitMeta.append(SpringBoneReferenceState.JointLimitMeta(
+                    layoutChainIndex: chainIdx,
+                    segmentLength: segmentLength,
+                    authoredAngleLimit: joint.angleLimit
+                ))
+
                 jointDescs.append(ReferenceJointDescGPU(
                     initialLocalRotation: initRot.vector,
                     initialLocalChildPos: initialLocalChildPos,
@@ -713,7 +776,7 @@ extension SpringBoneComputeSystem {
                     hitRadius: joint.hitRadius,
                     gravityPower: clamped.gravityPower,
                     gravityDir: normalizedGravityDir,
-                    angleLimit: joint.angleLimit,
+                    angleLimit: effectiveAngle,
                     traceHeaderIndex: traceHeaderIndex,
                     traceTailOffset: traceTailOffset,
                     initialLocalMatrix: initLocalMat,
@@ -875,8 +938,10 @@ extension SpringBoneComputeSystem {
             }
         }
 
-        // Step 3: Allocate GPU buffers (per-frame-slot for all async-read/written buffers).
+        // Step 3: Allocate GPU buffers (per-frame-slot for outputs; per-frame ×
+        // per-substep for inputs so multi-substep `.vrm1Fixed60` frames never race).
         let frames = SpringBoneBuffers.maxBufferedFrames
+        let inputSlots = frames * Self.maxFixed60SubstepsPerFrame
         let posBytes = MemoryLayout<SIMD3<Float>>.stride * numBones
         let outRotationsStride = Self.refAlignedStride(MemoryLayout<SIMD4<Float>>.stride * numBones)
         let outTailSnapshotStride = Self.refAlignedStride(MemoryLayout<SIMD3<Float>>.stride * numBones * 4)
@@ -919,6 +984,9 @@ extension SpringBoneComputeSystem {
             referenceState.jointWorldMatricesBuffer?.label = "SpringBone RefJointWorldMatrices"
         }
 
+        referenceState.baseJointDescs = jointDescs
+        referenceState.jointLimitMeta = jointLimitMeta
+        referenceState.builtTravelLimitsRevision = travelLimitsRevision
         referenceState.jointDescsBuffer = device.makeBuffer(
             bytes: jointDescs,
             length: jointBytes,
@@ -957,31 +1025,31 @@ extension SpringBoneComputeSystem {
         referenceState.syntheticCollidersStride = syntheticCollidersStride
 
         referenceState.chainDescsBuffer = device.makeBuffer(
-            length: chainDescsStride * frames,
+            length: chainDescsStride * inputSlots,
             options: [.storageModeShared]
         )
         referenceState.chainDescsBuffer?.label = "SpringBone RefChainDescs"
 
         referenceState.collidersBuffer = device.makeBuffer(
-            length: collidersStride * frames,
+            length: collidersStride * inputSlots,
             options: [.storageModeShared]
         )
         referenceState.collidersBuffer?.label = "SpringBone RefColliders"
 
         referenceState.stepParamsBuffer = device.makeBuffer(
-            length: stepParamsStride * frames,
+            length: stepParamsStride * inputSlots,
             options: [.storageModeShared]
         )
         referenceState.stepParamsBuffer?.label = "SpringBone RefStepParams"
 
         referenceState.enhancedParamsBuffer = device.makeBuffer(
-            length: enhancedParamsStride * frames,
+            length: enhancedParamsStride * inputSlots,
             options: [.storageModeShared]
         )
         referenceState.enhancedParamsBuffer?.label = "SpringBone RefEnhancedParams"
 
         referenceState.syntheticCollidersBuffer = device.makeBuffer(
-            length: syntheticCollidersStride * frames,
+            length: syntheticCollidersStride * inputSlots,
             options: [.storageModeShared]
         )
         referenceState.syntheticCollidersBuffer?.label = "SpringBone RefSyntheticColliders"
@@ -1111,6 +1179,8 @@ extension SpringBoneComputeSystem {
         referenceState.traceHeadersBuffer = nil
         referenceState.traceTailsBuffer = nil
         referenceState.previousSyntheticColliders.removeAll(keepingCapacity: true)
+        referenceState.fixed60TimeAccumulator = 0
+        referenceState.clearFixed60InterpolationHistory()
         ensureReferenceTraceBuffers(fullSize: captureReferenceTrace)
     }
 
@@ -1164,7 +1234,9 @@ extension SpringBoneComputeSystem {
         referenceState.latestTraceSnapshot.removeAll(keepingCapacity: true)
         latestCompletedFrame = 0
         lastAppliedFrame = 0
+        latestSolverSnapshotCache.removeAll(keepingCapacity: true)
         snapshotLock.unlock()
+        captureFixed60BaselineTransforms(priorRootPositions: nil)
     }
 
     /// Seeds reference tails when switching from `.pbd` -> `.vrm1Reference` on an
@@ -1248,7 +1320,206 @@ extension SpringBoneComputeSystem {
         referenceState.latestTraceSnapshot.removeAll(keepingCapacity: true)
         latestCompletedFrame = 0
         lastAppliedFrame = 0
+        latestSolverSnapshotCache.removeAll(keepingCapacity: true)
         snapshotLock.unlock()
+        captureFixed60BaselineTransforms(priorRootPositions: priorWorldPositions)
+    }
+
+    func captureFixed60BaselineTransforms(priorRootPositions: [SIMD3<Float>]?) {
+        var chainTransforms: [SpringBoneReferenceState.Fixed60ChainTransform] = []
+        chainTransforms.reserveCapacity(referenceState.chainMeta.count)
+        for meta in referenceState.chainMeta {
+            var rootParentWorld = meta.rootNode?.parent?.worldMatrix ?? matrix_identity_float4x4
+            let rootT = meta.rootNode?.translation ?? .zero
+            let rootS = meta.rootNode?.scale ?? SIMD3<Float>(repeating: 1)
+            if let priorRootPositions,
+               meta.boneStart < priorRootPositions.count,
+               let rootNode = meta.rootNode {
+                let prior = priorRootPositions[meta.boneStart]
+                let live = rootNode.worldPosition
+                if prior.x.isFinite && prior.y.isFinite && prior.z.isFinite {
+                    let delta = prior - live
+                    if simd_length_squared(delta) > 1e-12 {
+                        rootParentWorld.columns.3.x += delta.x
+                        rootParentWorld.columns.3.y += delta.y
+                        rootParentWorld.columns.3.z += delta.z
+                    }
+                }
+            }
+            var depPrefix = matrix_identity_float4x4
+            for node in meta.parentDepIntermediates {
+                depPrefix = depPrefix * node.localMatrix
+            }
+            let hasCenter = meta.centerNode != nil
+            let centerToWorld: float4x4
+            if let centerNode = meta.centerNode {
+                let centerID = ObjectIdentifier(centerNode)
+                centerToWorld = (priorRootPositions != nil ? previousCenterWorldMatrices[centerID] : nil) ?? centerNode.worldMatrix
+            } else {
+                centerToWorld = matrix_identity_float4x4
+            }
+            chainTransforms.append(SpringBoneReferenceState.Fixed60ChainTransform(
+                rootParentWorld: rootParentWorld,
+                rootLiveTranslation: rootT,
+                rootLiveScale: rootS,
+                depPrefix: depPrefix,
+                centerToWorld: centerToWorld,
+                hasCenter: hasCenter
+            ))
+        }
+        referenceState.prevFixed60ChainTransforms = chainTransforms
+        referenceState.prevFixed60AuthoredColliders = sampleLiveAuthoredReferenceColliders()
+        referenceState.prevFixed60Synthetics = sampleLiveSyntheticReferenceColliders()
+    }
+
+    private func syncReferenceTravelLimitsIfNeeded() {
+        guard referenceState.builtTravelLimitsRevision != travelLimitsRevision else { return }
+        referenceState.builtTravelLimitsRevision = travelLimitsRevision
+        guard !referenceState.baseJointDescs.isEmpty,
+              referenceState.baseJointDescs.count == referenceState.jointLimitMeta.count else {
+            return
+        }
+        var updated = referenceState.baseJointDescs
+        for i in 0..<updated.count {
+            let meta = referenceState.jointLimitMeta[i]
+            updated[i].angleLimit = chainTravelLimits[meta.layoutChainIndex]?.effectiveAngleLimit(
+                boneLength: meta.segmentLength,
+                authoredAngleLimit: meta.authoredAngleLimit
+            ) ?? meta.authoredAngleLimit
+        }
+        let jointBytes = MemoryLayout<ReferenceJointDescGPU>.stride * updated.count
+        referenceState.jointDescsBuffer = device.makeBuffer(
+            bytes: updated,
+            length: jointBytes,
+            options: [.storageModeShared]
+        )
+        referenceState.jointDescsBuffer?.label = "SpringBone RefJointDescs"
+    }
+
+    private func sampleLiveAuthoredReferenceColliders() -> [ReferenceColliderGPU] {
+        guard !referenceState.authoredColliders.isEmpty else { return [] }
+        var result: [ReferenceColliderGPU] = []
+        result.reserveCapacity(referenceState.authoredColliders.count)
+        var sphereIndex = 0
+        for collider in referenceState.authoredColliders {
+            let wm = collider.node.worldMatrix
+            switch collider.shape {
+            case .sphere(let offset, let radius):
+                let effectiveRadius = sphereColliderRadiusOverrides[sphereIndex] ?? radius
+                sphereIndex += 1
+                let p0 = wm * SIMD4<Float>(offset, 1.0)
+                result.append(ReferenceColliderGPU(
+                    p0: SIMD3<Float>(p0.x, p0.y, p0.z),
+                    p1: .zero,
+                    radius: effectiveRadius,
+                    shapeType: 0
+                ))
+            case .insideSphere(let offset, let radius):
+                let effectiveRadius = sphereColliderRadiusOverrides[sphereIndex] ?? radius
+                sphereIndex += 1
+                let p0 = wm * SIMD4<Float>(offset, 1.0)
+                result.append(ReferenceColliderGPU(
+                    p0: SIMD3<Float>(p0.x, p0.y, p0.z),
+                    p1: .zero,
+                    radius: effectiveRadius,
+                    shapeType: 1
+                ))
+            case .capsule(let offset, let radius, let tail):
+                let p0 = wm * SIMD4<Float>(offset, 1.0)
+                let p1 = wm * SIMD4<Float>(tail, 1.0)
+                result.append(ReferenceColliderGPU(
+                    p0: SIMD3<Float>(p0.x, p0.y, p0.z),
+                    p1: SIMD3<Float>(p1.x, p1.y, p1.z),
+                    radius: radius,
+                    shapeType: 2
+                ))
+            case .insideCapsule(let offset, let radius, let tail):
+                let p0 = wm * SIMD4<Float>(offset, 1.0)
+                let p1 = wm * SIMD4<Float>(tail, 1.0)
+                result.append(ReferenceColliderGPU(
+                    p0: SIMD3<Float>(p0.x, p0.y, p0.z),
+                    p1: SIMD3<Float>(p1.x, p1.y, p1.z),
+                    radius: radius,
+                    shapeType: 3
+                ))
+            case .plane(let offset, let normal):
+                let p0 = wm * SIMD4<Float>(offset, 1.0)
+                let rawN4 = wm * SIMD4<Float>(normal, 0.0)
+                let rawN = SIMD3<Float>(rawN4.x, rawN4.y, rawN4.z)
+                let normN = simd_length(rawN) > 1e-6 ? simd_normalize(rawN) : SIMD3<Float>(0, 1, 0)
+                result.append(ReferenceColliderGPU(
+                    p0: SIMD3<Float>(p0.x, p0.y, p0.z),
+                    p1: normN,
+                    radius: 0,
+                    shapeType: 4
+                ))
+            }
+        }
+        return result
+    }
+
+    private func sampleLiveSyntheticReferenceColliders() -> [ReferenceSyntheticColliderGPU] {
+        guard !referenceState.syntheticColliders.isEmpty else { return [] }
+        var result: [ReferenceSyntheticColliderGPU] = []
+        result.reserveCapacity(referenceState.syntheticColliders.count)
+        for collider in referenceState.syntheticColliders {
+            let wm = collider.node.worldMatrix
+            let worldRotation = simd_float3x3(
+                SIMD3<Float>(wm[0][0], wm[0][1], wm[0][2]),
+                SIMD3<Float>(wm[1][0], wm[1][1], wm[1][2]),
+                SIMD3<Float>(wm[2][0], wm[2][1], wm[2][2])
+            )
+            let worldPos = SIMD3<Float>(wm[3][0], wm[3][1], wm[3][2])
+            switch collider.shape {
+            case .sphere(let offset, let r):
+                let p0 = worldPos + worldRotation * offset
+                result.append(ReferenceSyntheticColliderGPU(p0: p0, p1: .zero, prevP0: p0, prevP1: .zero, radius: r, shapeType: 0, responseScale: 1.0))
+            case .insideSphere(let offset, let r):
+                let p0 = worldPos + worldRotation * offset
+                result.append(ReferenceSyntheticColliderGPU(p0: p0, p1: .zero, prevP0: p0, prevP1: .zero, radius: r, shapeType: 1, responseScale: 1.0))
+            case .capsule(let offset, let r, let tail):
+                let p0 = worldPos + worldRotation * offset
+                let p1 = worldPos + worldRotation * tail
+                result.append(ReferenceSyntheticColliderGPU(p0: p0, p1: p1, prevP0: p0, prevP1: p1, radius: r, shapeType: 2, responseScale: 1.0))
+            case .insideCapsule(let offset, let r, let tail):
+                let p0 = worldPos + worldRotation * offset
+                let p1 = worldPos + worldRotation * tail
+                result.append(ReferenceSyntheticColliderGPU(p0: p0, p1: p1, prevP0: p0, prevP1: p1, radius: r, shapeType: 3, responseScale: 1.0))
+            case .plane:
+                assertionFailure("[SpringBone] Synthetic .plane collider is unsupported in reference enhanced path")
+            }
+        }
+        return result
+    }
+
+    private static func decomposeAffineTRS(_ m: float4x4) -> (t: SIMD3<Float>, r: simd_quatf, s: SIMD3<Float>) {
+        let t = SIMD3<Float>(m.columns.3.x, m.columns.3.y, m.columns.3.z)
+        let c0 = SIMD3<Float>(m.columns.0.x, m.columns.0.y, m.columns.0.z)
+        let c1 = SIMD3<Float>(m.columns.1.x, m.columns.1.y, m.columns.1.z)
+        let c2 = SIMD3<Float>(m.columns.2.x, m.columns.2.y, m.columns.2.z)
+        let sx = simd_length(c0)
+        let sy = simd_length(c1)
+        let sz = simd_length(c2)
+        let r0 = sx > 1e-6 ? (c0 / sx) : SIMD3<Float>(1, 0, 0)
+        let r1 = sy > 1e-6 ? (c1 / sy) : SIMD3<Float>(0, 1, 0)
+        let r2 = sz > 1e-6 ? (c2 / sz) : SIMD3<Float>(0, 0, 1)
+        let q = simd_quatf(simd_float3x3(r0, r1, r2))
+        return (t, q, SIMD3<Float>(sx, sy, sz))
+    }
+
+    private static func interpolateAffineMatrix(_ a: float4x4, _ b: float4x4, t: Float) -> float4x4 {
+        if t >= 1.0 - 1e-6 { return b }
+        if t <= 1e-6 { return a }
+        let da = decomposeAffineTRS(a)
+        let db = decomposeAffineTRS(b)
+        let trans = simd_mix(da.t, db.t, SIMD3<Float>(repeating: t))
+        let scale = simd_mix(da.s, db.s, SIMD3<Float>(repeating: t))
+        var qb = db.r
+        if simd_dot(da.r.vector, qb.vector) < 0 {
+            qb = simd_quatf(vector: -qb.vector)
+        }
+        let rot = simd_slerp(da.r, qb, t)
+        return composeReferenceTRS(translation: trans, rotation: rot, scale: scale)
     }
 
     private func warnIgnoredReferenceInputsIfNeeded(globalParams: SpringBoneGlobalParams) {
@@ -1301,6 +1572,7 @@ extension SpringBoneComputeSystem {
             buffers: buffers,
             writeBonePosBuffers: commandBuffer == nil
         )
+        syncReferenceTravelLimitsIfNeeded()
 
         if lastExecutedCollisionPolicy != effectiveCollisionPolicy {
             referenceState.previousSyntheticColliders.removeAll(keepingCapacity: true)
@@ -1322,6 +1594,37 @@ extension SpringBoneComputeSystem {
         warnIgnoredReferenceInputsIfNeeded(globalParams: globalParams)
 
         guard deltaTime > 0, !referenceState.chainMeta.isEmpty else {
+            lastExecutedSubstepCount = 0
+            return
+        }
+
+        // Determine substep count and per-substep deltaTime:
+        // - `.vrm1Reference`: single step with the caller's raw `deltaTime` (exact UniVRM / three-vrm parity).
+        // - `.vrm1Fixed60`: fixed 60 Hz (`1/60 s`) accumulator with substep transform interpolation,
+        //   invariant to both presentation frame rate and render quality tier.
+        let isFixed60 = (integrationMode == .vrm1Fixed60)
+        let substepCount: Int
+        let stepDeltaTime: Float
+        if isFixed60 {
+            let fixedDt = Self.fixed60SubstepDuration
+            referenceState.fixed60TimeAccumulator += deltaTime
+            let rawSteps = Int((referenceState.fixed60TimeAccumulator + 1e-9) / fixedDt)
+            let steps = min(max(0, rawSteps), Self.maxFixed60SubstepsPerFrame)
+            if steps > 0 {
+                referenceState.fixed60TimeAccumulator = max(0, referenceState.fixed60TimeAccumulator - Double(steps) * fixedDt)
+                if referenceState.fixed60TimeAccumulator >= fixedDt {
+                    referenceState.fixed60TimeAccumulator = min(referenceState.fixed60TimeAccumulator, fixedDt)
+                }
+            }
+            substepCount = steps
+            stepDeltaTime = Float(fixedDt)
+        } else {
+            substepCount = 1
+            stepDeltaTime = Float(deltaTime)
+        }
+
+        lastExecutedSubstepCount = substepCount
+        guard substepCount > 0 else {
             return
         }
 
@@ -1352,209 +1655,58 @@ extension SpringBoneComputeSystem {
 
         let frameSlot = currentFrameBufferSlot % SpringBoneBuffers.maxBufferedFrames
         referenceState.lastDispatchedFrameSlot = frameSlot
+        let baseInputSlot = frameSlot * Self.maxFixed60SubstepsPerFrame
 
-        let paramsOffset = frameSlot * referenceState.stepParamsStride
-        let enhancedParamsOffset = frameSlot * referenceState.enhancedParamsStride
-        let syntheticCollidersOffset = frameSlot * referenceState.syntheticCollidersStride
-        let chainsOffset = frameSlot * referenceState.chainDescsStride
-        let collidersOffset = frameSlot * referenceState.collidersStride
         let outRotationsOffset = frameSlot * referenceState.outRotationsStride
         let outTailSnapshotOffset = frameSlot * referenceState.outTailSnapshotStride
         let jointWorldMatricesOffset = frameSlot * referenceState.jointWorldMatricesStride
         let traceHeadersOffset = frameSlot * referenceState.traceHeadersStride
         let traceTailsOffset = frameSlot * referenceState.traceTailsStride
 
-        // 1. Upload step params for this frame.
-        var stepParams = ReferenceStepParamsGPU(
-            externalForce: globalParams.gravity,
-            deltaTime: Float(deltaTime),
-            numChains: UInt32(referenceState.chainMeta.count),
-            traceEnabled: captureReferenceTrace ? 1 : 0,
-            numBones: UInt32(buffers.numBones)
-        )
-        stepParamsBuf.contents()
-            .advanced(by: paramsOffset)
-            .copyMemory(from: &stepParams, byteCount: MemoryLayout<ReferenceStepParamsGPU>.stride)
-
-        // 2. Upload per-chain live root, parent-dependency prefix, and center transforms.
-        let chainPtr = chainDescsBuf.contents()
-            .advanced(by: chainsOffset)
-            .bindMemory(to: ReferenceChainDescGPU.self, capacity: referenceState.chainMeta.count)
-        for (i, meta) in referenceState.chainMeta.enumerated() {
+        // Sample current-frame live transforms once for all substeps.
+        var currChainTransforms: [SpringBoneReferenceState.Fixed60ChainTransform] = []
+        currChainTransforms.reserveCapacity(referenceState.chainMeta.count)
+        for meta in referenceState.chainMeta {
             let rootParentWorld = meta.rootNode?.parent?.worldMatrix ?? matrix_identity_float4x4
             let rootT = meta.rootNode?.translation ?? .zero
             let rootS = meta.rootNode?.scale ?? SIMD3<Float>(repeating: 1)
-            let centerToWorld = meta.centerNode?.worldMatrix ?? matrix_identity_float4x4
-            let worldToCenter = meta.centerNode != nil ? centerToWorld.inverse : matrix_identity_float4x4
-
             var depPrefix = matrix_identity_float4x4
             if !meta.parentDepIntermediates.isEmpty {
                 for node in meta.parentDepIntermediates {
                     depPrefix = depPrefix * node.localMatrix
                 }
             }
-
-            chainPtr[i] = ReferenceChainDescGPU(
-                boneStart: UInt32(meta.boneStart),
-                boneCount: UInt32(meta.boneCount),
-                colliderStart: UInt32(meta.colliderStart),
-                colliderCount: UInt32(meta.colliderCount),
+            let hasCenter = meta.centerNode != nil
+            let centerToWorld = meta.centerNode?.worldMatrix ?? matrix_identity_float4x4
+            currChainTransforms.append(SpringBoneReferenceState.Fixed60ChainTransform(
+                rootParentWorld: rootParentWorld,
                 rootLiveTranslation: rootT,
                 rootLiveScale: rootS,
-                parentDepBoneIndex: meta.parentDepBoneIndex,
-                enhancedFlags: meta.enhancedFlags,
-                rootParentWorld: rootParentWorld,
-                parentDepRelativePrefix: depPrefix,
+                depPrefix: depPrefix,
                 centerToWorld: centerToWorld,
-                worldToCenter: worldToCenter
-            )
+                hasCenter: hasCenter
+            ))
         }
-
-        // 3. Upload authored world-space colliders in exact composed order, honoring
-        //    runtime sphere radius overrides (matching PBD's sphere index ordering).
-        if !referenceState.authoredColliders.isEmpty {
-            let colPtr = collidersBuf.contents()
-                .advanced(by: collidersOffset)
-                .bindMemory(to: ReferenceColliderGPU.self, capacity: referenceState.authoredColliders.count)
-            var sphereIndex = 0
-            for (i, collider) in referenceState.authoredColliders.enumerated() {
-                let wm = collider.node.worldMatrix
-                switch collider.shape {
-                case .sphere(let offset, let radius):
-                    let effectiveRadius = sphereColliderRadiusOverrides[sphereIndex] ?? radius
-                    sphereIndex += 1
-                    let p0 = wm * SIMD4<Float>(offset, 1.0)
-                    colPtr[i] = ReferenceColliderGPU(
-                        p0: SIMD3<Float>(p0.x, p0.y, p0.z),
-                        p1: .zero,
-                        radius: effectiveRadius,
-                        shapeType: 0
-                    )
-                case .insideSphere(let offset, let radius):
-                    let effectiveRadius = sphereColliderRadiusOverrides[sphereIndex] ?? radius
-                    sphereIndex += 1
-                    let p0 = wm * SIMD4<Float>(offset, 1.0)
-                    colPtr[i] = ReferenceColliderGPU(
-                        p0: SIMD3<Float>(p0.x, p0.y, p0.z),
-                        p1: .zero,
-                        radius: effectiveRadius,
-                        shapeType: 1
-                    )
-                case .capsule(let offset, let radius, let tail):
-                    let p0 = wm * SIMD4<Float>(offset, 1.0)
-                    let p1 = wm * SIMD4<Float>(tail, 1.0)
-                    colPtr[i] = ReferenceColliderGPU(
-                        p0: SIMD3<Float>(p0.x, p0.y, p0.z),
-                        p1: SIMD3<Float>(p1.x, p1.y, p1.z),
-                        radius: radius,
-                        shapeType: 2
-                    )
-                case .insideCapsule(let offset, let radius, let tail):
-                    let p0 = wm * SIMD4<Float>(offset, 1.0)
-                    let p1 = wm * SIMD4<Float>(tail, 1.0)
-                    colPtr[i] = ReferenceColliderGPU(
-                        p0: SIMD3<Float>(p0.x, p0.y, p0.z),
-                        p1: SIMD3<Float>(p1.x, p1.y, p1.z),
-                        radius: radius,
-                        shapeType: 3
-                    )
-                case .plane(let offset, let normal):
-                    let p0 = wm * SIMD4<Float>(offset, 1.0)
-                    let rawN4 = wm * SIMD4<Float>(normal, 0.0)
-                    let rawN = SIMD3<Float>(rawN4.x, rawN4.y, rawN4.z)
-                    let normN = simd_length(rawN) > 1e-6 ? simd_normalize(rawN) : SIMD3<Float>(0, 1, 0)
-                    colPtr[i] = ReferenceColliderGPU(
-                        p0: SIMD3<Float>(p0.x, p0.y, p0.z),
-                        p1: normN,
-                        radius: 0,
-                        shapeType: 4
-                    )
-                }
-            }
-        }
-
-        // 3.5. Upload VMK enhanced collision parameters & world-space synthetic colliders
-        //      (including previous-frame collider transforms for relative-motion sweep).
+        let currAuthoredColliders = sampleLiveAuthoredReferenceColliders()
         let useEnhanced = effectiveCollisionPolicy == .enhanced
-        let candidateSynthCount = useEnhanced ? referenceState.syntheticColliders.count : 0
-        var synthCount = 0
-        var hasPrevSynthetics: UInt32 = 0
-        if useEnhanced && candidateSynthCount > 0 {
-            let prevMatches = referenceState.previousSyntheticColliders.count == candidateSynthCount
-            hasPrevSynthetics = prevMatches ? 1 : 0
-            let synthPtr = syntheticCollidersBuf.contents()
-                .advanced(by: syntheticCollidersOffset)
-                .bindMemory(to: ReferenceSyntheticColliderGPU.self, capacity: candidateSynthCount)
-            var nextPrev: [ReferenceSyntheticColliderGPU] = []
-            nextPrev.reserveCapacity(candidateSynthCount)
-
-            for (i, collider) in referenceState.syntheticColliders.enumerated() {
-                let wm = collider.node.worldMatrix
-                let worldRotation = simd_float3x3(
-                    SIMD3<Float>(wm[0][0], wm[0][1], wm[0][2]),
-                    SIMD3<Float>(wm[1][0], wm[1][1], wm[1][2]),
-                    SIMD3<Float>(wm[2][0], wm[2][1], wm[2][2])
-                )
-                let worldPos = SIMD3<Float>(wm[3][0], wm[3][1], wm[3][2])
-
-                let p0: SIMD3<Float>
-                let p1: SIMD3<Float>
-                let radius: Float
-                let shapeType: UInt32
-                switch collider.shape {
-                case .sphere(let offset, let r):
-                    p0 = worldPos + worldRotation * offset
-                    p1 = .zero
-                    radius = r
-                    shapeType = 0
-                case .insideSphere(let offset, let r):
-                    p0 = worldPos + worldRotation * offset
-                    p1 = .zero
-                    radius = r
-                    shapeType = 1
-                case .capsule(let offset, let r, let tail):
-                    p0 = worldPos + worldRotation * offset
-                    p1 = worldPos + worldRotation * tail
-                    radius = r
-                    shapeType = 2
-                case .insideCapsule(let offset, let r, let tail):
-                    p0 = worldPos + worldRotation * offset
-                    p1 = worldPos + worldRotation * tail
-                    radius = r
-                    shapeType = 3
-                case .plane:
-                    assertionFailure("[SpringBone] Synthetic .plane collider is unsupported in reference enhanced path")
-                    continue
-                }
-
-                let prevP0 = prevMatches ? referenceState.previousSyntheticColliders[i].p0 : p0
-                let prevP1 = prevMatches ? referenceState.previousSyntheticColliders[i].p1 : p1
-                let entry = ReferenceSyntheticColliderGPU(
-                    p0: p0,
-                    p1: p1,
-                    prevP0: prevP0,
-                    prevP1: prevP1,
-                    radius: radius,
-                    shapeType: shapeType,
-                    responseScale: 1.0
-                )
-                synthPtr[synthCount] = entry
-                synthCount += 1
-                nextPrev.append(entry)
-            }
-            referenceState.previousSyntheticColliders = nextPrev
-        } else if !useEnhanced && !referenceState.previousSyntheticColliders.isEmpty {
+        let currSynthetics = useEnhanced ? sampleLiveSyntheticReferenceColliders() : []
+        if !useEnhanced && !referenceState.previousSyntheticColliders.isEmpty {
             referenceState.previousSyntheticColliders.removeAll(keepingCapacity: true)
         }
 
-        var enhancedParams = ReferenceEnhancedParamsGPU(
-            enabled: useEnhanced ? 1 : 0,
-            numSyntheticColliders: UInt32(synthCount),
-            hasPrevColliders: hasPrevSynthetics
-        )
-        enhancedParamsBuf.contents()
-            .advanced(by: enhancedParamsOffset)
-            .copyMemory(from: &enhancedParams, byteCount: MemoryLayout<ReferenceEnhancedParamsGPU>.stride)
+        let prevChainTransforms: [SpringBoneReferenceState.Fixed60ChainTransform] =
+            (isFixed60 && referenceState.prevFixed60ChainTransforms.count == currChainTransforms.count)
+            ? referenceState.prevFixed60ChainTransforms
+            : currChainTransforms
+        let prevAuthoredColliders: [ReferenceColliderGPU] =
+            (isFixed60 && referenceState.prevFixed60AuthoredColliders.count == currAuthoredColliders.count)
+            ? referenceState.prevFixed60AuthoredColliders
+            : currAuthoredColliders
+        let hadPriorSynthetics = useEnhanced && !currSynthetics.isEmpty
+            && referenceState.previousSyntheticColliders.count == currSynthetics.count
+        let prevSynthetics: [ReferenceSyntheticColliderGPU] = hadPriorSynthetics
+            ? referenceState.previousSyntheticColliders
+            : currSynthetics
 
         let activeCollisionAuxBuf = useEnhanced
             ? referenceState.collisionAuxBuffer
@@ -1601,53 +1753,179 @@ extension SpringBoneComputeSystem {
             endEncoderHere = true
         }
 
-        computeEncoder.setComputePipelineState(pipeline)
         computeEncoder.setBuffer(buffers.bonePosPrev, offset: 0, index: 0)
         computeEncoder.setBuffer(buffers.bonePosCurr, offset: 0, index: 1)
         computeEncoder.setBuffer(prevTailBuf, offset: 0, index: 2)
         computeEncoder.setBuffer(currTailBuf, offset: 0, index: 3)
         computeEncoder.setBuffer(outRotBuf, offset: outRotationsOffset, index: 4)
-        computeEncoder.setBuffer(stepParamsBuf, offset: paramsOffset, index: 5)
-        computeEncoder.setBuffer(chainDescsBuf, offset: chainsOffset, index: 6)
         computeEncoder.setBuffer(jointDescsBuf, offset: 0, index: 7)
         computeEncoder.setBuffer(chainColliderIndicesBuf, offset: 0, index: 8)
-        computeEncoder.setBuffer(collidersBuf, offset: collidersOffset, index: 9)
         computeEncoder.setBuffer(traceHeadersBuf, offset: traceHeadersOffset, index: 10)
         computeEncoder.setBuffer(traceTailsBuf, offset: traceTailsOffset, index: 11)
         computeEncoder.setBuffer(jointWorldMatricesBuf, offset: jointWorldMatricesOffset, index: 12)
         computeEncoder.setBuffer(outTailSnapshotBuf, offset: outTailSnapshotOffset, index: 14)
-        computeEncoder.setBuffer(enhancedParamsBuf, offset: enhancedParamsOffset, index: 15)
-        computeEncoder.setBuffer(syntheticCollidersBuf, offset: syntheticCollidersOffset, index: 16)
         computeEncoder.setBuffer(collisionAuxBuf, offset: 0, index: 17)
         computeEncoder.setBuffer(preChordWorldBuf, offset: 0, index: 18)
 
-        for (levelIdx, levelRange) in referenceState.levelRanges.enumerated() where !levelRange.isEmpty {
-            var levelSlice = SIMD2<UInt32>(UInt32(levelRange.lowerBound), UInt32(levelRange.count))
-            computeEncoder.setComputePipelineState(pipeline)
-            computeEncoder.setBytes(&levelSlice, length: MemoryLayout<SIMD2<UInt32>>.stride, index: 13)
-            let count = levelRange.count
-            let tgWidth = max(1, min(count <= 32 ? 32 : 64, pipeline.maxTotalThreadsPerThreadgroup))
-            Self.dispatchCompute(
-                computeEncoder,
-                threadsPerGrid: MTLSize(width: count, height: 1, depth: 1),
-                threadsPerThreadgroup: MTLSize(width: tgWidth, height: 1, depth: 1),
-                supportsNonUniformThreadgroups: supportsNonUniformThreadgroups
-            )
+        let synthCount = currSynthetics.count
+        for substepIndex in 0..<substepCount {
+            let inputSlot = baseInputSlot + substepIndex
+            let paramsOffset = inputSlot * referenceState.stepParamsStride
+            let enhancedParamsOffset = inputSlot * referenceState.enhancedParamsStride
+            let syntheticCollidersOffset = inputSlot * referenceState.syntheticCollidersStride
+            let chainsOffset = inputSlot * referenceState.chainDescsStride
+            let collidersOffset = inputSlot * referenceState.collidersStride
 
-            if useEnhanced,
-               synthCount > 0,
-               levelIdx < referenceState.levelHasRingNeighbors.count,
-               referenceState.levelHasRingNeighbors[levelIdx],
-               let ringPipeline = referenceRingChordsPipeline {
-                computeEncoder.setComputePipelineState(ringPipeline)
-                let ringTGWidth = max(1, min(count <= 32 ? 32 : 64, ringPipeline.maxTotalThreadsPerThreadgroup))
+            let alphaPrev = Float(substepIndex) / Float(substepCount)
+            let alphaCurr = Float(substepIndex + 1) / Float(substepCount)
+            let isLastSubstep = (substepIndex == substepCount - 1)
+
+            // 1. Upload step params for this substep.
+            var stepParams = ReferenceStepParamsGPU(
+                externalForce: globalParams.gravity,
+                deltaTime: stepDeltaTime,
+                numChains: UInt32(referenceState.chainMeta.count),
+                traceEnabled: (captureReferenceTrace && isLastSubstep) ? 1 : 0,
+                numBones: UInt32(buffers.numBones)
+            )
+            stepParamsBuf.contents()
+                .advanced(by: paramsOffset)
+                .copyMemory(from: &stepParams, byteCount: MemoryLayout<ReferenceStepParamsGPU>.stride)
+
+            // 2. Upload per-chain transforms (interpolated when substepCount > 1).
+            let chainPtr = chainDescsBuf.contents()
+                .advanced(by: chainsOffset)
+                .bindMemory(to: ReferenceChainDescGPU.self, capacity: referenceState.chainMeta.count)
+            for (i, meta) in referenceState.chainMeta.enumerated() {
+                let prevT = prevChainTransforms[i]
+                let currT = currChainTransforms[i]
+                let rootParentWorld = Self.interpolateAffineMatrix(prevT.rootParentWorld, currT.rootParentWorld, t: alphaCurr)
+                let rootT = simd_mix(prevT.rootLiveTranslation, currT.rootLiveTranslation, SIMD3<Float>(repeating: alphaCurr))
+                let rootS = simd_mix(prevT.rootLiveScale, currT.rootLiveScale, SIMD3<Float>(repeating: alphaCurr))
+                let depPrefix = Self.interpolateAffineMatrix(prevT.depPrefix, currT.depPrefix, t: alphaCurr)
+                let centerToWorld = currT.hasCenter
+                    ? Self.interpolateAffineMatrix(prevT.centerToWorld, currT.centerToWorld, t: alphaCurr)
+                    : matrix_identity_float4x4
+                let worldToCenter = currT.hasCenter ? centerToWorld.inverse : matrix_identity_float4x4
+
+                chainPtr[i] = ReferenceChainDescGPU(
+                    boneStart: UInt32(meta.boneStart),
+                    boneCount: UInt32(meta.boneCount),
+                    colliderStart: UInt32(meta.colliderStart),
+                    colliderCount: UInt32(meta.colliderCount),
+                    rootLiveTranslation: rootT,
+                    rootLiveScale: rootS,
+                    parentDepBoneIndex: meta.parentDepBoneIndex,
+                    enhancedFlags: meta.enhancedFlags,
+                    rootParentWorld: rootParentWorld,
+                    parentDepRelativePrefix: depPrefix,
+                    centerToWorld: centerToWorld,
+                    worldToCenter: worldToCenter
+                )
+            }
+
+            // 3. Upload authored colliders (interpolated when substepCount > 1).
+            if !currAuthoredColliders.isEmpty {
+                let colPtr = collidersBuf.contents()
+                    .advanced(by: collidersOffset)
+                    .bindMemory(to: ReferenceColliderGPU.self, capacity: currAuthoredColliders.count)
+                for i in 0..<currAuthoredColliders.count {
+                    let prevC = prevAuthoredColliders[i]
+                    let currC = currAuthoredColliders[i]
+                    if substepCount == 1 {
+                        colPtr[i] = currC
+                    } else {
+                        let p0 = simd_mix(prevC.p0, currC.p0, SIMD3<Float>(repeating: alphaCurr))
+                        let p1: SIMD3<Float>
+                        if currC.shapeType == 4 {
+                            let rawN = simd_mix(prevC.p1, currC.p1, SIMD3<Float>(repeating: alphaCurr))
+                            p1 = simd_length(rawN) > 1e-6 ? simd_normalize(rawN) : currC.p1
+                        } else {
+                            p1 = simd_mix(prevC.p1, currC.p1, SIMD3<Float>(repeating: alphaCurr))
+                        }
+                        let radius = prevC.radius + (currC.radius - prevC.radius) * alphaCurr
+                        colPtr[i] = ReferenceColliderGPU(p0: p0, p1: p1, radius: radius, shapeType: currC.shapeType)
+                    }
+                }
+            }
+
+            // 3.5. Upload VMK enhanced collision parameters & synthetic colliders.
+            let substepHasPrevSynthetics: UInt32 = (useEnhanced && synthCount > 0 && (hadPriorSynthetics || substepIndex > 0)) ? 1 : 0
+            if useEnhanced && synthCount > 0 {
+                let synthPtr = syntheticCollidersBuf.contents()
+                    .advanced(by: syntheticCollidersOffset)
+                    .bindMemory(to: ReferenceSyntheticColliderGPU.self, capacity: synthCount)
+                for i in 0..<synthCount {
+                    let prevS = prevSynthetics[i]
+                    let currS = currSynthetics[i]
+                    let p0 = substepCount == 1 ? currS.p0 : simd_mix(prevS.p0, currS.p0, SIMD3<Float>(repeating: alphaCurr))
+                    let p1 = substepCount == 1 ? currS.p1 : simd_mix(prevS.p1, currS.p1, SIMD3<Float>(repeating: alphaCurr))
+                    let pPrev0 = substepCount == 1 ? prevS.p0 : simd_mix(prevS.p0, currS.p0, SIMD3<Float>(repeating: alphaPrev))
+                    let pPrev1 = substepCount == 1 ? prevS.p1 : simd_mix(prevS.p1, currS.p1, SIMD3<Float>(repeating: alphaPrev))
+                    synthPtr[i] = ReferenceSyntheticColliderGPU(
+                        p0: p0,
+                        p1: p1,
+                        prevP0: pPrev0,
+                        prevP1: pPrev1,
+                        radius: currS.radius,
+                        shapeType: currS.shapeType,
+                        responseScale: currS.responseScale
+                    )
+                }
+            }
+
+            var enhancedParams = ReferenceEnhancedParamsGPU(
+                enabled: useEnhanced ? 1 : 0,
+                numSyntheticColliders: UInt32(synthCount),
+                hasPrevColliders: substepHasPrevSynthetics
+            )
+            enhancedParamsBuf.contents()
+                .advanced(by: enhancedParamsOffset)
+                .copyMemory(from: &enhancedParams, byteCount: MemoryLayout<ReferenceEnhancedParamsGPU>.stride)
+
+            computeEncoder.setBuffer(stepParamsBuf, offset: paramsOffset, index: 5)
+            computeEncoder.setBuffer(chainDescsBuf, offset: chainsOffset, index: 6)
+            computeEncoder.setBuffer(collidersBuf, offset: collidersOffset, index: 9)
+            computeEncoder.setBuffer(enhancedParamsBuf, offset: enhancedParamsOffset, index: 15)
+            computeEncoder.setBuffer(syntheticCollidersBuf, offset: syntheticCollidersOffset, index: 16)
+
+            for (levelIdx, levelRange) in referenceState.levelRanges.enumerated() where !levelRange.isEmpty {
+                var levelSlice = SIMD2<UInt32>(UInt32(levelRange.lowerBound), UInt32(levelRange.count))
+                computeEncoder.setComputePipelineState(pipeline)
+                computeEncoder.setBytes(&levelSlice, length: MemoryLayout<SIMD2<UInt32>>.stride, index: 13)
+                let count = levelRange.count
+                let tgWidth = max(1, min(count <= 32 ? 32 : 64, pipeline.maxTotalThreadsPerThreadgroup))
                 Self.dispatchCompute(
                     computeEncoder,
                     threadsPerGrid: MTLSize(width: count, height: 1, depth: 1),
-                    threadsPerThreadgroup: MTLSize(width: ringTGWidth, height: 1, depth: 1),
+                    threadsPerThreadgroup: MTLSize(width: tgWidth, height: 1, depth: 1),
                     supportsNonUniformThreadgroups: supportsNonUniformThreadgroups
                 )
+
+                if useEnhanced,
+                   synthCount > 0,
+                   levelIdx < referenceState.levelHasRingNeighbors.count,
+                   referenceState.levelHasRingNeighbors[levelIdx],
+                   let ringPipeline = referenceRingChordsPipeline {
+                    computeEncoder.setComputePipelineState(ringPipeline)
+                    let ringTGWidth = max(1, min(count <= 32 ? 32 : 64, ringPipeline.maxTotalThreadsPerThreadgroup))
+                    Self.dispatchCompute(
+                        computeEncoder,
+                        threadsPerGrid: MTLSize(width: count, height: 1, depth: 1),
+                        threadsPerThreadgroup: MTLSize(width: ringTGWidth, height: 1, depth: 1),
+                        supportsNonUniformThreadgroups: supportsNonUniformThreadgroups
+                    )
+                }
             }
+        }
+
+        if useEnhanced && synthCount > 0 {
+            referenceState.previousSyntheticColliders = currSynthetics
+        }
+        if isFixed60 {
+            referenceState.prevFixed60ChainTransforms = currChainTransforms
+            referenceState.prevFixed60AuthoredColliders = currAuthoredColliders
+            referenceState.prevFixed60Synthetics = currSynthetics
         }
 
         if endEncoderHere {
@@ -1959,8 +2237,10 @@ extension SpringBoneComputeSystem {
     func warmupReferencePhysics(model: VRMModel, steps: Int) {
         waitForPendingFrame()
         currentFrameBufferSlot = 0
-        lastExecutedIntegrationMode = .vrm1Reference
+        lastExecutedIntegrationMode = integrationMode
         lastExecutedCollisionPolicy = effectiveCollisionPolicy
+        referenceState.fixed60TimeAccumulator = 0
+        referenceState.clearFixed60InterpolationHistory()
 
         guard let buffers = model.springBoneBuffers,
               let globalParams = model.springBoneGlobalParams,
@@ -2023,5 +2303,7 @@ extension SpringBoneComputeSystem {
 
             writeReferenceBonesToNodes(model: model)
         }
+        referenceState.fixed60TimeAccumulator = 0
+        captureFixed60BaselineTransforms(priorRootPositions: nil)
     }
 }

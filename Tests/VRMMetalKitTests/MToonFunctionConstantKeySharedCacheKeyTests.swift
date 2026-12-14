@@ -164,6 +164,10 @@ final class MToonFunctionConstantKeySharedCacheKeyTests: XCTestCase {
         variant.enableMaterialization = true
         XCTAssertNotEqual(key(base), key(variant), "enableMaterialization")
 
+        variant = base
+        variant.preserveTriangleQuadDerivatives = true
+        XCTAssertNotEqual(key(base), key(variant), "preserveTriangleQuadDerivatives")
+
         let skinned = base.sharedCacheKey(isSkinned: true, colorPixelFormat: .bgra8Unorm, sampleCount: 1)
         XCTAssertNotEqual(key(base), skinned, "isSkinned")
     }
