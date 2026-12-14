@@ -30,6 +30,7 @@ static inline uint2 refProtectionRange(uint flags, constant ReferenceEnhancedPar
 }
 
 constant uint kRefAuxSegmentContact = 1u << 1;
+constant uint kRefAuxHeadAttached = 1u << 2;
 
 static inline float4x4 refComposeTRS(float3 t, float4 q, float3 s) {
     float x = q.x;
@@ -582,6 +583,31 @@ static inline bool refProjectOutsideCapsuleOnBoneSphere(
     return moved;
 }
 
+// A strand can wedge between the shoulder cap and chest when the spring
+// pulls into both. Slide along the circle shared by the cap and bone spheres
+// toward the elbow, using at most the blocked motion and one stiffness step.
+static inline float3 refSlideOffShoulder(
+    float3 tail, float3 blocked, float3 head, float boneLength, float3 worldAxis,
+    float angleLimit, ReferenceSyntheticCollider arm, float radius, float stiffnessStep
+) {
+    float3 shaft = arm.p1 - arm.p0;
+    if (dot(blocked - arm.p0, shaft) > 0.0f || dot(tail - arm.p0, shaft) > 0.0f ||
+        length_squared(shaft) < 1e-12f) return tail;
+
+    float3 tangent = cross(tail - head, tail - arm.p0);
+    if (length_squared(tangent) < 1e-12f) return tail;
+    tangent = normalize(tangent);
+    float step = min(stiffnessStep, distance(tail, blocked));
+    float3 target = tail + tangent * (dot(tangent, normalize(shaft)) * step);
+    float3 slid;
+    if (refProjectOutsideSphereOnBoneSphere(tail, target, tail, head, boneLength,
+                                            worldAxis, angleLimit, arm.p0, radius, 1.0f, slid)
+        && dot(slid - arm.p0, shaft) <= 0.0f) {
+        return slid;
+    }
+    return tail;
+}
+
 static inline bool refResolveSyntheticCapsule(
     thread float3& nextTail,
     float3 prevWorld,
@@ -592,7 +618,8 @@ static inline bool refResolveSyntheticCapsule(
     float hitRadius,
     ReferenceSyntheticCollider col,
     bool hasPrevColliders,
-    bool allowSweep
+    bool allowSweep,
+    float shoulderSlide = 0.0f
 ) {
     if (col.shapeType == 3u) {
         float innerR = max(0.0f, col.radius - hitRadius);
@@ -635,6 +662,7 @@ static inline bool refResolveSyntheticCapsule(
                         float3 entryAxis = refClosestPointOnSegment(entry, col.p0, col.p1);
                         if (dot(toAxis, entry - entryAxis) < 0.0f) {
                             target = entry;
+                            shoulderSlide = 0.0f;
                         }
                     }
                 }
@@ -644,6 +672,10 @@ static inline bool refResolveSyntheticCapsule(
         if (refProjectOutsideCapsuleOnBoneSphere(nextTail, target, relPrev, headPos, boneLength,
                                                  worldAxis, angleLimit, col.p0, col.p1, R,
                                                  col.responseScale, resolved)) {
+            if (shoulderSlide > 0.0f) {
+                resolved = refSlideOffShoulder(resolved, nextTail, headPos, boneLength, worldAxis,
+                                               angleLimit, col, R, shoulderSlide);
+            }
             nextTail = resolved;
             return true;
         }
@@ -979,10 +1011,23 @@ kernel void springBoneReferenceStep(
                             worldSpaceBoneAxis, joint.angleLimit, syntheticHitRadius,
                             col, hasPrevCols, si < enhancedParams.numSyntheticColliders);
                     } else {
+                        bool headAgainstArm = (aux.flags & kRefAuxHeadAttached) != 0u &&
+                            si < enhancedParams.numSyntheticColliders && col.shapeType == 2u && col.isUpperArm != 0u;
+                        // Only an interior joint can hold the rest of a strand
+                        // across the shoulder. A free tip keeps its normal response.
+                        bool canSlide = headAgainstArm && j + 2u < chain.boneCount;
                         didHit = refResolveSyntheticCapsule(
                             nextTail, prevForSweep, headWorldPos, boneLength,
                             worldSpaceBoneAxis, joint.angleLimit, syntheticHitRadius,
-                            col, hasPrevCols, si < enhancedParams.numSyntheticColliders);
+                            col, hasPrevCols, si < enhancedParams.numSyntheticColliders,
+                            canSlide ? joint.stiffness * params.deltaTime : 0.0f);
+                        // Two clear endpoints can straddle the arm. Only the bare
+                        // capsule blocks the span here, leaving shallow grazes free.
+                        if (headAgainstArm && !hasSegmentContact) {
+                            didHit |= refResolveSegmentSpanLengthPreserving(
+                                nextTail, headWorldPos, boneLength, worldSpaceBoneAxis,
+                                joint.angleLimit, col.p0, col.p1, col.radius, col.responseScale);
+                        }
                     }
                     if (didHit) {
                         enhancedTriggered = true;

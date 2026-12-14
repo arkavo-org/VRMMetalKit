@@ -44,7 +44,7 @@ struct SpringBoneReferenceCollisionHarness {
     func run(
         prev: [SIMD3<Float>], curr: [SIMD3<Float>], boneRadius: Float,
         collider: ReferenceSyntheticColliderGPU, group: Group,
-        aux: [SpringBoneCollisionAux], chainCount: Int = 1
+        aux: [SpringBoneCollisionAux], chainCount: Int = 1, stiffness: Float = 0
     ) throws -> Result {
         precondition(chainCount > 0 && curr.count >= 2 * chainCount)
         let count = curr.count
@@ -73,7 +73,7 @@ struct SpringBoneReferenceCollisionHarness {
             return ReferenceJointDescGPU(
                 initialLocalRotation: [0, 0, 0, 1], initialLocalChildPos: child,
                 boneAxis: simd_normalize(child), initialTranslation: translation, initialScale: .one,
-                stiffness: 0, dragForce: 0, hitRadius: boneRadius, gravityPower: 0, gravityDir: .zero,
+                stiffness: stiffness, dragForce: 0, hitRadius: boneRadius, gravityPower: 0, gravityDir: .zero,
                 angleLimit: 0, traceHeaderIndex: 0, traceTailOffset: 0,
                 initialLocalMatrix: matrix, childRelativePrefix: identity)
         }
@@ -202,6 +202,50 @@ final class SpringBoneSweptCollisionTests: XCTestCase {
     }
 
     // MARK: - Discrete spring segment contacts
+
+    func testShoulderSlideFollowsEitherArmOnlyForHeadAttachedBodyContacts() throws {
+        func contact(elbowX: Float, head: Bool = true, upperArm: Bool = true,
+                     terminal: Bool = false,
+                     group: SpringBoneReferenceCollisionHarness.Group = .synthetic) throws -> SIMD3<Float> {
+            var points: [SIMD3<Float>] = [[0, 0.09, -0.04], [0, 0.04, 0.018]]
+            if !terminal { points.append([0, -0.01, 0.076]) }
+            let elbow = SIMD3<Float>(elbowX, -0.15, 0)
+            let collider = ReferenceSyntheticColliderGPU(
+                p0: .zero, p1: elbow, prevP0: .zero, prevP1: elbow,
+                radius: 0.04, shapeType: 2, responseScale: 1, isUpperArm: upperArm ? 1 : 0)
+            let aux = SpringBoneCollisionAux(flags: head ? SpringBoneCollisionAux.headAttached : 0)
+            let hit = try harness.run(
+                prev: points, curr: points, boneRadius: 0.01, collider: collider, group: group,
+                aux: Array(repeating: aux, count: points.count), stiffness: 0.5)
+            XCTAssertEqual(simd_length(hit.curr[1]), 0.05, accuracy: 1e-5)
+            return hit.curr[1]
+        }
+        let left = try contact(elbowX: 0.1)
+        let right = try contact(elbowX: -0.1)
+        XCTAssertGreaterThan(left.x, 0.001)
+        XCTAssertEqual(left.x, -right.x, accuracy: 1e-6)
+        XCTAssertLessThan(left.x, 0.5 / 60)
+        XCTAssertEqual(try contact(elbowX: 0.1, head: false).x, 0)
+        XCTAssertEqual(try contact(elbowX: 0.1, upperArm: false).x, 0)
+        XCTAssertEqual(try contact(elbowX: 0.1, terminal: true).x, 0)
+        XCTAssertEqual(try contact(elbowX: 0.1, group: .foreign).x, 0)
+    }
+
+    func testHeadAttachedSpanClearsBareArmWithoutSnappingGrazes() throws {
+        let elbow = SIMD3<Float>(0, 0, 0.15)
+        let arm = ReferenceSyntheticColliderGPU(
+            p0: .zero, p1: elbow, prevP0: .zero, prevP1: elbow,
+            radius: 0.04, shapeType: 2, responseScale: 1, isUpperArm: 1)
+        let aux = SpringBoneCollisionAux(flags: SpringBoneCollisionAux.headAttached)
+        for height: Float in [0.035, 0.045] {
+            let points: [SIMD3<Float>] = [[-0.04, height, 0.075], [0.04, height, 0.075]]
+            let hit = try harness.run(prev: points, curr: points, boneRadius: 0.01,
+                                      collider: arm, group: .synthetic, aux: [aux, aux])
+            let distance = CrowdContactClamp.segmentDistance(hit.curr[0], hit.curr[1], arm.p0, arm.p1)
+            XCTAssertEqual(distance, max(height, arm.radius), accuracy: 1e-5)
+            if height > arm.radius { XCTAssertEqual(hit.curr, points) }
+        }
+    }
 
     func testSpanCatchesSphereBetweenStationaryJointsWithoutAddingVelocity() throws {
         let points: [SIMD3<Float>] = [[-0.25, 0.03, 0], [0.25, 0.03, 0]]

@@ -95,7 +95,7 @@ swift run VRMRender -w 2048 -h 2048 --camera-pos 0,1.5,-2 model.vrm output.png
 
 ### VRMVideoRenderer (VRMA animation + SpringBone physics)
 
-`VRMVideoRenderer` renders a VRM avatar driven by a `.vrma` animation clip with 120 Hz GPU SpringBone physics (hair, ears, cloth, tail) directly to video:
+`VRMVideoRenderer` renders a VRM avatar driven by a `.vrma` clip directly to video. GPU SpringBone physics for hair, ears, cloth and tails runs at a fixed 60 Hz with enhanced collisions, independent of the output frame rate.
 
 ![AvatarSample_U VRMA animation with SpringBone physics](AvatarSample_U_physics.webp)
 

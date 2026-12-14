@@ -100,7 +100,7 @@ struct ReferenceSyntheticColliderGPU: Sendable {
     var radius: Float
     var shapeType: UInt32
     var responseScale: Float
-    var _pad0: UInt32 = 0
+    var isUpperArm: UInt32 = 0
 }
 
 // MARK: - Reference State Container
@@ -239,7 +239,7 @@ final class SpringBoneReferenceState: @unchecked Sendable {
 
     var authoredColliders: [ComposedCollider] = []
     /// Host synthetic colliders ordered spheres-first then capsules.
-    var syntheticColliders: [ComposedCollider] = []
+    var syntheticColliders: [(collider: ComposedCollider, isUpperArm: Bool)] = []
     /// Previous frame's world-space synthetic colliders for relative-motion swept detection.
     var previousSyntheticColliders: [ReferenceSyntheticColliderGPU] = []
     var segmentMeta: [SegmentMeta] = []
@@ -1037,7 +1037,11 @@ extension SpringBoneComputeSystem {
         if referenceState.syntheticColliders.count != orderedSynthetics.count {
             referenceState.previousSyntheticColliders.removeAll(keepingCapacity: true)
         }
-        referenceState.syntheticColliders = orderedSynthetics
+        let leftArm = model.humanoid?.getBoneNode(.leftUpperArm)
+        let rightArm = model.humanoid?.getBoneNode(.rightUpperArm)
+        referenceState.syntheticColliders = orderedSynthetics.map {
+            ($0, $0.node.index == leftArm || $0.node.index == rightArm)
+        }
         referenceState.segmentMeta = segmentMeta
         referenceState.totalTraceTailEntries = traceTailCursor
         ensureReferenceTraceBuffers(fullSize: captureReferenceTrace)
@@ -1373,7 +1377,7 @@ extension SpringBoneComputeSystem {
         guard !referenceState.syntheticColliders.isEmpty else { return [] }
         var result: [ReferenceSyntheticColliderGPU] = []
         result.reserveCapacity(referenceState.syntheticColliders.count)
-        for collider in referenceState.syntheticColliders {
+        for (collider, isUpperArm) in referenceState.syntheticColliders {
             let wm = collider.node.worldMatrix
             let worldRotation = simd_float3x3(
                 SIMD3<Float>(wm[0][0], wm[0][1], wm[0][2]),
@@ -1391,7 +1395,9 @@ extension SpringBoneComputeSystem {
             case .capsule(let offset, let r, let tail):
                 let p0 = worldPos + worldRotation * offset
                 let p1 = worldPos + worldRotation * tail
-                result.append(ReferenceSyntheticColliderGPU(p0: p0, p1: p1, prevP0: p0, prevP1: p1, radius: r, shapeType: 2, responseScale: 1.0))
+                result.append(ReferenceSyntheticColliderGPU(
+                    p0: p0, p1: p1, prevP0: p0, prevP1: p1, radius: r, shapeType: 2,
+                    responseScale: 1.0, isUpperArm: isUpperArm ? 1 : 0))
             case .insideCapsule(let offset, let r, let tail):
                 let p0 = worldPos + worldRotation * offset
                 let p1 = worldPos + worldRotation * tail

@@ -134,7 +134,7 @@ struct ReferenceSyntheticCollider {
     float radius;                // offset 64
     uint shapeType;              // offset 68: 0=sphere, 1=insideSphere, 2=capsule, 3=insideCapsule
     float responseScale;         // offset 72
-    uint _pad0;                  // offset 76
+    uint isUpperArm;             // offset 76: generated shoulder-to-elbow capsule
 };                               // stride 80
 
 #endif // SPRING_BONE_TYPES_H
