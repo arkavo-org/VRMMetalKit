@@ -323,7 +323,7 @@ final class SpringBoneCalibrationAndLimitsTests: XCTestCase {
             for step in 0..<20 {
                 system.update(model: model, deltaTime: 1.0 / 60.0, commandBuffer: nil)
                 system.waitForPendingFrame()
-                let snap = system.captureSolverSnapshot(model: model)
+                let snap = system.latestSolverSnapshot()
                 let tip = snap[0].worldPositions[1]
                 let offsetX = tip.x - restRoot.x
 
@@ -643,6 +643,293 @@ final class SpringBoneCalibrationAndLimitsTests: XCTestCase {
             framesWhereNodeSnappedToZeroButSolverStillDecaying, 0,
             "Solver trace must expose sub-millimetre free decay in frames where PBD's rotation writeback threshold snaps the node to exact rest"
         )
+    }
+
+    func testWarmupRefreshesLimitsAcrossEditsAndModelReplacement() throws {
+        let renderer = VRMRenderer(device: device)
+        renderer.enableSpringBone = true
+        renderer.springBoneCollisionPolicy = .standard
+        renderer.springBoneChainTravelLimits = [0: .angle(degrees: 12), 1: .angle(degrees: 8)]
+        let (model, _, _) = try makeTranslatedAnchorModel(
+            lengths: [0.08, 0.09], stiffness: 0.2,
+            colliderOffset: SIMD3<Float>(-0.04, -0.08, 0), colliderRadius: 0.09
+        )
+        model.springBone?.springs.insert(VRMSpring(name: "empty"), at: 0)
+        renderer.loadModel(model)
+        func swing() throws -> Float {
+            let chain = try XCTUnwrap(renderer.latestSpringBoneSolverSnapshot.first)
+            return chain.segmentSwingAngleRadians(at: 0) * 180 / .pi
+        }
+        XCTAssertEqual(try swing(), 12, accuracy: 0.1)
+        XCTAssertEqual(renderer.setSpringBoneTravelLimit(.angle(degrees: 5), forChainNamed: "seg_8cm"), [0])
+        renderer.warmupPhysics(steps: 3)
+        XCTAssertEqual(try swing(), 5, accuracy: 0.1)
+        renderer.springBoneChainTravelLimits.removeAll()
+        renderer.warmupPhysics(steps: 3)
+        XCTAssertGreaterThan(try swing(), 20)
+
+        renderer.springBoneChainTravelLimits[1] = .angle(degrees: 10)
+        renderer.warmupPhysics(steps: 1)
+        let (smaller, _, _) = try makeTranslatedAnchorModel(
+            lengths: [0.08], stiffness: 0.2,
+            colliderOffset: SIMD3<Float>(-0.04, -0.08, 0), colliderRadius: 0.09
+        )
+        renderer.springBoneChainTravelLimits = [0: .angle(degrees: 7)]
+        renderer.loadModel(smaller)
+        XCTAssertEqual(renderer.latestSpringBoneSolverSnapshot.count, 1)
+        XCTAssertEqual(try swing(), 7, accuracy: 0.1)
+
+        let (empty, _, _) = try makeTranslatedAnchorModel(lengths: [0.09])
+        empty.springBone = nil
+        empty.springBoneBuffers = nil
+        renderer.loadModelWithoutWarmup(empty)
+        XCTAssertTrue(renderer.latestSpringBoneSolverSnapshot.isEmpty)
+    }
+
+    func testSelectiveWarmupAppliesNewChainLimitAndPreservesExistingChain() throws {
+        let (model, _, _) = try makeTranslatedAnchorModel(
+            lengths: [0.08, 0.08], stiffness: 0.2,
+            colliderOffset: SIMD3<Float>(-0.04, -0.08, 0.25), colliderRadius: 0.09
+        )
+        let second = try XCTUnwrap(model.springBone?.springs.removeLast())
+        let renderer = VRMRenderer(device: device)
+        renderer.enableSpringBone = true
+        renderer.springBoneCollisionPolicy = .standard
+        renderer.loadModel(model)
+        let first = try XCTUnwrap(renderer.latestSpringBoneSolverSnapshot.first)
+        model.springBone?.springs.append(second)
+        renderer.springBoneChainTravelLimits[1] = .angle(degrees: 7)
+        try renderer.commitSpringBoneChanges(warmupNewChainSteps: 5)
+        let snapshots = renderer.latestSpringBoneSolverSnapshot
+        XCTAssertEqual(snapshots.count, 2)
+        XCTAssertEqual(snapshots.first, first)
+        let added = try XCTUnwrap(snapshots.last)
+        XCTAssertEqual(added.segmentSwingAngleRadians(at: 0) * 180 / .pi, 7, accuracy: 0.1)
+    }
+
+    func testPBDTravelConeFollowsCorrectedParentAcrossSteps() throws {
+        let (model, _, tips) = try makeTranslatedAnchorModel(lengths: [0.08], stiffness: 0)
+        let end = VRMNode(index: 3, gltfNode: GLTFNode(name: "end", translation: [0, -0.08, 0]))
+        end.parent = tips[0]
+        tips[0].children.append(end)
+        model.nodes.append(end)
+        var joint = VRMSpringJoint(node: 3)
+        joint.stiffness = 0
+        model.springBone?.springs[0].joints.append(joint)
+        model.updateNodeTransforms()
+        let system = try SpringBoneComputeSystem(device: device)
+        system.quality = .medium
+        system.setChainTravelLimits([0: .angle(degrees: 12)])
+        try system.rebuildSpringBoneData(model: model, warmupNewChainSteps: 0)
+        let buffers = try XCTUnwrap(model.springBoneBuffers)
+        let limit = Float.pi / 15
+        for _ in 0..<3 {
+            for buffer in [buffers.bonePosCurr, buffers.bonePosPrev] {
+                let p = try XCTUnwrap(buffer).contents().bindMemory(to: SIMD3<Float>.self, capacity: 3)
+                p[1] = p[0] + SIMD3<Float>(sin(limit), -cos(limit), 0) * 0.08
+                p[2] = p[1] + SIMD3<Float>(-sin(limit), -cos(limit), 0) * 0.08
+            }
+            system.update(model: model, deltaTime: 1.0 / 60)
+            system.waitForPendingFrame()
+            system.writeBonesToNodes(model: model)
+            let chain = try XCTUnwrap(system.latestSolverSnapshot().first)
+            let first = simd_normalize(chain.worldPositions[1] - chain.worldPositions[0])
+            let second = simd_normalize(chain.worldPositions[2] - chain.worldPositions[1])
+            XCTAssertEqual(first.x, sin(limit), accuracy: 0.001)
+            XCTAssertEqual(acos(simd_dot(first, second)), limit, accuracy: 0.001)
+            XCTAssertEqual(chain.segmentSwingAngleRadians(at: 1), limit, accuracy: 0.001)
+            XCTAssertEqual(chain.segmentLength(at: 1), 0.08, accuracy: 1e-5)
+        }
+    }
+
+    func testFixed60SamplesTickTimesWithRemainderAndReflectedParent() throws {
+        let (model, anchor, _) = try makeTranslatedAnchorModel(lengths: [0.08])
+        anchor.scale.x = -1
+        model.nodes[1].translation.x = 0.06
+        model.updateNodeTransforms()
+        let system = try SpringBoneComputeSystem(device: device)
+        system.integrationMode = .vrm1Fixed60
+        try system.populateSpringBoneData(model: model)
+        var elapsed = 0.0
+        var tick = 0
+        let intervals = [1.0 / 30, 1.0 / 90, 1.0 / 90, 1.0 / 90, 0.005, 0.029, 0.011, 0.024]
+        for (i, dt) in intervals.enumerated() {
+            elapsed += dt
+            anchor.translation.x = Float(elapsed - intervals[0]) * 0.6
+            model.updateNodeTransforms()
+            system.update(model: model, deltaTime: dt)
+            system.waitForPendingFrame()
+            tick += system.lastExecutedSubstepCount
+            let chain = try XCTUnwrap(system.latestSolverSnapshot().first)
+            let expected = Float(tick - 2) * 0.01 - 0.06
+            XCTAssertEqual(chain.worldPositions[0].x, expected, accuracy: 1e-5)
+            XCTAssertEqual(chain.restWorldPositions[0].x, expected, accuracy: 1e-5)
+            if i == 0 {
+                XCTAssertEqual(chain.previousWorldPositions[0].x, -0.06, accuracy: 1e-5)
+            }
+        }
+    }
+
+    func testFixed60SyntheticSweepUsesSeedAndPriorTickAcrossZeroStepFrame() throws {
+        let (model, anchor, _) = try makeTranslatedAnchorModel(lengths: [0.08])
+        model.springBone?.syntheticColliders = [
+            VRMCollider(node: 0, shape: .sphere(offset: SIMD3<Float>(0, 0.3, 0), radius: 0.01))
+        ]
+        let system = try SpringBoneComputeSystem(device: device)
+        system.integrationMode = .vrm1Fixed60
+        system.collisionPolicy = .enhanced
+        try system.rebuildSpringBoneData(model: model, warmupNewChainSteps: 0)
+        let state = system.referenceState
+        func step(x: Float, dt: Double) {
+            anchor.translation.x = x
+            model.updateNodeTransforms()
+            system.update(model: model, deltaTime: dt)
+            system.waitForPendingFrame()
+        }
+        func check(slot: Int, from: Float, to: Float) throws {
+            let params = try XCTUnwrap(state.enhancedParamsBuffer).contents()
+                .advanced(by: slot * state.enhancedParamsStride).load(as: ReferenceEnhancedParamsGPU.self)
+            let collider = try XCTUnwrap(state.syntheticCollidersBuffer).contents()
+                .advanced(by: slot * state.syntheticCollidersStride).load(as: ReferenceSyntheticColliderGPU.self)
+            XCTAssertEqual(params.hasPrevColliders, 1)
+            XCTAssertEqual(collider.prevP0.x, from, accuracy: 1e-6)
+            XCTAssertEqual(collider.p0.x, to, accuracy: 1e-6)
+        }
+        step(x: 0.04, dt: 1.0 / 30)
+        try check(slot: 0, from: 0, to: 0.02)
+        try check(slot: 1, from: 0.02, to: 0.04)
+        step(x: 0.05, dt: 1.0 / 90)
+        XCTAssertEqual(system.lastExecutedSubstepCount, 0)
+        step(x: 0.08, dt: 1.0 / 90)
+        try check(slot: 0, from: 0.04, to: 0.065)
+        system.requestPhysicsReset = true
+        step(x: 0.1, dt: 1.0 / 90)
+        step(x: 0.12, dt: 1.0 / 90)
+        try check(slot: 0, from: 0.1, to: 0.11)
+    }
+
+    func testReferenceLimitsUseLiveScaleAndClampAntiparallelTail() throws {
+        for mode: VRMSpringBoneIntegrationMode in [.vrm1Reference, .vrm1Fixed60] {
+            let (model, anchor, _) = try makeTranslatedAnchorModel(lengths: [0.08], stiffness: 0)
+            let system = try SpringBoneComputeSystem(device: device)
+            system.integrationMode = mode
+            system.setChainTravelLimits([0: .angle(degrees: 12)])
+            try system.populateSpringBoneData(model: model)
+            anchor.translation.y = 0.8
+            model.updateNodeTransforms()
+            system.update(model: model, deltaTime: 1.0 / 60)
+            system.waitForPendingFrame()
+            let flipped = try XCTUnwrap(system.latestSolverSnapshot().first)
+            XCTAssertLessThanOrEqual(flipped.segmentSwingAngleRadians(at: 0), .pi / 15 + 1e-4)
+
+            system.setChainTravelLimits([0: .displacement(meters: 0.01)])
+            anchor.translation.x = 0.08
+            model.nodes[1].scale = SIMD3<Float>(repeating: 2)
+            model.updateNodeTransforms()
+            system.update(model: model, deltaTime: 1.0 / 60)
+            system.waitForPendingFrame()
+            let chain = try XCTUnwrap(system.latestSolverSnapshot().first)
+            XCTAssertEqual(chain.segmentLength(at: 0), 0.16, accuracy: 1e-5)
+            XCTAssertEqual(chain.restLengths[1], 0.16, accuracy: 1e-5)
+            let target = chain.worldPositions[0] + SIMD3<Float>(0, -0.16, 0)
+            XCTAssertEqual(simd_distance(chain.worldPositions[1], target), 0.01, accuracy: 1e-5)
+            XCTAssertEqual(chain.segmentDisplacementFromBindTarget(at: 0), 0.01, accuracy: 1e-5)
+        }
+    }
+
+    func testAsyncTracePublishesMatchingCompletedFramesAndIgnoresClearedRecordings() throws {
+        for mode: VRMSpringBoneIntegrationMode in [.pbd, .vrm1Reference, .vrm1Fixed60] {
+            let (model, anchor, _) = try makeTranslatedAnchorModel(lengths: [0.08])
+            let renderer = VRMRenderer(device: device)
+            renderer.enableSpringBone = true
+            renderer.springBoneIntegrationMode = mode
+            renderer.recordSpringBoneSolverTrace = true
+            renderer.simulationDeltaTime = 1.0 / 60
+            renderer.loadModelWithoutWarmup(model)
+            let system = try XCTUnwrap(renderer.springBoneComputeSystem)
+            let readback = DispatchSemaphore(value: 0)
+            system.testReadbackHandled = { readback.signal() }
+
+            func encode(_ x: Float) throws -> MTLCommandBuffer {
+                anchor.translation.x = x
+                model.updateNodeTransforms()
+                let cb = try XCTUnwrap(commandQueue.makeCommandBuffer())
+                renderer.advanceSimulation(commandBuffer: cb)
+                return cb
+            }
+
+            let frames = try [encode(0.01), encode(0.02), encode(0.03)]
+            XCTAssertTrue(renderer.springBoneSolverTrace.isEmpty)
+            anchor.translation.x = 1
+            model.updateNodeTransforms()
+            for cb in frames { cb.commit() }
+            for cb in frames {
+                cb.waitUntilCompleted()
+                XCTAssertNil(cb.error)
+                XCTAssertEqual(readback.wait(timeout: .now() + 5), .success)
+            }
+
+            let trace = renderer.springBoneSolverTrace
+            XCTAssertEqual(trace.count, frames.count)
+            for (index, sample) in trace.enumerated() {
+                let expected = Float(index + 1) * 0.01
+                let chain = try XCTUnwrap(sample.chains.first)
+                XCTAssertEqual(sample.time, Double(index + 1) / 60, accuracy: 1e-6)
+                XCTAssertEqual(sample.substepsExecuted, mode == .pbd ? 2 : 1)
+                XCTAssertEqual(chain.integrationMode, mode)
+                XCTAssertEqual(chain.worldPositions[0].x, expected, accuracy: 1e-5)
+                XCTAssertEqual(chain.restWorldPositions[0].x, expected, accuracy: 1e-5)
+            }
+            XCTAssertEqual(renderer.latestSpringBoneSolverSnapshot, trace.last?.chains)
+
+            let pending = try encode(0.04)
+            renderer.clearSpringBoneSolverTrace()
+            pending.commit()
+            XCTAssertEqual(readback.wait(timeout: .now() + 5), .success)
+            XCTAssertTrue(renderer.springBoneSolverTrace.isEmpty)
+            XCTAssertEqual(try XCTUnwrap(renderer.latestSpringBoneSolverSnapshot.first).worldPositions[0].x,
+                           0.04, accuracy: 1e-5)
+            renderer.recordSpringBoneSolverTrace = false
+            let unrecorded = try encode(0.05)
+            unrecorded.commit()
+            XCTAssertEqual(readback.wait(timeout: .now() + 5), .success)
+            XCTAssertTrue(system.snapshotLock.withLock { system.latestSolverSnapshotCache.isEmpty })
+            XCTAssertEqual(try XCTUnwrap(renderer.latestSpringBoneSolverSnapshot.first).worldPositions[0].x,
+                           0.05, accuracy: 1e-5)
+        }
+    }
+
+    func testOffQualityResetAndEmptyLayoutCannotReuseAnOldStep() throws {
+        let (model, anchor, _) = try makeTranslatedAnchorModel(lengths: [0.08])
+        let renderer = VRMRenderer(device: device, config: RendererConfig(synchronousSpringBone: true))
+        renderer.enableSpringBone = true
+        renderer.recordSpringBoneSolverTrace = true
+        renderer.simulationDeltaTime = 1.0 / 60
+        renderer.loadModelWithoutWarmup(model)
+        func advance() throws {
+            let cb = try XCTUnwrap(commandQueue.makeCommandBuffer())
+            renderer.advanceSimulation(commandBuffer: cb)
+            cb.commit()
+            cb.waitUntilCompleted()
+        }
+        try advance()
+        let first = try XCTUnwrap(renderer.springBoneSolverTrace.last)
+        XCTAssertEqual(first.substepsExecuted, 2)
+        renderer.springBoneQuality = .off
+        anchor.translation.x = 0.01
+        model.updateNodeTransforms()
+        try advance()
+        XCTAssertEqual(renderer.springBoneSolverTrace.last?.substepsExecuted, 0)
+        XCTAssertEqual(renderer.latestSpringBoneSolverSnapshot, first.chains)
+        renderer.springBoneQuality = .ultra
+        renderer.resetPhysics()
+        try advance()
+        XCTAssertTrue(renderer.latestSpringBoneSolverSnapshot.isEmpty)
+        try advance()
+        XCTAssertEqual(renderer.latestSpringBoneSolverSnapshot.count, 1)
+        model.springBone?.springs.removeAll()
+        try renderer.commitSpringBoneChanges()
+        XCTAssertTrue(renderer.latestSpringBoneSolverSnapshot.isEmpty)
     }
 
     // MARK: - 5. Policy & Codable Sanity

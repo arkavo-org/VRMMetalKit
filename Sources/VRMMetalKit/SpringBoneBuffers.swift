@@ -52,6 +52,9 @@ public final class SpringBoneBuffers: @unchecked Sendable {
     /// from the live buffers the parent's own thread is rewriting (#452).
     var parentPosPrev: MTLBuffer?
     var parentPosCurr: MTLBuffer?
+    /// Final prev/curr positions isolated from subsequent async frames.
+    var pbdReadback: MTLBuffer?
+    private(set) var pbdReadbackStride = 0
     var boneParams: MTLBuffer?
     var collisionAux: MTLBuffer?
     internal private(set) var collisionAuxRevision: UInt64 = 0
@@ -164,6 +167,11 @@ public final class SpringBoneBuffers: @unchecked Sendable {
         restLengths = device.makeBuffer(length: restLengthSize, options: [.storageModeShared])
         restLengths?.label = "SpringBone RestLengths"
         bindDirectionsStride = bonePosSize > 0 ? Self.alignedStride(bonePosSize) : 0
+        pbdReadbackStride = Self.alignedStride(bonePosSize)
+        pbdReadback = bonePosSize > 0 ? device.makeBuffer(
+            length: pbdReadbackStride * 2 * Self.maxBufferedFrames, options: .storageModeShared
+        ) : nil
+        pbdReadback?.label = "SpringBone PBD Frame Readback"
         sphereColliderStride = sphereColliderSize > 0 ? Self.alignedStride(sphereColliderSize) : 0
         capsuleColliderStride = capsuleColliderSize > 0 ? Self.alignedStride(capsuleColliderSize) : 0
         planeColliderStride = planeColliderSize > 0 ? Self.alignedStride(planeColliderSize) : 0

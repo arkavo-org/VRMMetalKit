@@ -811,7 +811,7 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
             var indices: [Int] = []
             var cursor = 0
             if let springs = model.springBone?.springs {
-                for spring in springs {
+                for spring in springs where !spring.joints.isEmpty {
                     if spring.name == name {
                         indices.append(cursor)
                     }
@@ -820,7 +820,7 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
             }
             for attachment in model.attachments {
                 guard let springs = attachment.springBone?.springs else { continue }
-                for spring in springs {
+                for spring in springs where !spring.joints.isEmpty {
                     if spring.name == name {
                         indices.append(cursor)
                     }
@@ -851,26 +851,28 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
     /// Most recent raw GPU solver position snapshot for every active SpringBone
     /// chain, captured directly from the solver's final post-collision,
     /// post-length-projection, and post-travel-limit state (unaffected by PBD
-    /// rotation writeback deadzones).
+    /// rotation writeback deadzones). Materialized on first access or when recording.
+    /// Asynchronous frames become visible after GPU readback completes.
     public var latestSpringBoneSolverSnapshot: [VRMSpringBoneChainSolverSnapshot] {
         springBoneComputeSystem?.latestSolverSnapshot() ?? []
     }
 
     /// When `true`, appends a ``VRMSpringBoneSolverTraceSample`` containing raw
     /// GPU solver positions for every chain on each simulation step into
-    /// ``springBoneSolverTrace``. Defaults to `false` for zero runtime overhead.
+    /// ``springBoneSolverTrace``. Defaults to `false`. On the asynchronous path,
+    /// each sample is published when that frame's GPU readback completes.
     public var recordSpringBoneSolverTrace: Bool = false
 
     /// Accumulated trace of raw GPU solver positions recorded while
     /// ``recordSpringBoneSolverTrace`` is `true` (for offline tuning and decay analysis).
-    public private(set) var springBoneSolverTrace: [VRMSpringBoneSolverTraceSample] = []
-
-    private var springBoneSolverTraceElapsedTime: TimeInterval = 0
+    public var springBoneSolverTrace: [VRMSpringBoneSolverTraceSample] {
+        guard let system = springBoneComputeSystem else { return [] }
+        return system.snapshotLock.withLock { system.solverTrace }
+    }
 
     /// Clears ``springBoneSolverTrace`` and resets its accumulated simulation clock to zero.
     public func clearSpringBoneSolverTrace() {
-        springBoneSolverTrace.removeAll(keepingCapacity: true)
-        springBoneSolverTraceElapsedTime = 0
+        springBoneComputeSystem?.clearSolverTrace()
     }
 
     /// Runtime clamps applied to spring-bone joint parameters at `loadModel` time.
@@ -1004,7 +1006,6 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
         springBoneComputeSystem?.captureReferenceTrace = captureSpringBoneReferenceTrace
         springBoneComputeSystem?.setChainTravelLimits(springBoneChainTravelLimits)
         springBoneComputeSystem?.warmupPhysics(model: model, steps: steps)
-        springBoneComputeSystem?.captureSolverSnapshot(model: model)
     }
 
     /// When spring simulation is enabled, uploads pending spring edits and runs
@@ -1021,7 +1022,6 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
             springBoneComputeSystem?.captureReferenceTrace = captureSpringBoneReferenceTrace
             springBoneComputeSystem?.setChainTravelLimits(springBoneChainTravelLimits)
             springBoneComputeSystem?.warmupPhysics(model: model, steps: steps)
-            springBoneComputeSystem?.captureSolverSnapshot(model: model)
         }
     }
 
@@ -1842,6 +1842,8 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
             } catch {
                 vrmLog("[VRMRenderer] Failed to initialize SpringBone GPU: \(error)")
             }
+        } else if springBoneComputeSystem?.activeLayout != nil {
+            springBoneComputeSystem?.clearSpringBoneLayout()
         }
 
         // Initialize LookAt controller if model has lookAt data or eye bones
@@ -2837,6 +2839,9 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
                     springBoneCompute.captureReferenceTrace = captureSpringBoneReferenceTrace
                     springBoneCompute.setChainTravelLimits(springBoneChainTravelLimits)
                     springBoneCompute.performanceTracker = performanceTracker
+                    if recordSpringBoneSolverTrace {
+                        springBoneCompute.beginSolverTraceFrame(deltaTime: TimeInterval(clampedDeltaTime))
+                    }
                     if config.synchronousSpringBone {
                         springBoneCompute.update(model: model,
                                                  deltaTime: TimeInterval(clampedDeltaTime),
@@ -2857,23 +2862,6 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
                         // its descendants directly, so a second full-skeleton walk over
                         // untouched bones is redundant.
                         springBoneCompute.writeBonesToNodes(model: model)
-                    }
-                    let solverSnapshot: [VRMSpringBoneChainSolverSnapshot]
-                    if springBoneCompute.lastExecutedSubstepCount > 0 || springBoneCompute.latestSolverSnapshot().isEmpty {
-                        solverSnapshot = springBoneCompute.captureSolverSnapshot(model: model)
-                    } else {
-                        solverSnapshot = springBoneCompute.latestSolverSnapshot()
-                    }
-                    if recordSpringBoneSolverTrace {
-                        springBoneSolverTraceElapsedTime += TimeInterval(clampedDeltaTime)
-                        springBoneSolverTrace.append(VRMSpringBoneSolverTraceSample(
-                            time: springBoneSolverTraceElapsedTime,
-                            deltaTime: TimeInterval(clampedDeltaTime),
-                            integrationMode: springBoneIntegrationMode,
-                            quality: springBoneQuality,
-                            substepsExecuted: springBoneCompute.lastExecutedSubstepCount,
-                            chains: solverSnapshot
-                        ))
                     }
                     performanceTracker?.recordSleepingBones(springBoneCompute.sleepingBoneCount)
                 }

@@ -152,7 +152,8 @@ public struct VRMSpringBoneChainSolverSnapshot: Sendable, Equatable {
     /// World-space unit bind direction for each segment (`0 ..< max(0, worldPositions.count - 1)`),
     /// matching the direction used by stiffness and travel-limit enforcement.
     public var segmentBindDirections: [SIMD3<Float>]
-    /// World-space bind rest length for each joint (`0` for root, segment length for tails).
+    /// Projection radius for each tail in world space (`0` for the root).
+    /// Reference modes include the live root and parent scale at the solver tick.
     public var restLengths: [Float]
 
     public init(

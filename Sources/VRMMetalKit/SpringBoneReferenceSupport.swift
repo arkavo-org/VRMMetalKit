@@ -60,7 +60,7 @@ struct ReferenceJointDescGPU: Sendable {
     var angleLimit: Float
     var traceHeaderIndex: UInt32
     var traceTailOffset: UInt32
-    var _pad0: UInt32 = 0
+    var maxDisplacement: Float = 0
     var initialLocalMatrix: float4x4
     var childRelativePrefix: float4x4
 }
@@ -137,7 +137,6 @@ final class SpringBoneReferenceState: @unchecked Sendable {
 
     struct JointLimitMeta {
         let layoutChainIndex: Int
-        let segmentLength: Float
         let authoredAngleLimit: Float
     }
 
@@ -157,12 +156,12 @@ final class SpringBoneReferenceState: @unchecked Sendable {
     var builtTravelLimitsRevision: UInt64 = .max
 
     /// Cached base joint descriptors (with authored `angleLimit`) and per-joint
-    /// chain/length metadata so runtime `chainTravelLimits` updates can publish
+    /// chain metadata so runtime `chainTravelLimits` updates can publish
     /// a fresh immutable `jointDescsBuffer` without rebuilding or reseeding tails.
     var baseJointDescs: [ReferenceJointDescGPU] = []
     var jointLimitMeta: [JointLimitMeta] = []
 
-    /// Fixed-60 Hz accumulator and previous-tick transform snapshots for `.vrm1Fixed60`.
+    /// Previous presentation samples bracket fixed ticks, even across zero-step frames.
     var fixed60TimeAccumulator: TimeInterval = 0
     var prevFixed60ChainTransforms: [Fixed60ChainTransform] = []
     var prevFixed60AuthoredColliders: [ReferenceColliderGPU] = []
@@ -532,7 +531,7 @@ extension SpringBoneComputeSystem {
             referenceState.latestTraceSnapshot.removeAll(keepingCapacity: true)
             latestCompletedFrame = 0
             lastAppliedFrame = 0
-            latestSolverSnapshotCache.removeAll(keepingCapacity: true)
+            invalidateSolverSnapshotLocked()
             snapshotLock.unlock()
         }
         referenceState.fixed60TimeAccumulator = 0
@@ -646,6 +645,8 @@ extension SpringBoneComputeSystem {
             return
         }
 
+        ensureTargetCaptureCaches(model: model)
+
         // Step 1: Assign flat bone ranges and index every spring joint node by
         // ObjectIdentifier so we can detect nested/dependent spring chains.
         var jointDescs: [ReferenceJointDescGPU] = []
@@ -698,17 +699,15 @@ extension SpringBoneComputeSystem {
 
             for j in 0..<boneCount {
                 let headNode = chain.jointNodes[j]
-                let childNode = (j + 1 < boneCount) ? chain.jointNodes[j + 1] : nil
                 let joint = chain.jointSettings[j]
 
                 if let headNode {
                     nodeToOwner[ObjectIdentifier(headNode)] = (unsortedIdx: unsortedIdx, boneIdx: boneCursor)
                 }
 
-                let (initialLocalChildPos, childRelativePrefix) = Self.computeReferenceChildGeometry(
-                    head: headNode,
-                    child: childNode
-                )
+                let geometry = solverGeometry.joints[boneCursor]
+                let initialLocalChildPos = geometry.child
+                let childRelativePrefix = geometry.prefix
                 let childLen = simd_length(initialLocalChildPos)
                 let boneAxis = childLen > 1e-6
                     ? (initialLocalChildPos / childLen)
@@ -725,14 +724,10 @@ extension SpringBoneComputeSystem {
                     jointName: headNode?.name
                 )
 
-                let initRot = headNode?.initialRotation ?? simd_quatf(ix: 0, iy: 0, iz: 0, r: 1)
+                let initRot = geometry.rotation
                 let initT = headNode?.initialTranslation ?? .zero
-                let initS = headNode?.initialScale ?? SIMD3<Float>(repeating: 1)
-                let initLocalMat = Self.composeReferenceTRS(
-                    translation: initT,
-                    rotation: initRot,
-                    scale: initS
-                )
+                let initS = geometry.scale
+                let initLocalMat = geometry.local
 
                 var traceHeaderIndex: UInt32 = 0
                 var traceTailOffset: UInt32 = 0
@@ -748,20 +743,13 @@ extension SpringBoneComputeSystem {
                     traceTailCursor += 1 + colliderCount
                 }
 
-                let segmentLength: Float
-                if let headNode, let childNode {
-                    segmentLength = Self.computeBindRestLength(parent: headNode, child: childNode)
-                } else {
-                    segmentLength = childLen
-                }
-                let effectiveAngle = chainTravelLimits[chainIdx]?.effectiveAngleLimit(
-                    boneLength: segmentLength,
-                    authoredAngleLimit: joint.angleLimit
+                let limit = chainTravelLimits[chainIdx]
+                let effectiveAngle = limit?.effectiveAngleLimit(
+                    boneLength: 0, authoredAngleLimit: joint.angleLimit
                 ) ?? joint.angleLimit
 
                 jointLimitMeta.append(SpringBoneReferenceState.JointLimitMeta(
                     layoutChainIndex: chainIdx,
-                    segmentLength: segmentLength,
                     authoredAngleLimit: joint.angleLimit
                 ))
 
@@ -779,6 +767,7 @@ extension SpringBoneComputeSystem {
                     angleLimit: effectiveAngle,
                     traceHeaderIndex: traceHeaderIndex,
                     traceTailOffset: traceTailOffset,
+                    maxDisplacement: limit?.maxDisplacementMeters ?? 0,
                     initialLocalMatrix: initLocalMat,
                     childRelativePrefix: childRelativePrefix
                 ))
@@ -1102,61 +1091,6 @@ extension SpringBoneComputeSystem {
         }
     }
 
-    private static func computeReferenceChildGeometry(
-        head: VRMNode?,
-        child: VRMNode?
-    ) -> (initialLocalChildPos: SIMD3<Float>, childRelativePrefix: float4x4) {
-        guard let head, let child else {
-            return (SIMD3<Float>(0, -0.07, 0), matrix_identity_float4x4)
-        }
-        if child.parent === head {
-            return (child.initialTranslation, matrix_identity_float4x4)
-        }
-        // Walk from child.parent up to head to capture any skipped intermediate nodes.
-        var intermediates: [VRMNode] = []
-        var cursor = child.parent
-        while let node = cursor, node !== head {
-            intermediates.append(node)
-            cursor = node.parent
-        }
-        if cursor === head {
-            var prefix = matrix_identity_float4x4
-            for node in intermediates.reversed() {
-                prefix = prefix * Self.composeReferenceTRS(
-                    translation: node.initialTranslation,
-                    rotation: node.initialRotation,
-                    scale: node.initialScale
-                )
-            }
-            let pos4 = prefix * SIMD4<Float>(child.initialTranslation, 1.0)
-            return (SIMD3<Float>(pos4.x, pos4.y, pos4.z), prefix)
-        }
-        // Fallback if hierarchy was disconnected: derive from bind world matrices.
-        let headBindInv = VRMSkeletonRemapper.bindWorldMatrix(of: head).inverse
-        let childBindPos = VRMSkeletonRemapper.bindWorldMatrix(of: child).columns.3
-        let localPos4 = headBindInv * childBindPos
-        return (SIMD3<Float>(localPos4.x, localPos4.y, localPos4.z), matrix_identity_float4x4)
-    }
-
-    private static func composeReferenceTRS(
-        translation: SIMD3<Float>,
-        rotation: simd_quatf,
-        scale: SIMD3<Float>
-    ) -> float4x4 {
-        let x = rotation.imag.x
-        let y = rotation.imag.y
-        let z = rotation.imag.z
-        let w = rotation.real
-        let xx = x * x, yy = y * y, zz = z * z
-        let xy = x * y, xz = x * z, yz = y * z
-        let wx = w * x, wy = w * y, wz = w * z
-        let col0 = SIMD4<Float>((1 - 2 * (yy + zz)) * scale.x, (2 * (xy + wz)) * scale.x, (2 * (xz - wy)) * scale.x, 0)
-        let col1 = SIMD4<Float>((2 * (xy - wz)) * scale.y, (1 - 2 * (xx + zz)) * scale.y, (2 * (yz + wx)) * scale.y, 0)
-        let col2 = SIMD4<Float>((2 * (xz + wy)) * scale.z, (2 * (yz - wx)) * scale.z, (1 - 2 * (xx + yy)) * scale.z, 0)
-        let col3 = SIMD4<Float>(translation.x, translation.y, translation.z, 1)
-        return float4x4(col0, col1, col2, col3)
-    }
-
     /// Gives the CPU new tail and per-frame buffers to seed, so a frame still running
     /// on the GPU (or a warmup on another queue) keeps the ones it was encoded with.
     private func replaceReferenceStateBuffers(numBones: Int) {
@@ -1234,7 +1168,7 @@ extension SpringBoneComputeSystem {
         referenceState.latestTraceSnapshot.removeAll(keepingCapacity: true)
         latestCompletedFrame = 0
         lastAppliedFrame = 0
-        latestSolverSnapshotCache.removeAll(keepingCapacity: true)
+        invalidateSolverSnapshotLocked()
         snapshotLock.unlock()
         captureFixed60BaselineTransforms(priorRootPositions: nil)
     }
@@ -1320,12 +1254,14 @@ extension SpringBoneComputeSystem {
         referenceState.latestTraceSnapshot.removeAll(keepingCapacity: true)
         latestCompletedFrame = 0
         lastAppliedFrame = 0
-        latestSolverSnapshotCache.removeAll(keepingCapacity: true)
+        invalidateSolverSnapshotLocked()
         snapshotLock.unlock()
         captureFixed60BaselineTransforms(priorRootPositions: priorWorldPositions)
     }
 
-    func captureFixed60BaselineTransforms(priorRootPositions: [SIMD3<Float>]?) {
+    private func sampleReferenceChainTransforms(
+        priorRootPositions: [SIMD3<Float>]?
+    ) -> [SpringBoneReferenceState.Fixed60ChainTransform] {
         var chainTransforms: [SpringBoneReferenceState.Fixed60ChainTransform] = []
         chainTransforms.reserveCapacity(referenceState.chainMeta.count)
         for meta in referenceState.chainMeta {
@@ -1367,9 +1303,17 @@ extension SpringBoneComputeSystem {
                 hasCenter: hasCenter
             ))
         }
-        referenceState.prevFixed60ChainTransforms = chainTransforms
+        return chainTransforms
+    }
+
+    func captureFixed60BaselineTransforms(priorRootPositions: [SIMD3<Float>]?) {
+        referenceState.prevFixed60ChainTransforms = sampleReferenceChainTransforms(priorRootPositions: priorRootPositions)
         referenceState.prevFixed60AuthoredColliders = sampleLiveAuthoredReferenceColliders()
-        referenceState.prevFixed60Synthetics = sampleLiveSyntheticReferenceColliders()
+        referenceState.prevFixed60Synthetics = effectiveCollisionPolicy == .enhanced
+            ? sampleLiveSyntheticReferenceColliders() : []
+        if integrationMode == .vrm1Fixed60 {
+            referenceState.previousSyntheticColliders = referenceState.prevFixed60Synthetics
+        }
     }
 
     private func syncReferenceTravelLimitsIfNeeded() {
@@ -1382,10 +1326,11 @@ extension SpringBoneComputeSystem {
         var updated = referenceState.baseJointDescs
         for i in 0..<updated.count {
             let meta = referenceState.jointLimitMeta[i]
-            updated[i].angleLimit = chainTravelLimits[meta.layoutChainIndex]?.effectiveAngleLimit(
-                boneLength: meta.segmentLength,
-                authoredAngleLimit: meta.authoredAngleLimit
+            let limit = chainTravelLimits[meta.layoutChainIndex]
+            updated[i].angleLimit = limit?.effectiveAngleLimit(
+                boneLength: 0, authoredAngleLimit: meta.authoredAngleLimit
             ) ?? meta.authoredAngleLimit
+            updated[i].maxDisplacement = limit?.maxDisplacementMeters ?? 0
         }
         let jointBytes = MemoryLayout<ReferenceJointDescGPU>.stride * updated.count
         referenceState.jointDescsBuffer = device.makeBuffer(
@@ -1497,10 +1442,10 @@ extension SpringBoneComputeSystem {
         let c0 = SIMD3<Float>(m.columns.0.x, m.columns.0.y, m.columns.0.z)
         let c1 = SIMD3<Float>(m.columns.1.x, m.columns.1.y, m.columns.1.z)
         let c2 = SIMD3<Float>(m.columns.2.x, m.columns.2.y, m.columns.2.z)
-        let sx = simd_length(c0)
+        let sx = simd_dot(simd_cross(c0, c1), c2) < 0 ? -simd_length(c0) : simd_length(c0)
         let sy = simd_length(c1)
         let sz = simd_length(c2)
-        let r0 = sx > 1e-6 ? (c0 / sx) : SIMD3<Float>(1, 0, 0)
+        let r0 = abs(sx) > 1e-6 ? (c0 / sx) : SIMD3<Float>(1, 0, 0)
         let r1 = sy > 1e-6 ? (c1 / sy) : SIMD3<Float>(0, 1, 0)
         let r2 = sz > 1e-6 ? (c2 / sz) : SIMD3<Float>(0, 0, 1)
         let q = simd_quatf(simd_float3x3(r0, r1, r2))
@@ -1509,7 +1454,7 @@ extension SpringBoneComputeSystem {
 
     private static func interpolateAffineMatrix(_ a: float4x4, _ b: float4x4, t: Float) -> float4x4 {
         if t >= 1.0 - 1e-6 { return b }
-        if t <= 1e-6 { return a }
+        if t <= 1e-6 || a == b { return a }
         let da = decomposeAffineTRS(a)
         let db = decomposeAffineTRS(b)
         let trans = simd_mix(da.t, db.t, SIMD3<Float>(repeating: t))
@@ -1519,7 +1464,7 @@ extension SpringBoneComputeSystem {
             qb = simd_quatf(vector: -qb.vector)
         }
         let rot = simd_slerp(da.r, qb, t)
-        return composeReferenceTRS(translation: trans, rotation: rot, scale: scale)
+        return composeAffineTRS(translation: trans, rotation: rot, scale: scale)
     }
 
     private func warnIgnoredReferenceInputsIfNeeded(globalParams: SpringBoneGlobalParams) {
@@ -1576,6 +1521,7 @@ extension SpringBoneComputeSystem {
 
         if lastExecutedCollisionPolicy != effectiveCollisionPolicy {
             referenceState.previousSyntheticColliders.removeAll(keepingCapacity: true)
+            referenceState.prevFixed60Synthetics.removeAll(keepingCapacity: true)
             lastExecutedCollisionPolicy = effectiveCollisionPolicy
         }
         warnIfAugmentationOptedOut(model: model)
@@ -1610,12 +1556,10 @@ extension SpringBoneComputeSystem {
             referenceState.fixed60TimeAccumulator += deltaTime
             let rawSteps = Int((referenceState.fixed60TimeAccumulator + 1e-9) / fixedDt)
             let steps = min(max(0, rawSteps), Self.maxFixed60SubstepsPerFrame)
-            if steps > 0 {
-                referenceState.fixed60TimeAccumulator = max(0, referenceState.fixed60TimeAccumulator - Double(steps) * fixedDt)
-                if referenceState.fixed60TimeAccumulator >= fixedDt {
-                    referenceState.fixed60TimeAccumulator = min(referenceState.fixed60TimeAccumulator, fixedDt)
-                }
-            }
+            // Drop the oldest whole ticks on a stall, retaining the fractional tick phase.
+            referenceState.fixed60TimeAccumulator = max(
+                0, referenceState.fixed60TimeAccumulator - Double(rawSteps) * fixedDt
+            )
             substepCount = steps
             stepDeltaTime = Float(fixedDt)
         } else {
@@ -1623,8 +1567,12 @@ extension SpringBoneComputeSystem {
             stepDeltaTime = Float(deltaTime)
         }
 
-        lastExecutedSubstepCount = substepCount
         guard substepCount > 0 else {
+            // Keep the last *tick* collider positions for the next relative sweep.
+            referenceState.prevFixed60ChainTransforms = sampleReferenceChainTransforms(priorRootPositions: nil)
+            referenceState.prevFixed60AuthoredColliders = sampleLiveAuthoredReferenceColliders()
+            referenceState.prevFixed60Synthetics = effectiveCollisionPolicy == .enhanced
+                ? sampleLiveSyntheticReferenceColliders() : []
             return
         }
 
@@ -1664,29 +1612,7 @@ extension SpringBoneComputeSystem {
         let traceTailsOffset = frameSlot * referenceState.traceTailsStride
 
         // Sample current-frame live transforms once for all substeps.
-        var currChainTransforms: [SpringBoneReferenceState.Fixed60ChainTransform] = []
-        currChainTransforms.reserveCapacity(referenceState.chainMeta.count)
-        for meta in referenceState.chainMeta {
-            let rootParentWorld = meta.rootNode?.parent?.worldMatrix ?? matrix_identity_float4x4
-            let rootT = meta.rootNode?.translation ?? .zero
-            let rootS = meta.rootNode?.scale ?? SIMD3<Float>(repeating: 1)
-            var depPrefix = matrix_identity_float4x4
-            if !meta.parentDepIntermediates.isEmpty {
-                for node in meta.parentDepIntermediates {
-                    depPrefix = depPrefix * node.localMatrix
-                }
-            }
-            let hasCenter = meta.centerNode != nil
-            let centerToWorld = meta.centerNode?.worldMatrix ?? matrix_identity_float4x4
-            currChainTransforms.append(SpringBoneReferenceState.Fixed60ChainTransform(
-                rootParentWorld: rootParentWorld,
-                rootLiveTranslation: rootT,
-                rootLiveScale: rootS,
-                depPrefix: depPrefix,
-                centerToWorld: centerToWorld,
-                hasCenter: hasCenter
-            ))
-        }
+        let currChainTransforms = sampleReferenceChainTransforms(priorRootPositions: nil)
         let currAuthoredColliders = sampleLiveAuthoredReferenceColliders()
         let useEnhanced = effectiveCollisionPolicy == .enhanced
         let currSynthetics = useEnhanced ? sampleLiveSyntheticReferenceColliders() : []
@@ -1704,9 +1630,10 @@ extension SpringBoneComputeSystem {
             : currAuthoredColliders
         let hadPriorSynthetics = useEnhanced && !currSynthetics.isEmpty
             && referenceState.previousSyntheticColliders.count == currSynthetics.count
-        let prevSynthetics: [ReferenceSyntheticColliderGPU] = hadPriorSynthetics
-            ? referenceState.previousSyntheticColliders
-            : currSynthetics
+        let previousSample = isFixed60 ? referenceState.prevFixed60Synthetics : referenceState.previousSyntheticColliders
+        let prevSynthetics = previousSample.count == currSynthetics.count ? previousSample : currSynthetics
+        // The previous tick can predate the previous presentation frame.
+        var sweepStart = hadPriorSynthetics ? referenceState.previousSyntheticColliders : currSynthetics
 
         let activeCollisionAuxBuf = useEnhanced
             ? referenceState.collisionAuxBuffer
@@ -1776,8 +1703,9 @@ extension SpringBoneComputeSystem {
             let chainsOffset = inputSlot * referenceState.chainDescsStride
             let collidersOffset = inputSlot * referenceState.collidersStride
 
-            let alphaPrev = Float(substepIndex) / Float(substepCount)
-            let alphaCurr = Float(substepIndex + 1) / Float(substepCount)
+            let tickAge = referenceState.fixed60TimeAccumulator
+                + Double(substepCount - 1 - substepIndex) * Self.fixed60SubstepDuration
+            let alphaCurr: Float = isFixed60 ? Float(min(1, max(0, 1 - tickAge / deltaTime))) : 1
             let isLastSubstep = (substepIndex == substepCount - 1)
 
             // 1. Upload step params for this substep.
@@ -1792,7 +1720,7 @@ extension SpringBoneComputeSystem {
                 .advanced(by: paramsOffset)
                 .copyMemory(from: &stepParams, byteCount: MemoryLayout<ReferenceStepParamsGPU>.stride)
 
-            // 2. Upload per-chain transforms (interpolated when substepCount > 1).
+            // 2. Upload per-chain transforms at the solver tick.
             let chainPtr = chainDescsBuf.contents()
                 .advanced(by: chainsOffset)
                 .bindMemory(to: ReferenceChainDescGPU.self, capacity: referenceState.chainMeta.count)
@@ -1824,7 +1752,7 @@ extension SpringBoneComputeSystem {
                 )
             }
 
-            // 3. Upload authored colliders (interpolated when substepCount > 1).
+            // 3. Upload authored colliders at the solver tick.
             if !currAuthoredColliders.isEmpty {
                 let colPtr = collidersBuf.contents()
                     .advanced(by: collidersOffset)
@@ -1832,7 +1760,7 @@ extension SpringBoneComputeSystem {
                 for i in 0..<currAuthoredColliders.count {
                     let prevC = prevAuthoredColliders[i]
                     let currC = currAuthoredColliders[i]
-                    if substepCount == 1 {
+                    if alphaCurr == 1 {
                         colPtr[i] = currC
                     } else {
                         let p0 = simd_mix(prevC.p0, currC.p0, SIMD3<Float>(repeating: alphaCurr))
@@ -1858,19 +1786,17 @@ extension SpringBoneComputeSystem {
                 for i in 0..<synthCount {
                     let prevS = prevSynthetics[i]
                     let currS = currSynthetics[i]
-                    let p0 = substepCount == 1 ? currS.p0 : simd_mix(prevS.p0, currS.p0, SIMD3<Float>(repeating: alphaCurr))
-                    let p1 = substepCount == 1 ? currS.p1 : simd_mix(prevS.p1, currS.p1, SIMD3<Float>(repeating: alphaCurr))
-                    let pPrev0 = substepCount == 1 ? prevS.p0 : simd_mix(prevS.p0, currS.p0, SIMD3<Float>(repeating: alphaPrev))
-                    let pPrev1 = substepCount == 1 ? prevS.p1 : simd_mix(prevS.p1, currS.p1, SIMD3<Float>(repeating: alphaPrev))
-                    synthPtr[i] = ReferenceSyntheticColliderGPU(
-                        p0: p0,
-                        p1: p1,
-                        prevP0: pPrev0,
-                        prevP1: pPrev1,
-                        radius: currS.radius,
-                        shapeType: currS.shapeType,
-                        responseScale: currS.responseScale
-                    )
+                    var sample = currS
+                    if alphaCurr < 1 {
+                        let weight = SIMD3<Float>(repeating: alphaCurr)
+                        sample.p0 = simd_mix(prevS.p0, currS.p0, weight)
+                        sample.p1 = simd_mix(prevS.p1, currS.p1, weight)
+                        sample.radius = prevS.radius + (currS.radius - prevS.radius) * alphaCurr
+                    }
+                    sample.prevP0 = sweepStart[i].p0
+                    sample.prevP1 = sweepStart[i].p1
+                    synthPtr[i] = sample
+                    sweepStart[i] = sample
                 }
             }
 
@@ -1920,7 +1846,7 @@ extension SpringBoneComputeSystem {
         }
 
         if useEnhanced && synthCount > 0 {
-            referenceState.previousSyntheticColliders = currSynthetics
+            referenceState.previousSyntheticColliders = sweepStart
         }
         if isFixed60 {
             referenceState.prevFixed60ChainTransforms = currChainTransforms
@@ -1935,6 +1861,8 @@ extension SpringBoneComputeSystem {
             }
         }
 
+        lastExecutedSubstepCount = substepCount
+
         // 5. Register readback completion handler reading from THIS frame's dedicated slots.
         simulationFrameCounter &+= 1
         let frameID = simulationFrameCounter
@@ -1942,6 +1870,11 @@ extension SpringBoneComputeSystem {
         let capturedOutTailSnapshot = outTailSnapshotBuf
         let capturedNumBones = buffers.numBones
         let capturedTraceEnabled = captureReferenceTrace
+        let geometry = solverGeometry
+        let mode = integrationMode
+        let ranks = referenceState.layoutChainTopologicalRank
+        let finalInputOffset = (baseInputSlot + substepCount - 1) * referenceState.chainDescsStride
+        let trace = traceForCompletedStep(substeps: substepCount)
         let capturedTraceHeaders = traceHeadersBuf
         let capturedTraceTails = traceTailsBuf
         let capturedSegmentMeta = referenceState.segmentMeta
@@ -1965,7 +1898,23 @@ extension SpringBoneComputeSystem {
                 }
                 return
             }
+            // Use the exact final-tick inputs, including the GPU-solved
+            // parent for chains that depend on an earlier dispatch level.
+            let chains = chainDescsBuf.contents().advanced(by: finalInputOffset)
+                .bindMemory(to: ReferenceChainDescGPU.self, capacity: ranks.count)
+            let worlds = jointWorldMatricesBuf.contents().advanced(by: jointWorldMatricesOffset)
+                .bindMemory(to: float4x4.self, capacity: capturedNumBones)
+            let roots = ranks.map { rank in
+                let chain = chains[rank]
+                let parent = chain.parentDepBoneIndex == .max
+                    ? chain.rootParentWorld
+                    : worlds[Int(chain.parentDepBoneIndex)] * chain.parentDepRelativePrefix
+                return SpringBoneSolverRoot(parent: parent, translation: chain.rootLiveTranslation,
+                                            scale: chain.rootLiveScale)
+            }
             self.captureReferenceCompletedState(
+                frame: SpringBoneSolverFrame(geometry: geometry, mode: mode, roots: roots),
+                trace: trace,
                 outRotations: capturedOutRotations,
                 outRotationsOffset: outRotationsOffset,
                 outTailSnapshot: capturedOutTailSnapshot,
@@ -1991,6 +1940,8 @@ extension SpringBoneComputeSystem {
     }
 
     private func captureReferenceCompletedState(
+        frame: SpringBoneSolverFrame,
+        trace: SpringBoneTraceFrame?,
         outRotations: MTLBuffer?,
         outRotationsOffset: Int,
         outTailSnapshot: MTLBuffer?,
@@ -2085,6 +2036,7 @@ extension SpringBoneComputeSystem {
         }
 
         latestCompletedFrame = frameID
+        publishSolverFrameLocked(frame, trace: trace)
         snapshotLock.unlock()
     }
 
@@ -2302,6 +2254,8 @@ extension SpringBoneComputeSystem {
             }
 
             writeReferenceBonesToNodes(model: model)
+        } else {
+            seedSolverSnapshot(model: model)
         }
         referenceState.fixed60TimeAccumulator = 0
         captureFixed60BaselineTransforms(priorRootPositions: nil)

@@ -68,10 +68,9 @@ kernel void springBoneDistance(
 kernel void springBoneEnforceTravelLimit(
     device float3* bonePosCurr [[buffer(1)]],
     constant float* restLengths [[buffer(4)]],
-    constant float3* bindDirections [[buffer(11)]],
     constant uint* chainSleep [[buffer(17)]],
     constant TravelLimitChainDesc* chains [[buffer(21)]],
-    constant float* effectiveLimits [[buffer(22)]],
+    constant float4* restAxesAndLimits [[buffer(22)]],
     constant uint& numChains [[buffer(23)]],
     uint chainIdx [[thread_position_in_grid]]
 ) {
@@ -83,12 +82,16 @@ kernel void springBoneEnforceTravelLimit(
 
     bool chainHasLimit = false;
     for (uint j = 1u; j < chain.boneCount; ++j) {
-        if (effectiveLimits[chain.boneStart + j] > 1e-4f) {
+        if (restAxesAndLimits[chain.boneStart + j].w > 1e-4f) {
             chainHasLimit = true;
             break;
         }
     }
     if (!chainHasLimit) return;
+
+    // Axes are in the unbent chain's root-parent frame. Accumulate each
+    // solved swing so a downstream cone follows its newly rotated parent.
+    float4 orientation = chain.rootParentRotation;
 
     for (uint j = 1u; j < chain.boneCount; ++j) {
         uint idx = chain.boneStart + j;
@@ -97,15 +100,16 @@ kernel void springBoneEnforceTravelLimit(
         if (restLength <= 1e-6f) continue;
 
         float3 parentPos = bonePosCurr[parentIdx];
-        float3 bindDir = bindDirections[parentIdx];
-        float bindLen = length(bindDir);
-        float3 safeBindDir = (bindLen > 1e-6f) ? (bindDir / bindLen) : float3(0.0f, -1.0f, 0.0f);
+        float4 segment = restAxesAndLimits[idx];
+        float3 axis = segment.xyz;
+        float3 t = 2.0f * cross(orientation.xyz, axis);
+        float3 safeBindDir = normalize(axis + orientation.w * t + cross(orientation.xyz, t));
 
         float3 toBone = bonePosCurr[idx] - parentPos;
         float toLen = length(toBone);
         float3 dir = (toLen > 1e-6f) ? (toBone / toLen) : safeBindDir;
 
-        float limit = effectiveLimits[idx];
+        float limit = segment.w;
         if (limit > 1e-4f) {
             float cosTheta = clamp(dot(dir, safeBindDir), -1.0f, 1.0f);
             float cosLimit = cos(limit);
@@ -122,5 +126,7 @@ kernel void springBoneEnforceTravelLimit(
         }
 
         bonePosCurr[idx] = parentPos + dir * restLength;
+        float4 swing = springQuatFromTo(safeBindDir, dir);
+        orientation = normalize(springQuatMul(swing, orientation));
     }
 }

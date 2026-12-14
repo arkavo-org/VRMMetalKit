@@ -20,32 +20,6 @@ constant uint kRefChainSyntheticEnabled = 1u << 0;
 constant uint kRefChainHasRingNeighbors = 1u << 1;
 constant uint kRefAuxSegmentContact = 1u << 1;
 
-static inline float4 refQuatMul(float4 a, float4 b) {
-    return float4(
-        a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
-        a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
-        a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
-        a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z
-    );
-}
-
-static inline float4 refQuatFromTo(float3 vFrom, float3 vTo) {
-    float r = dot(vFrom, vTo) + 1.0f;
-    float4 q;
-    if (r < 1e-6f) {
-        if (abs(vFrom.x) > abs(vFrom.z)) {
-            q = float4(-vFrom.y, vFrom.x, 0.0f, 0.0f);
-        } else {
-            q = float4(0.0f, -vFrom.z, vFrom.y, 0.0f);
-        }
-    } else {
-        float3 c = cross(vFrom, vTo);
-        q = float4(c.x, c.y, c.z, r);
-    }
-    float len = length(q);
-    return (len > 1e-7f) ? (q / len) : float4(0.0f, 0.0f, 0.0f, 1.0f);
-}
-
 static inline float4x4 refComposeTRS(float3 t, float4 q, float3 s) {
     float x = q.x;
     float y = q.y;
@@ -102,6 +76,15 @@ static inline float4x4 refInverseAffine(float4x4 m) {
     );
 }
 
+// The projection sphere changes with live root scale and the solved parent.
+static inline float refTravelAngle(float angle, float displacement, float radius) {
+    if (displacement > 0.0f && radius > 1e-6f && displacement < 2.0f * radius) {
+        float linearAngle = max(1.01e-4f, 2.0f * asin(displacement / (2.0f * radius)));
+        return angle > 1e-4f ? min(angle, linearAngle) : linearAngle;
+    }
+    return angle;
+}
+
 static inline float3 refProjectTail(float3 tail,
                                     float3 headPos,
                                     float boneLength,
@@ -120,6 +103,8 @@ static inline float3 refProjectTail(float3 tail,
             if (perpLen > 1e-6f) {
                 float sinLimit = sqrt(max(0.0f, 1.0f - cosLimit * cosLimit));
                 dir = worldAxis * cosLimit + (perp / perpLen) * sinLimit;
+            } else {
+                dir = worldAxis;
             }
         }
     }
@@ -847,6 +832,7 @@ kernel void springBoneReferenceStep(
 
         float3 restChildWorldPos = (worldSpaceInitialMatrix * float4(joint.initialLocalChildPos, 1.0f)).xyz;
         float boneLength = length(restChildWorldPos - headWorldPos);
+        joint.angleLimit = refTravelAngle(joint.angleLimit, joint.maxDisplacement, boneLength);
 
         float3 rawAxis = (worldSpaceInitialMatrix * float4(joint.boneAxis, 0.0f)).xyz;
         float rawAxisLen = length(rawAxis);
@@ -1044,8 +1030,8 @@ kernel void springBoneReferenceStep(
         float localLen = length(localNextTail);
         float4 newRot = joint.initialLocalRotation;
         if (localLen > 1e-7f) {
-            float4 swing = refQuatFromTo(joint.boneAxis, localNextTail / localLen);
-            newRot = normalize(refQuatMul(joint.initialLocalRotation, swing));
+            float4 swing = springQuatFromTo(joint.boneAxis, localNextTail / localLen);
+            newRot = normalize(springQuatMul(joint.initialLocalRotation, swing));
         }
         outRotations[headIdx] = newRot;
 
@@ -1127,6 +1113,7 @@ kernel void springBoneReferenceRingChords(
 
         float3 restChildWorldPos = (worldSpaceInitialMatrix * float4(joint.initialLocalChildPos, 1.0f)).xyz;
         float boneLength = length(restChildWorldPos - headWorldPos);
+        joint.angleLimit = refTravelAngle(joint.angleLimit, joint.maxDisplacement, boneLength);
 
         float3 rawAxis = (worldSpaceInitialMatrix * float4(joint.boneAxis, 0.0f)).xyz;
         float rawAxisLen = length(rawAxis);
@@ -1213,8 +1200,8 @@ kernel void springBoneReferenceRingChords(
         float localLen = length(localNextTail);
         float4 newRot = joint.initialLocalRotation;
         if (localLen > 1e-7f) {
-            float4 swing = refQuatFromTo(joint.boneAxis, localNextTail / localLen);
-            newRot = normalize(refQuatMul(joint.initialLocalRotation, swing));
+            float4 swing = springQuatFromTo(joint.boneAxis, localNextTail / localLen);
+            newRot = normalize(springQuatMul(joint.initialLocalRotation, swing));
         }
         outRotations[headIdx] = newRot;
 
