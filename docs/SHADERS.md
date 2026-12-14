@@ -14,10 +14,7 @@ The following Metal shaders are included in VRMMetalKit:
 |------------|---------|------|
 | `MorphTargetCompute.metal` | Blend shape morphing (8+ targets) | Compute |
 | `MorphAccumulate.metal` | Morph target accumulation | Compute |
-| `SpringBonePredict.metal` | XPBD physics prediction step | Compute |
-| `SpringBoneDistance.metal` | Physics distance constraints | Compute |
-| `SpringBoneCollision.metal` | Sphere/capsule colliders | Compute |
-| `SpringBoneKinematic.metal` | Kinematic bone updates | Compute |
+| `SpringBoneReference.metal` | VRM integration, ordered contacts and skirt chords | Compute |
 | `DebugShaders.metal` | Wireframe and debug visualization | Vertex/Fragment |
 
 All shader source files are located in `Sources/VRMMetalKit/Shaders/`.

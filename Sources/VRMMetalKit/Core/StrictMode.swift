@@ -187,7 +187,7 @@ public struct RendererConfig: Sendable {
     /// Enabling this flag also switches the spring-bone integrator to a
     /// fixed 60Hz timestep when `VRMRenderer.simulationDeltaTime` is unset.
     /// Wall-clock pacing would otherwise feed a varying deltaTime into the
-    /// XPBD substep accumulator, producing different substep counts and
+    /// fixed-step accumulator, producing different substep counts and
     /// divergent joint positions across repeated runs of the same input
     /// (issue #283). Set `simulationDeltaTime` explicitly to override the
     /// 60Hz default.
@@ -590,24 +590,15 @@ public struct ResourceIndices: Sendable {
     public static let springBonePosPrev = 0
     /// Spring-bone compute: current-frame bone positions (read/write).
     public static let springBonePosCurr = 1
-    /// Spring-bone compute: per-bone parameters (stiffness, drag, etc.).
-    public static let springBoneParams = 2
-    /// Spring-bone compute: global simulation parameters (gravity, wind, etc.).
-    public static let springBoneGlobalParams = 3
-    /// Spring-bone compute: rest-length constraints between bones.
-    public static let springBoneRestLengths = 4
-    /// Spring-bone compute: sphere colliders array.
-    public static let springBoneSphereColliders = 5
-    /// Spring-bone compute: capsule colliders array.
-    public static let springBoneCapsuleColliders = 6
-    /// Spring-bone compute: plane colliders array.
-    public static let springBonePlaneColliders = 7
-    /// Spring-bone compute: animated root positions (kinematic kernel).
-    public static let springBoneAnimatedRootPositions = 8
-    /// Spring-bone compute: root-bone indices (kinematic kernel).
-    public static let springBoneRootIndices = 9
-    /// Spring-bone compute: number of root bones (kinematic kernel).
-    public static let springBoneNumRootBones = 10
+    /// Center-space Verlet history.
+    public static let springBonePreviousTail = 2
+    public static let springBoneCurrentTail = 3
+    public static let springBoneRotations = 4
+    public static let springBoneStepParams = 5
+    public static let springBoneChains = 6
+    public static let springBoneJoints = 7
+    public static let springBoneColliderIndices = 8
+    public static let springBoneColliders = 9
 }
 
 // MARK: - Strict Mode Validator

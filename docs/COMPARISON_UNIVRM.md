@@ -186,39 +186,10 @@ public enum VRMExpressionPreset: String, CaseIterable, Sendable {
 // Location: VRMMetalKit/Sources/VRMMetalKit/
 - SpringBoneComputeSystem.swift
 - SpringBoneBuffers.swift
-- Shaders: SpringBonePredict.metal, SpringBoneDistance.metal, etc.
+- Shaders/SpringBoneReference.metal
 ```
 
-**Features:**
-- ✅ GPU-accelerated physics (Metal compute shaders)
-- ✅ XPBD (Extended Position-Based Dynamics)
-- ✅ Fixed 120Hz substep simulation
-- ✅ Sphere and capsule colliders
-- ✅ Configurable gravity, wind, drag, stiffness
-
-**Comparison:**
-
-| Feature | UniVRM | VRMMetalKit | Status |
-|---------|--------|-------------|--------|
-| **Physics Algorithm** | Verlet Integration | XPBD | ⚠️ Different |
-| **Execution** | CPU (Jobs/Burst) | GPU (Metal Compute) | ⚠️ Different |
-| **Substeps** | Variable | Fixed 120Hz | ⚠️ Different |
-| **Collider Types** | Sphere, Capsule | Sphere, Capsule | ✅ Match |
-| **Per-Joint Params** | ✅ | ✅ | ✅ Match |
-| **Angle Limits** | ✅ (pitch, yaw) | ⚠️ Not visible | ⚠️ Check |
-| **Wind Simulation** | ❌ | ✅ | ➕ Extra |
-
-**Analysis:**
-- ⚠️ **Different physics algorithms**: UniVRM uses Verlet integration, VRMMetalKit uses XPBD
-- ✅ Both are valid approaches for spring bone simulation
-- ✅ VRMMetalKit's GPU approach is more performant for many bones
-- ⚠️ Need to verify angle limit support in VRMMetalKit
-- ➕ VRMMetalKit adds wind simulation (not in VRM spec but useful)
-
-**Recommendation:**
-- ✅ VRMMetalKit implementation is correct and performant
-- ⚠️ Verify angle limit implementation matches UniVRM behavior
-- ✅ Document that XPBD is used instead of Verlet (both are valid)
+Both implementations use Verlet integration. VRMMetalKit executes chains on Metal. For reference comparisons select raw frame delta and authored-only contacts. Production playback uses a 60 Hz accumulator and adds generated body protection, optional external props and neighboring avatars. See the [SpringBone guide](SpringBonePhysicsGuide.md).
 
 ### 2.4 First-Person View Settings
 
@@ -568,7 +539,7 @@ case .missingRequiredBone(let bone, let available):
 | **Humanoid Bones** | ✅ 55/55 | ✅ 55/55 | ✅ Both correct |
 | **Expressions** | ✅ 19/19 | ✅ 19/19 | ✅ Both correct |
 | **MToon Shader** | ✅ Full | ✅ Full | ✅ Both correct |
-| **SpringBone** | ✅ Spec-compliant | ✅ Spec-compliant (XPBD variant) | ✅ Both correct |
+| **SpringBone** | ✅ Spec-compliant | ✅ Spec-compliant | ✅ Both correct |
 | **First-Person** | ✅ Full | ✅ Core features | ✅ Both correct |
 | **VRMA Animation** | ✅ Full | ✅ Full | ✅ Both correct |
 
@@ -596,7 +567,7 @@ _(none currently — see §7.2 for nice-to-have improvements)_
 2. **Verify SpringBone Angle Limits**
    - Check if angle limits (pitch, yaw) are implemented
    - Compare behavior with UniVRM
-   - Document if XPBD handles this differently
+   - Compare raw and fixed playback
 
 3. **Add Runtime Export**
    - Implement VRM export functionality

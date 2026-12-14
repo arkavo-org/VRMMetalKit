@@ -408,11 +408,10 @@ final class SpringBoneSpecComplianceTests: XCTestCase {
         model.springBoneBuffers = buffers
         model.springBoneGlobalParams = SpringBoneGlobalParams(
             gravity: SIMD3<Float>(0, -9.8, 0),
-            dtSub: Float(1.0 / 120.0),
             windAmplitude: 0, windFrequency: 0, windPhase: 0,
             windDirection: SIMD3<Float>(1, 0, 0),
-            substeps: 1, numBones: 2, numSpheres: 0, numCapsules: 0,
-            numPlanes: 0, settlingFrames: 0
+            numBones: 2, numSpheres: 0, numCapsules: 0,
+            numPlanes: 0
         )
 
         let system = try SpringBoneComputeSystem(device: device)
@@ -559,9 +558,9 @@ final class SpringBoneSpecComplianceTests: XCTestCase {
 // MARK: - Test-only SpringBoneComputeSystem accessor
 
 extension SpringBoneComputeSystem {
-    /// Returns true if the system has a CenterSpringRecord whose centerNodeIndex matches.
+    /// Returns true if the system uses this node as a simulation center.
     /// Exposed only for unit testing center-space metadata (C1).
     func hasCenterRecord(forNodeIndex index: Int) -> Bool {
-        centerSpringRecords.contains { $0.centerNodeIndex == index }
+        referenceState.chainMeta.contains { $0.centerNode?.index == index }
     }
 }

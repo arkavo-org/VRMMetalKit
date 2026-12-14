@@ -20,72 +20,11 @@
 #include <metal_stdlib>
 using namespace metal;
 
-// Canonical 96-byte global parameter payload matching Swift `SpringBoneGlobalParams`.
-struct SpringBoneParams {
-    float3 gravity;          // offset 0, size 12, padded to 16
-    float dtSub;             // offset 16
-    float windAmplitude;     // offset 20
-    float windFrequency;     // offset 24
-    float windPhase;         // offset 28
-    float3 windDirection;    // offset 32, size 12, padded to 16
-    uint substeps;           // offset 48
-    uint numBones;           // offset 52
-    uint numSpheres;         // offset 56
-    uint numCapsules;        // offset 60
-    uint numPlanes;          // offset 64
-    uint settlingFrames;     // offset 68
-    float dragMultiplier;    // offset 72
-    uint _padding1;          // offset 76
-    float3 externalVelocity; // offset 80, size 12, padded to 96
-};
-
-struct BoneParams {
-    float stiffness;
-    float drag;
-    float radius;
-    uint parentIndex;
-    float gravityPower;
-    uint colliderGroupMask;
-    float3 gravityDir;
-    float angleLimit;
-};
-
-struct SphereCollider {
-    float3 center;
-    float radius;
-    uint groupMask;
-    uint inside;
-    float responseScale;
-};
-
-struct CapsuleCollider {
-    float3 p0;
-    float3 p1;
-    float radius;
-    uint groupMask;
-    uint inside;
-    float responseScale;
-};
-
-struct PlaneCollider {
-    float3 point;
-    float3 normal;
-    uint groupMask;
-};
-
 struct SpringBoneCollisionAux {
     uint ringLeft;
     uint ringRight;
     float syntheticRadius;
     uint flags;
-};
-
-struct CenterDeltaRecord {
-    uint boneStart;
-    uint boneCount;
-    uint _pad0;
-    uint _pad1;
-    float4x4 delta;
 };
 
 static inline float4 springQuatMul(float4 a, float4 b) {
@@ -114,14 +53,8 @@ static inline float4 springQuatFromTo(float3 vFrom, float3 vTo) {
     return (len > 1e-7f) ? (q / len) : float4(0.0f, 0.0f, 0.0f, 1.0f);
 }
 
-struct TravelLimitChainDesc {
-    float4 rootParentRotation;
-    uint boneStart;
-    uint boneCount;
-};
-
 // VRMC_springBone 1.0 reference integration payload types.
-// Layouts must match the Swift *GPU mirrors in SpringBoneComputeSystem.swift.
+// Layouts must match the Swift *GPU mirrors in SpringBoneReferenceSupport.swift.
 struct ReferenceStepParams {
     float3 externalForce;    // offset 0 (padded to 16)
     float deltaTime;         // offset 16
@@ -142,7 +75,7 @@ struct ReferenceChainDesc {
     uint parentDepBoneIndex;          // offset 48 (0xFFFFFFFF = independent)
     uint enhancedFlags;               // offset 52: bit 0 = syntheticEnabled, bit 1 = hasRingNeighbors
     uint asleep;                      // offset 56
-    uint _pad2;                       // offset 60
+    uint hasDependents;               // offset 60
     float4x4 rootParentWorld;         // offset 64 (64 bytes -> 128)
     float4x4 parentDepRelativePrefix; // offset 128 (64 bytes -> 192)
     float4x4 centerToWorld;           // offset 192 (64 bytes -> 256)

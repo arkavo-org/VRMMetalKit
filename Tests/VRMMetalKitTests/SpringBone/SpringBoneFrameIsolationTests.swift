@@ -29,6 +29,10 @@ final class SpringBoneFrameIsolationTests: XCTestCase {
         let serial = try simulate(device: device, queued: false, teleport: false)
         let queued = try simulate(device: device, queued: true, teleport: false)
         assertEqual(serial, queued)
+        for (frame, positions) in serial.enumerated() {
+            let root = try XCTUnwrap(positions.first)
+            XCTAssertEqual(root.x, Float(frame + 1) * 0.01, accuracy: 0.000001)
+        }
     }
 
     func testQueuedTeleportDoesNotModifyEarlierFrames() throws {
@@ -36,6 +40,7 @@ final class SpringBoneFrameIsolationTests: XCTestCase {
         let serial = try simulate(device: device, queued: false, teleport: true)
         let queued = try simulate(device: device, queued: true, teleport: true)
         assertEqual(serial, queued)
+        XCTAssertEqual(try XCTUnwrap(queued.last?.first).x, 3, accuracy: 1e-6)
     }
 
     func testReadbackFromBeforeAQueuedResetIsDiscarded() throws {
@@ -75,6 +80,7 @@ final class SpringBoneFrameIsolationTests: XCTestCase {
         let teleport = try encodeFrame(2, rootX: 3)
         for cb in before { cb.commit() }
         wait(for: [preResetReadbacks], timeout: 5)
+        XCTAssertTrue(system.latestSolverSnapshot().isEmpty)
         XCTAssertTrue(system.testLatestPositionsSnapshot.isEmpty,
                       "Readbacks encoded before a queued reset must not become the latest snapshot")
 
@@ -84,7 +90,7 @@ final class SpringBoneFrameIsolationTests: XCTestCase {
         let after = try encodeFrame(3, rootX: 3)
         after.commit()
         wait(for: [postResetReadback], timeout: 5)
-        let snapshot = system.testLatestPositionsSnapshot
+        let snapshot = system.latestSolverSnapshot().flatMap(\.worldPositions)
         XCTAssertEqual(snapshot.count, 5)
         XCTAssertEqual(snapshot.first?.x ?? 0, 3, accuracy: 0.01,
                        "The post-reset frame's readback must be kept")
@@ -110,7 +116,6 @@ final class SpringBoneFrameIsolationTests: XCTestCase {
         let system = try SpringBoneComputeSystem(device: device)
         try system.populateSpringBoneData(model: model)
         let queue = try XCTUnwrap(device.makeCommandQueue())
-        let source = try XCTUnwrap(model.springBoneBuffers?.bonePosCurr)
         var frames: [(MTLCommandBuffer, MTLBuffer)] = []
         for frame in 0..<3 {
             model.nodes[0].translation.x = teleport && frame == 2 ? 3 : Float(frame + 1) * 0.01
@@ -123,6 +128,7 @@ final class SpringBoneFrameIsolationTests: XCTestCase {
             system.updateSharingEncoder(model: model, deltaTime: 1.0 / 60, commandBuffer: cb,
                                         sharedEncoder: &encoder, frameBufferSlot: frame)
             encoder?.endEncoding()
+            let source = try XCTUnwrap(model.springBoneBuffers?.bonePosCurr)
             let output = try XCTUnwrap(device.makeBuffer(length: source.length, options: .storageModeShared))
             let blit = try XCTUnwrap(cb.makeBlitCommandEncoder())
             blit.copy(from: source, sourceOffset: 0, to: output, destinationOffset: 0, size: source.length)
@@ -178,19 +184,8 @@ final class SpringBoneFrameIsolationTests: XCTestCase {
         springBone.springs = [spring]
         model.springBone = springBone
         model.device = device
-
-        let buffers = SpringBoneBuffers(device: device)
-        buffers.allocateBuffers(numBones: boneCount, numSpheres: 0, numCapsules: 0, numPlanes: 0)
-        model.springBoneBuffers = buffers
-
-        model.springBoneGlobalParams = SpringBoneGlobalParams(
-            gravity: SIMD3<Float>(0, -9.8, 0),
-            dtSub: Float(1.0 / 120.0),
-            windAmplitude: 0, windFrequency: 0, windPhase: 0,
-            windDirection: SIMD3<Float>(1, 0, 0),
-            substeps: 2,
-            numBones: UInt32(boneCount),
-            numSpheres: 0, numCapsules: 0, numPlanes: 0)
+        try model.initializeSpringBoneGPUSystem(device: device, augmentColliders: false)
+        model.springBoneGlobalParams?.gravity = SIMD3<Float>(0, -9.8, 0)
 
         return model
     }

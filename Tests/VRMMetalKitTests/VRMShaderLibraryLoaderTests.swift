@@ -42,8 +42,8 @@ final class VRMShaderLibraryLoaderTests: XCTestCase {
         }
         let library = try VRMShaderLibraryLoader.loadBundledLibrary(device: device)
         XCTAssertFalse(library.functionNames.isEmpty, "Loaded library should expose at least one function")
-        XCTAssertTrue(library.functionNames.contains("springBoneKinematic"),
-                      "Bundled library should contain springBoneKinematic compute kernel")
+        XCTAssertTrue(library.functionNames.contains("springBoneReferenceStep"),
+                      "Bundled library should contain springBoneReferenceStep compute kernel")
         XCTAssertTrue(library.functionNames.contains("morph_accumulate_positions"),
                       "Bundled library should contain morph_accumulate_positions compute kernel")
     }

@@ -21,7 +21,7 @@ import simd
 /// `drawOffscreenHeadless`, which derives `deltaTime` from
 /// `CACurrentMediaTime()` whenever `simulationDeltaTime` is nil
 /// (VRMRenderer.swift:1385-1389). Wall-clock pacing between frames varies
-/// run-to-run, the XPBD substep accumulator picks up a different number of
+/// run-to-run, the fixed-step accumulator picks up a different number of
 /// substeps each frame, and the simulation diverges across repeated runs of
 /// the same input — the race the adapter reproducer hits.
 ///

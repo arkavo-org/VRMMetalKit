@@ -100,7 +100,7 @@ Add `--json` for machine-readable output (agent-friendly). Sessions persist betw
   *   **VRMA Retargeting:** Automatically maps animation rest pose to model rest pose (T-pose).
   *   **Morph Compute:** Morph accumulation always runs on a GPU compute kernel, capped at 8 active targets per primitive dispatch; surplus lowest-weight targets are dropped. There is no CPU morph path.
 *   **Physics (`SpringBone*`):**
-  *   XPBD simulation running at fixed 120Hz substeps in Compute Shaders.
+  *   One VRM 1.0 integrator in Metal. Production uses fixed 60 Hz ticks with enhanced contacts. Raw playback uses frame delta with authored contacts.
 *   **ARKit Integration:**
   *   **Face:** `ARKitFaceDriver` maps 52 ARKit shapes → 18 VRM expressions.
   *   **Body:** `ARKitBodyDriver` retargets ARKit skeletons to VRM humanoid bones via per-frame parent-relative local rotation, A-pose-to-T-pose offsets, and left-side mirroring through `ARKitCoordinateConverter`.
@@ -136,8 +136,8 @@ Errors must implement `LocalizedError`. Messages should be LLM-friendly:
 
 ### 4. SpringBone Continuous Collision (CCD) Scoping
 Continuous (swept) collision belongs **only on the synthetic augmented-collider group** (issue #309's reserved group), never on authored colliders. Authored colliders are where stiff cloth chains are measured, and there *deflection* — not tunneling — is the dominant failure mode: clamping a fast joint to a collider surface deflects the chain into adjacent geometry (the sleeve→arm re-entry regression). The synthetic group exists precisely to stop tunneling, so swept response is wanted there and nowhere else.
-*   **Mechanism:** the synthetic group index is threaded to the collision kernels (`buffer(15)`, sentinel `0xFFFFFFFF` = none); the swept branch is gated on `collider.groupIndex == sweptGroupIndex`. Endpoint-inside (resting/sliding) push-out stays discrete on **every** collider, preserving the calibrated equilibrium.
-*   **Location:** `SpringBoneCollision.metal` (swept branch), `SpringBoneComputeSystem.swift` (`sweptColliderGroupIndex`).
+*   **Mechanism** — The enhanced collider array begins with the wearer’s generated colliders. Only indices below `numSyntheticColliders` participate in sweeps. Authored, neighbor and prop contacts use discrete response.
+*   **Location** — `SpringBoneReference.metal` and `SpringBoneReferenceSupport.swift`.
 *   This is a structural invariant — apply it to any future shape (capsule/plane) CCD without re-litigating depth-gating on authored colliders.
 
 ## Licensing

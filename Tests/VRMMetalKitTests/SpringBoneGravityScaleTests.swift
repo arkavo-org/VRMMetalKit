@@ -6,13 +6,7 @@ import Metal
 import simd
 @testable import VRMMetalKit
 
-/// Verifies that spring-bone gravity is applied at the VRM spec scale (#324):
-/// `external = gravityDir · gravityPower · dt`, with `gravityPower` the strength
-/// directly — matching UniVRM (both 0.x and 1.0 paths), three-vrm, and godot-vrm.
-///
-/// The pre-#324 implementation multiplied `gravityPower` by
-/// `length(globalParams.gravity)` (= 9.8, Earth gravity) plus an up-to-5×
-/// settling boost, over-driving gravity ~9.8× relative to every other renderer.
+/// Per-joint gravityPower is applied once per tick in addition to world gravity.
 final class SpringBoneGravityScaleTests: XCTestCase {
 
     var device: MTLDevice!
@@ -29,11 +23,8 @@ final class SpringBoneGravityScaleTests: XCTestCase {
         self.commandQueue = queue
     }
 
-    /// Build a vertical chain (hanging −Y) with sideways gravity so the first
-    /// physics step bends the chain measurably. Long bones (1 m) keep the tiny
-    /// first-step move well inside the rest length, so the distance constraint
-    /// is a negligible correction and the measured sideways displacement is the
-    /// clean gravity signal.
+    /// Sideways gravity separates the joint's contribution from the downward
+    /// force supplied by the host. The first link has an exact projected solution.
     private func buildSidewaysGravityChain(
         boneCount: Int,
         gravityPower: Float
@@ -66,13 +57,6 @@ final class SpringBoneGravityScaleTests: XCTestCase {
         buffers.allocateBuffers(numBones: boneCount, numSpheres: 0, numCapsules: 0)
         model.springBoneBuffers = buffers
 
-        // settlingFrames = 0 → settling boost is inert, so the only scale under
-        // test is the gravity term itself. We deliberately ship the historical
-        // Earth-gravity vector [0,−9.8,0] (now an additive external force in the
-        // −Y channel): the *sideways* (X) response must come solely from
-        // per-joint gravityPower at spec scale, regardless of that vector. The
-        // pre-#324 code folded its 9.8 magnitude into the X response; the spec
-        // code must not. X is measured; the −Y external force does not touch it.
         model.springBoneGlobalParams = SpringBoneTestFixtures.defaultGlobalParams(
             numBones: boneCount,
             gravity: SIMD3<Float>(0, -9.8, 0)
@@ -80,61 +64,40 @@ final class SpringBoneGravityScaleTests: XCTestCase {
         return model
     }
 
-    /// Acceptance (#324): per-step sideways displacement matches
-    /// `gravityPower · dtSub` (spec scale), NOT 9.8× that.
-    func testFirstStepGravityMatchesSpecScale() throws {
-        let boneCount = 4
-        let gravityPower: Float = 0.5
-        let dtSub: Float = 1.0 / 120.0
-
-        let model = try buildSidewaysGravityChain(boneCount: boneCount, gravityPower: gravityPower)
+    private func firstStep(
+        mode: VRMSpringBoneIntegrationMode, dt: Double, gravityPower: Float
+    ) throws -> Float {
+        let model = try buildSidewaysGravityChain(boneCount: 4, gravityPower: gravityPower)
         let system = try SpringBoneComputeSystem(device: device)
+        system.integrationMode = mode
         try system.populateSpringBoneData(model: model)
+        let cb = try SpringBoneTestFixtures.runFrame(
+            system: system, model: model, commandQueue: commandQueue, deltaTime: dt)
+        XCTAssertNil(cb.error)
+        XCTAssertEqual(system.lastExecutedSubstepCount, 1)
 
-        let tip = boneCount - 1
-        let initialX = SpringBoneTestFixtures.readBonePosition(model: model, boneIndex: tip).x
-
-        // Exactly one 120 Hz substep.
-        try SpringBoneTestFixtures.runFrame(
-            system: system, model: model, commandQueue: commandQueue, deltaTime: 1.0 / 120.0)
-
-        let tipX = SpringBoneTestFixtures.readBonePosition(model: model, boneIndex: tip).x
-        let displacement = tipX - initialX
-
-        let expected = gravityPower * dtSub               // spec: 0.5/120 ≈ 0.004167 m
-        let nonSpec9p8 = 9.8 * gravityPower * dtSub        // pre-#324: ≈ 0.0408 m
-
-        // Within 25% of the spec value — comfortably excludes the 9.8× value.
-        XCTAssertEqual(
-            displacement, expected, accuracy: expected * 0.25,
-            "First-step sideways displacement \(displacement) m should match spec scale " +
-            "gravityPower·dtSub = \(expected) m (UniVRM/three-vrm/godot), not the Earth-gravity " +
-            "value \(nonSpec9p8) m.")
+        let link = SpringBoneTestFixtures.readBonePosition(model: model, boneIndex: 1)
+        let unprojected = SIMD3<Float>(gravityPower * Float(dt), -1 - 9.8 * Float(dt), 0)
+        XCTAssertEqual(link.x, simd_normalize(unprojected).x, accuracy: 1e-6)
+        return SpringBoneTestFixtures.readBonePosition(model: model, boneIndex: 3).x
     }
 
-    /// gravityPower must scale gravity linearly (doubling power doubles the
-    /// per-step displacement), with no Earth-gravity constant folded in.
-    func testGravityScalesLinearlyWithPower() throws {
-        let dtSub: Float = 1.0 / 120.0
-        let tip = 3
-
-        func firstStepDisplacement(gravityPower: Float) throws -> Float {
-            let model = try buildSidewaysGravityChain(boneCount: 4, gravityPower: gravityPower)
-            let system = try SpringBoneComputeSystem(device: device)
-            try system.populateSpringBoneData(model: model)
-            let initialX = SpringBoneTestFixtures.readBonePosition(model: model, boneIndex: tip).x
-            try SpringBoneTestFixtures.runFrame(
-                system: system, model: model, commandQueue: commandQueue, deltaTime: 1.0 / 120.0)
-            return SpringBoneTestFixtures.readBonePosition(model: model, boneIndex: tip).x - initialX
+    func testFirstStepGravityMatchesSpecScale() throws {
+        for mode: VRMSpringBoneIntegrationMode in [.vrm1Fixed60, .vrm1Reference] {
+            let dt = mode == .vrm1Fixed60 ? 1.0 / 60 : 1.0 / 120
+            let displacement = try firstStep(mode: mode, dt: dt, gravityPower: 0.5)
+            let expected = 0.5 * Float(dt)
+            XCTAssertEqual(displacement, expected, accuracy: expected * 0.25)
         }
+    }
 
-        let half = try firstStepDisplacement(gravityPower: 0.5)
-        let full = try firstStepDisplacement(gravityPower: 1.0)
-
-        XCTAssertEqual(full, 2 * half, accuracy: half * 0.1,
-            "Doubling gravityPower should double per-step displacement (\(half) → \(full)).")
-        XCTAssertEqual(full, 1.0 * dtSub, accuracy: 1.0 * dtSub * 0.25,
-            "gravityPower=1.0 should give dtSub (\(dtSub) m) of sideways move per substep, " +
-            "not 9.8× that.")
+    func testGravityScalesLinearlyWithPower() throws {
+        for mode: VRMSpringBoneIntegrationMode in [.vrm1Fixed60, .vrm1Reference] {
+            let dt = mode == .vrm1Fixed60 ? 1.0 / 60 : 1.0 / 120
+            let half = try firstStep(mode: mode, dt: dt, gravityPower: 0.5)
+            let full = try firstStep(mode: mode, dt: dt, gravityPower: 1)
+            XCTAssertEqual(full, 2 * half, accuracy: half * 0.1)
+            XCTAssertEqual(full, Float(dt), accuracy: Float(dt) * 0.25)
+        }
     }
 }

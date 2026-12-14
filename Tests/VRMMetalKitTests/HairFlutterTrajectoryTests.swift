@@ -6,8 +6,7 @@ import Metal
 import simd
 @testable import VRMMetalKit
 
-/// In-process trajectory-driven physics tests that catch Bug #6 (inertia
-/// compensation disabled in `SpringBonePredict.metal`) by measuring whether
+/// Detect unintended flutter by measuring whether
 /// post-settle hair amplitude **decays** or **grows** over time. Sustained
 /// or growing oscillation in the absence of input motion is the flutter
 /// signature.

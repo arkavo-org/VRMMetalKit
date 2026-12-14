@@ -47,7 +47,7 @@ See [000-template.md](000-template.md) for the full template.
 
 - [ADR-004: XPBD for SpringBone Physics](004-xpbd-springbone-physics.md)
   **Status:** Accepted
-  **Summary:** Use Extended Position-Based Dynamics (XPBD) for SpringBone physics simulation.
+  **Summary:** Superseded in 2.0 by [unified SpringBone playback](../MIGRATING_TO_2_0.md#springbone).
   **Key Decision:** Unconditional stability and GPU parallelism outweigh implementation complexity.
 
 ### Developer Experience
@@ -92,7 +92,7 @@ Before proposing a significant architectural change:
 Reference ADRs in code comments for non-obvious decisions:
 
 ```swift
-// Use XPBD for unconditional stability (see ADR-004)
+// See the 2.0 SpringBone migration guide.
 springBoneSystem.update(deltaTime: dt)
 ```
 

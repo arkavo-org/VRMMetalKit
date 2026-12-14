@@ -76,13 +76,7 @@ final class SpringBoneCapsuleTailTests: XCTestCase {
 
         if let device {
             model.device = device
-            let buffers = SpringBoneBuffers(device: device)
-            buffers.allocateBuffers(numBones: 3, numSpheres: 0, numCapsules: 1, numPlanes: 0)
-            model.springBoneBuffers = buffers
-            model.springBoneGlobalParams = SpringBoneGlobalParams(
-                gravity: .zero, dtSub: Float(1.0 / 120.0),
-                windAmplitude: 0, windFrequency: 0, windPhase: 0, windDirection: SIMD3<Float>(1, 0, 0),
-                substeps: 1, numBones: 3, numSpheres: 0, numCapsules: 1, numPlanes: 0)
+            try model.initializeSpringBoneGPUSystem(device: device, augmentColliders: false)
         }
         return model
     }
@@ -102,14 +96,19 @@ final class SpringBoneCapsuleTailTests: XCTestCase {
         assertClose(capsule.p1, expectedP1, "p1 = node world + R * tail")
     }
 
-    func testPopulateUploadsAbsoluteCapsuleTail() throws {
+    func testSolverUploadsAbsoluteCapsuleTail() throws {
         guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("No Metal device") }
         let model = try makeModel(device: device)
         let system = try SpringBoneComputeSystem(device: device)
         try system.populateSpringBoneData(model: model)
 
-        let buffer = try XCTUnwrap(model.springBoneBuffers?.capsuleColliders)
-        let uploaded = buffer.contents().bindMemory(to: CapsuleCollider.self, capacity: 1)[0]
+        system.update(model: model, deltaTime: 1.0 / 60)
+        system.waitForPendingFrame()
+        XCTAssertEqual(system.lastExecutedSubstepCount, 1)
+        let buffer = try XCTUnwrap(system.referenceState.collidersBuffer)
+        let uploaded = buffer.contents().load(as: ReferenceColliderGPU.self)
+        XCTAssertEqual(uploaded.shapeType, 2)
+        XCTAssertEqual(uploaded.radius, 0.05)
         assertClose(uploaded.p0, expectedP0, "uploaded p0")
         assertClose(uploaded.p1, expectedP1, "uploaded p1")
     }

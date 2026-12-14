@@ -80,9 +80,7 @@ final class SpringBoneUniformThreadgroupTests: XCTestCase {
         XCTAssertEqual(mip.depth, 6)
     }
 
-    /// Exercises all 5 compute dispatch sites in `executeXPBDStep` (kinematic,
-    /// center delta, copy parent positions, per-bone kernels, and colliders)
-    /// for a small partial threadgroup (8 bones < 256).
+    /// Verify a partial threadgroup with center-space motion and colliders.
     func testUniformThreadgroupFallbackForSmallChain() throws {
         let uniform = try simulateChain(
             boneCount: 8,
@@ -305,8 +303,8 @@ final class SpringBoneUniformThreadgroupTests: XCTestCase {
             let rest = SpringBoneTestFixtures.readBonePosition(model: model, boneIndex: bone)
             let phase = Float(bone % 7) * 0.005
             let swing = SIMD3<Float>(0.02 + phase, 0.005, -0.015)
-            SpringBoneTestFixtures.seedBonePosition(
-                buffers: buffers,
+            try SpringBoneTestFixtures.seedBonePosition(
+                system: system, buffers: buffers,
                 boneIndex: bone,
                 curr: rest + swing,
                 prev: rest + swing * 0.5

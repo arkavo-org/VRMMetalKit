@@ -55,8 +55,6 @@ import simd
 ///
 /// ## Status: RED
 ///
-/// These tests are expected to **fail** until #237 is resolved. When they
-/// turn green the chaotic clustering has stopped reproducing.
 final class SpringBoneExtendedColliderBehaviorTests: XCTestCase {
 
     /// Same swing parameters as `SpringBoneSwingTrajectoryTests` so the
@@ -71,7 +69,7 @@ final class SpringBoneExtendedColliderBehaviorTests: XCTestCase {
     /// Spec: "Plane collider restricts the spring bone to one side of the
     /// plane" — the side the normal points into. After a swing animation,
     /// every joint must end on that half-space (within a tolerance for
-    /// the joint's `hitRadius` and PBD relaxation residual).
+    /// the joint's `hitRadius` and projection residual).
     ///
     /// Fixture: `springbone_extended_plane_pmed.vrm` (plane offset
     /// `[0, -0.08, 0]` in head local space, normal `[0, 1, 0]`). The
@@ -95,7 +93,7 @@ final class SpringBoneExtendedColliderBehaviorTests: XCTestCase {
         let planeNormalWorld = simd_normalize(localNormal)  // identity-rotation rig
 
         // Spec tolerance: a joint may sit `hitRadius` deep into the plane
-        // by definition (hitRadius is the joint's collision radius); PBD
+        // by definition (hitRadius is the joint's collision radius); projection
         // relaxation leaves a small additional residual. Bound at
         // `hitRadius + 5 mm`.
         let hitRadius: Float = 0.02
@@ -127,7 +125,7 @@ final class SpringBoneExtendedColliderBehaviorTests: XCTestCase {
     /// Spec: `shape.sphere.inside = true` "prevents spring bones from going
     /// outside of the sphere." After the swing animation every joint must
     /// be inside the sphere (distance from centre ≤ radius − `hitRadius`,
-    /// with PBD slack).
+    /// with projection tolerance).
     ///
     /// Fixture: `springbone_extended_isphere_pmed.vrm`. The hair chain
     /// hangs below the head anchor; the swing translates the root +X,
@@ -144,7 +142,7 @@ final class SpringBoneExtendedColliderBehaviorTests: XCTestCase {
         let anchorNode = try XCTUnwrap(bundle.model.nodes[safe: collider.node])
         let centerWorld = anchorNode.worldPosition + localOffset
         let hitRadius: Float = 0.02
-        let tolerance: Float = 0.01    // 1 cm PBD slack
+        let tolerance: Float = 0.01    // 1 cm projection tolerance
 
         var worstExcess: Float = -.greatestFiniteMagnitude
         var worstJoint = -1
@@ -315,24 +313,15 @@ final class SpringBoneExtendedColliderBehaviorTests: XCTestCase {
         let (peakFrame, maxDelta) = Self.peakDifference(baselineTrajectory, limitedTrajectory)
         // 5 mm: a 60° cone clamping a ~20 cm chain that would otherwise
         // swing to ~80° produces a tip displacement difference well above
-        // PBD relaxation noise.
+        // projection noise.
         let threshold: Float = 0.005
 
-        // VMK#237 runtime evidence: per-frame trajectories of the
-        // angle-limited and no-limit fixtures are *byte-identical* under
-        // this swing (peak Δ = 0 across every frame). The parser plumbs
-        // `angleLimit` into `VRMSpringJoint.angleLimit` correctly
-        // (covered by `ExtendedColliderTests.testPerJoint…`), but the
-        // GPU clamp in `SpringBonePredict.metal:284-308` is a runtime
-        // no-op against these fixtures — wider than fixture engineering.
-        // Wrap until the kernel investigation lands.
-        XCTExpectFailure("VMK#237 follow-up: angle-limit kernel is a runtime no-op despite the parser populating BoneParams.angleLimit correctly — needs SpringBonePredict.metal investigation, not fixture changes")
         XCTAssertGreaterThan(maxDelta, threshold,
             "VMK#237: a 60° angle limit must measurably constrain the chain " +
             "vs the no-limit baseline at *some* point during the swing. " +
             "Got peak Δ = \(maxDelta) m at frame \(peakFrame) (threshold " +
             "\(threshold) m). If this is ≈ 0 the angle-limit clamp in " +
-            "`SpringBonePredict.metal` is not engaging under this animation, " +
+            "`SpringBoneReference.metal` is not engaging under this animation, " +
             "even though the parser correctly reads `angleLimit` onto the " +
             "joints (covered by " +
             "`ExtendedColliderTests.testPerJointAngleLimitParsesAsRadiansFromDegreesInFile`).")
@@ -345,15 +334,6 @@ final class SpringBoneExtendedColliderBehaviorTests: XCTestCase {
     /// distinct fixtures via the render-image path; this test runs the
     /// same fixtures through the sim and clusters their joint
     /// trajectories with a 1 mm threshold.
-    ///
-    /// Spec-correct outcome: **18 distinct buckets** (one per variant).
-    /// Each unique (shape, placement, angleLimit) tuple should drive a
-    /// distinct chain trajectory under the same swing.
-    ///
-    /// Observed under VMK#237: significant clustering (≪ 18 buckets).
-    /// `XCTExpectFailure` flips this to a regression detector — when the
-    /// runtime honours the spec the assertion becomes strict and the
-    /// expected-failure annotation can come out.
     ///
     /// Bucket placements (from `vrm-conformance`
     /// `2026-05-15-springbone-phase3-extended-colliders` plan):
@@ -427,18 +407,7 @@ final class SpringBoneExtendedColliderBehaviorTests: XCTestCase {
             "  bucket \(i + 1) (\(bucket.count)): \(bucket.joined(separator: ", "))"
         }.joined(separator: "\n")
 
-        // Spec target is 18 distinct buckets. Per-frame trajectory
-        // sampling distinguishes inside-sphere/capsule from plane (and
-        // ptight from pmed/ploose for inside-sphere/capsule), so the
-        // containment clamp is engaging. What collapses is the
-        // `_anglelimit_*` arm — all three cone widths (30/60/90) per
-        // shape match the unlimited baseline byte-for-byte across every
-        // frame. See `testAngleLimitVariantDiffersFromNoLimitBaseline`
-        // for the isolated reproducer. Runtime kernel investigation
-        // pending; until then this sweep collapses to ~5 buckets out of
-        // 18.
         let minimumDistinctBuckets = 14
-        XCTExpectFailure("VMK#237 follow-up: full sweep collapses because angle-limit kernel is a runtime no-op (see testAngleLimitVariantDiffersFromNoLimitBaseline)")
         XCTAssertGreaterThanOrEqual(buckets.count, minimumDistinctBuckets,
             "VMK#237 full sweep: expected at least \(minimumDistinctBuckets) " +
             "distinct chain trajectories out of \(variants.count) variants, " +
@@ -572,11 +541,18 @@ final class SpringBoneExtendedColliderBehaviorTests: XCTestCase {
         let originals = rootNodes.map { $0.translation }
         let totalFrames = max(1, Int((durationSeconds * Float(fps)).rounded()))
         var perFrame: [[SIMD3<Float>]] = []
-        perFrame.reserveCapacity(totalFrames)
+        // Keep the full lateral sweep. A steady horizontal translation can
+        // stay inside the wider cones, so follow it with a downward reversal
+        // that drives the tips past the anchor and into the capsule shaft.
+        let reversal: [SIMD3<Float>] = [
+            [0, -0.10, 0], [0, -0.20, 0.03], [0, -0.30, 0.06],
+            [0, -0.20, 0.03], [0, -0.10, 0], .zero
+        ]
+        var offsets = (1...totalFrames).map { translationEnd * (Float($0) / Float(totalFrames)) }
+        offsets.append(contentsOf: reversal.map { translationEnd + $0 })
+        perFrame.reserveCapacity(offsets.count)
 
-        for frame in 1...totalFrames {
-            let t = Float(frame) / Float(totalFrames)
-            let offset = translationEnd * t
+        for offset in offsets {
             for (idx, root) in rootNodes.enumerated() {
                 root.translation = originals[idx] + offset
                 root.updateWorldTransform()

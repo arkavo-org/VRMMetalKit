@@ -22,9 +22,6 @@ import simd
 /// Collision protection is configured independently through
 /// ``VRMSpringBoneCollisionPolicy`` on ``VRMRenderer/springBoneCollisionPolicy``.
 ///
-/// - ``pbd`` (default): runs VRMMetalKit's GPU XPBD fixed-substep solver at
-///   ``VRMRenderer/springBoneQuality``'s substep cadence, preserving the explicit
-///   compatibility path for existing hair and cloth assets.
 /// - ``vrm1Reference``: implements the non-normative `VRMC_springBone` 1.0
 ///   reference Verlet algorithm directly with each frame's raw `deltaTime` for
 ///   cross-player parity against UniVRM and three-vrm.
@@ -37,28 +34,13 @@ import simd
 ///
 /// All modes accept neighboring body colliders from a shared
 /// ``SpringBoneContactGroup`` with ``VRMSpringBoneCollisionPolicy/enhanced``.
-/// Wind, character velocity and external prop colliders require ``pbd``.
 public enum VRMSpringBoneIntegrationMode: String, Sendable, Equatable, Codable, CaseIterable {
-    /// VRMMetalKit's default GPU XPBD fixed-substep solver (compatibility path for
-    /// existing hair and cloth).
-    case pbd
     /// Explicit `VRMC_springBone` 1.0 reference Verlet integration path stepped once
     /// per frame with raw `deltaTime`.
     case vrm1Reference
     /// Calibrated 60 Hz fixed-timestep `VRMC_springBone` 1.0 reference Verlet path,
     /// invariant to presentation frame rate and `springBoneQuality` tier (except `.off`).
     case vrm1Fixed60
-
-    /// `true` for integration modes backed by the `VRMC_springBone` 1.0 reference
-    /// Verlet solver (``vrm1Reference`` and ``vrm1Fixed60``).
-    var usesReferenceSolver: Bool {
-        switch self {
-        case .pbd:
-            return false
-        case .vrm1Reference, .vrm1Fixed60:
-            return true
-        }
-    }
 }
 
 /// Per-chain travel limit enforced on the final SpringBone pose after collision
@@ -76,8 +58,7 @@ public struct VRMSpringBoneChainTravelLimit: Sendable, Equatable, Hashable, Coda
 
     /// Maximum chordal displacement in metres from each segment's bind-pose tail
     /// target on its bone sphere. Converted per segment into the length-preserving
-    /// cone half-angle `2 * asin(clamp(d / (2 * L), 0, 1))`. PBD uses the bind
-    /// length for `L`. Reference modes use the live, scaled projection radius.
+    /// cone half-angle `2 * asin(clamp(d / (2 * L), 0, 1))` using the live projection radius.
     /// Non-positive or `nil` values leave linear travel unconstrained.
     public var maxDisplacementMeters: Float?
 
@@ -135,7 +116,7 @@ public struct VRMSpringBoneChainTravelLimit: Sendable, Equatable, Hashable, Coda
 
 /// Raw GPU solver position snapshot for one SpringBone chain after the most
 /// recent completed simulation step (post-collision, post-length-projection,
-/// and post-travel-limit, unaffected by PBD rotation writeback thresholds).
+/// and post-travel-limit, before rotation writeback).
 public struct VRMSpringBoneChainSolverSnapshot: Sendable, Equatable {
     /// Chain index in the active layout (`0 ..< chainCount`).
     public var chainIndex: Int

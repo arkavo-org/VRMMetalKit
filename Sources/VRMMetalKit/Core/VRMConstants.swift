@@ -21,9 +21,7 @@ import simd
 ///
 /// Each nested namespace (``Rendering``, ``Physics``, ``Animation``,
 /// ``BufferLimits``, ``Performance``, ``Debug``) groups defaults that are
-/// referenced from across the package. Values are spec-driven where
-/// applicable (e.g. ``Physics/substepRateHz`` matches the VRM 1.0
-/// `VRMC_springBone` recommendation).
+/// referenced from across the package.
 public enum VRMConstants {
 
     // MARK: - Rendering
@@ -70,96 +68,35 @@ public enum VRMConstants {
 
     // MARK: - Physics
 
-    /// Quality presets for the spring-bone XPBD simulation, mapping substep rate, iteration count, and frame budget.
+    /// Quality controls the trade-off between CPU culling and GPU collision work.
+    /// Every enabled preset uses the same integration step and contact response.
     public enum SpringBoneQuality: Int, Sendable {
-        /// 480Hz substeps, 4 iterations — the ADR-007 reserved tier. Fast limb
-        /// sweeps through hair/cloth are a large-timestep instability; the
-        /// ADR-007 sweep measured penetration monotonic in substep rate
-        /// (120 Hz: catapults; 240 Hz: <= coarse; 480 Hz: 0-1/180 frames,
-        /// 1-7 mm). ~4x the ultra spring-bone GPU cost — opt in for hero
-        /// avatars (menu host, cinematics), not crowds.
         case extreme = 5
-        /// 120Hz substeps, 4 iterations — highest fidelity, recommended on desktop.
         case ultra = 0
-        /// 90Hz substeps, 3 iterations — high fidelity, suitable for ProMotion devices.
         case high = 1
-        /// 60Hz substeps, 2 iterations — balanced quality and performance.
         case medium = 2
-        /// 30Hz substeps, 1 iteration — battery-saver preset for mobile.
         case low = 3
-        /// Spring-bone simulation disabled.
         case off = 4
 
-        /// Substep rate in Hz for this quality level.
-        public var substepRateHz: Double {
-            switch self {
-            case .extreme: return 480.0
-            case .ultra: return 120.0
-            case .high: return 90.0
-            case .medium: return 60.0
-            case .low: return 30.0
-            case .off: return 0.0
-            }
-        }
+        public var substepRateHz: Double { self == .off ? 0 : Physics.substepRateHz }
+        public var maxSubstepsPerFrame: Int { self == .off ? 0 : Physics.maxSubstepsPerFrame }
 
-        /// Number of XPBD constraint iterations per substep.
-        public var constraintIterations: Int {
+        /// Run the conservative CPU broad phase for smaller sets on GPU-limited devices.
+        var contactCullingThreshold: Int {
             switch self {
-            case .extreme: return 4
-            case .ultra: return 4
-            case .high: return 3
-            case .medium: return 2
-            case .low: return 1
-            case .off: return 0
-            }
-        }
-
-        /// Maximum substeps allowed per frame before the simulation drops steps to avoid the spiral of death.
-        public var maxSubstepsPerFrame: Int {
-            switch self {
-            // MUST NOT exceed Physics.maxSubstepsPerFrame (10) — per-substep
-            // buffer segments are allocated at that static capacity (see the
-            // substepIndex asserts in SpringBoneComputeSystem). 10 covers full
-            // 480 Hz at 60 fps (needs 8); below ~48 fps the accumulator clamp
-            // time-dilates gracefully instead of overrunning the allocation.
-            case .extreme: return 10
-            case .ultra: return 10
-            case .high: return 8
-            case .medium: return 6
-            case .low: return 4
-            case .off: return 0
+            case .extreme: 16
+            case .ultra: 8
+            case .high: 6
+            case .medium: 4
+            case .low, .off: 2
             }
         }
     }
 
-    /// Spring-bone simulation defaults (substep rate, iteration budget, gravity, settling parameters).
     public enum Physics {
-        /// Spring-bone fixed-substep rate in Hz; the VRM 1.0 `VRMC_springBone` reference rate.
-        public static let substepRateHz: Double = 120.0
-
-        /// Maximum number of substeps to process per frame to avoid spiral of death
-        ///
-        /// **Rationale for value of 10:**
-        /// - At 120Hz substep rate: 10 substeps = 83ms worst-case processing time
-        /// - Allows frame spikes up to 83ms before dropping physics steps (handles 2-3 dropped frames at 60 FPS)
-        /// - Higher values risk CPU starvation and runaway accumulation in low-FPS scenarios
-        /// - Lower values reduce simulation accuracy during transient lag spikes
-        /// - Value of 10 balances stability (tolerates lag) with real-time performance (prevents infinite loop)
-        ///
-        /// Without this limit, a 1-second frame spike would attempt 120 substeps, causing further lag
-        /// and spiraling into unrecoverable performance degradation ("spiral of death").
-        public static let maxSubstepsPerFrame: Int = 10
-
-        /// Number of XPBD constraint iterations per substep
-        ///
-        /// Higher values improve constraint enforcement (stiffer springs, better collision response)
-        /// at the cost of additional GPU dispatches per substep.
-        /// Note: Each constraint iteration modifies position without updating prev, which affects
-        /// Verlet velocity. Fewer iterations allow more natural velocity accumulation.
-        /// - 1: Minimal - collision may not fully resolve if distance constraint fights it
-        /// - 2-3: Balanced for responsive motion with good collision
-        /// - 4+: Stiffer response, reaches equilibrium faster
-        public static let constraintIterations: Int = 4
+        public static let substepRateHz: Double = 60
+        /// Keep up to one second of missed simulation ticks.
+        public static let maxSubstepsPerFrame = 60
 
         /// Default global external force (VRMC_springBone-1.0 `model.ExternalForce`
         /// analog), added on top of per-joint `gravityDir · gravityPower`. Defaults
@@ -168,11 +105,6 @@ public enum VRMConstants {
 
         /// Epsilon for morph target weight comparison (weights below this are considered zero)
         public static let morphEpsilon: Float = 1e-4
-
-        /// Enable linear interpolation of root positions across substeps
-        /// When true, root bone positions are smoothly interpolated from previous frame to current,
-        /// preventing "velocity sledgehammer" that causes hair/cloth explosion
-        public static let enableRootInterpolation: Bool = true
 
         /// Minimum model scale for threshold calculation
         /// Prevents division issues and ensures very small models still have reasonable teleportation detection

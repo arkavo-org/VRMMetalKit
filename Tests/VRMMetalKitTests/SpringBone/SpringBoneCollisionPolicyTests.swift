@@ -89,7 +89,7 @@ final class SpringBoneCollisionPolicyTests: XCTestCase {
         model.nodes.append(contentsOf: [rootNode, tipNode])
 
         var j0 = VRMSpringJoint(node: baseIndex)
-        j0.stiffness = 1.0
+        j0.stiffness = 0.0
         j0.dragForce = 0.0
         j0.gravityPower = 0.0
         j0.hitRadius = hitRadius
@@ -120,10 +120,9 @@ final class SpringBoneCollisionPolicyTests: XCTestCase {
         let (model, rootNode, sphereCenter) = try makeBreastSweepModel(augment: augment)
         let system = try SpringBoneComputeSystem(device: device)
         system.quality = .ultra
-        system.integrationMode = .pbd
+        system.integrationMode = .vrm1Fixed60
         system.collisionPolicy = policy
         try system.populateSpringBoneData(model: model)
-        model.springBoneGlobalParams?.settlingFrames = 0
 
         func stepSync(_ dt: TimeInterval) throws {
             let cb = try XCTUnwrap(commandQueue.makeCommandBuffer())
@@ -133,11 +132,14 @@ final class SpringBoneCollisionPolicyTests: XCTestCase {
             XCTAssertEqual(cb.status, .completed)
         }
 
-        for _ in 0..<2 { try stepSync(1.0 / 120.0) }
+        try stepSync(1.0 / 60.0)
 
-        rootNode.translation = sphereCenter + SIMD3<Float>(0, 0.04, 0.085)
+        // The root stays 40 mm above the sphere, so the 40 mm strand can
+        // reach either side of the inflated 35 mm surface during a forward toss.
+        rootNode.translation = sphereCenter + SIMD3<Float>(0, 0.04, 0)
+        model.springBoneGlobalParams?.gravity = [0, 0, 7.2]
         rootNode.updateWorldTransform()
-        try stepSync(1.0 / 120.0)
+        try stepSync(1.0 / 60.0)
 
         let currBuf = try XCTUnwrap(model.springBoneBuffers?.bonePosCurr)
         let tipPos = currBuf.contents().bindMemory(to: SIMD3<Float>.self, capacity: 2)[1]
@@ -153,13 +155,13 @@ final class SpringBoneCollisionPolicyTests: XCTestCase {
     func testPolicyResolutionAndCodable() throws {
         XCTAssertEqual(VRMSpringBoneCollisionPolicy.allCases, [.automatic, .standard, .enhanced])
 
-        XCTAssertEqual(VRMSpringBoneCollisionPolicy.automatic.resolved(for: .pbd), .enhanced)
+        XCTAssertEqual(VRMSpringBoneCollisionPolicy.automatic.resolved(for: .vrm1Fixed60), .enhanced)
         XCTAssertEqual(VRMSpringBoneCollisionPolicy.automatic.resolved(for: .vrm1Reference), .standard)
 
-        XCTAssertEqual(VRMSpringBoneCollisionPolicy.standard.resolved(for: .pbd), .standard)
+        XCTAssertEqual(VRMSpringBoneCollisionPolicy.standard.resolved(for: .vrm1Fixed60), .standard)
         XCTAssertEqual(VRMSpringBoneCollisionPolicy.standard.resolved(for: .vrm1Reference), .standard)
 
-        XCTAssertEqual(VRMSpringBoneCollisionPolicy.enhanced.resolved(for: .pbd), .enhanced)
+        XCTAssertEqual(VRMSpringBoneCollisionPolicy.enhanced.resolved(for: .vrm1Fixed60), .enhanced)
         XCTAssertEqual(VRMSpringBoneCollisionPolicy.enhanced.resolved(for: .vrm1Reference), .enhanced)
 
         let encoder = JSONEncoder()
@@ -178,7 +180,7 @@ final class SpringBoneCollisionPolicyTests: XCTestCase {
         config.strict = .off
         let renderer = VRMRenderer(device: device, config: config)
 
-        XCTAssertEqual(renderer.springBoneIntegrationMode, .pbd)
+        XCTAssertEqual(renderer.springBoneIntegrationMode, .vrm1Fixed60)
         XCTAssertEqual(renderer.springBoneCollisionPolicy, .automatic)
         XCTAssertEqual(renderer.effectiveSpringBoneCollisionPolicy, .enhanced)
 
@@ -190,7 +192,7 @@ final class SpringBoneCollisionPolicyTests: XCTestCase {
         // Explicit policy is preserved across mode switches regardless of set order.
         renderer.springBoneCollisionPolicy = .enhanced
         XCTAssertEqual(renderer.effectiveSpringBoneCollisionPolicy, .enhanced)
-        renderer.springBoneIntegrationMode = .pbd
+        renderer.springBoneIntegrationMode = .vrm1Fixed60
         XCTAssertEqual(renderer.springBoneCollisionPolicy, .enhanced)
         XCTAssertEqual(renderer.effectiveSpringBoneCollisionPolicy, .enhanced)
 
@@ -200,9 +202,9 @@ final class SpringBoneCollisionPolicyTests: XCTestCase {
         XCTAssertEqual(renderer.effectiveSpringBoneCollisionPolicy, .standard)
     }
 
-    // MARK: - 3. PBD Standard Matches Unaugmented Model Bit-for-Bit
+    // MARK: - 3. Fixed 60 Hz Standard Matches Unaugmented Model Bit-for-Bit
 
-    func testPBDStandardMatchesUnaugmentedModelWithoutMutatingModel() throws {
+    func testFixed60StandardMatchesUnaugmentedModelWithoutMutatingModel() throws {
         let augStandard = try runBreastSweep(augment: true, policy: .standard)
         let unaugStandard = try runBreastSweep(augment: false, policy: .standard)
         let augEnhanced = try runBreastSweep(augment: true, policy: .enhanced)
@@ -214,13 +216,13 @@ final class SpringBoneCollisionPolicyTests: XCTestCase {
 
         // .standard on an augmented model matches an unaugmented model bit-for-bit.
         XCTAssertEqual(augStandard.tipPos, unaugStandard.tipPos,
-            "PBD .standard must ignore synthetic colliders and match unaugmented playback bit-for-bit")
+            "Fixed 60 Hz .standard must ignore synthetic colliders and match unaugmented playback bit-for-bit")
         XCTAssertEqual(augStandard.warningCount, 0)
         XCTAssertEqual(unaugStandard.warningCount, 0)
 
-        // .automatic on PBD matches .enhanced bit-for-bit and clamps on the entry side.
+        // .automatic on fixed 60 Hz matches .enhanced bit-for-bit and clamps on the entry side.
         XCTAssertEqual(augAutomatic.tipPos, augEnhanced.tipPos,
-            "PBD .automatic must resolve to .enhanced and match bit-for-bit")
+            "Fixed 60 Hz .automatic must resolve to .enhanced and match bit-for-bit")
         XCTAssertEqual(augEnhanced.warningCount, 0)
         XCTAssertGreaterThan(simd_distance(augStandard.tipPos, augEnhanced.tipPos), 0.05,
             "Enhanced swept breast twin must meaningfully separate from standard discrete fallback")
@@ -287,13 +289,12 @@ final class SpringBoneCollisionPolicyTests: XCTestCase {
         let renderer = VRMRenderer(device: device, config: config)
         renderer.enableSpringBone = true
         renderer.springBoneQuality = .ultra
-        renderer.springBoneIntegrationMode = .pbd
+        renderer.springBoneIntegrationMode = .vrm1Fixed60
         renderer.springBoneCollisionPolicy = .standard
         renderer.springBoneSleepThreshold = 0.01
         renderer.springBoneSleepDelayFrames = 2
         renderer.simulationDeltaTime = 1.0 / 60.0
         renderer.loadModelWithoutWarmup(model)
-        model.springBoneGlobalParams?.settlingFrames = 0
 
         func stepAsync(_ count: Int) throws {
             for _ in 0..<count {
@@ -341,7 +342,7 @@ final class SpringBoneCollisionPolicyTests: XCTestCase {
 
         let system = try SpringBoneComputeSystem(device: device)
         system.quality = .ultra
-        system.integrationMode = .pbd
+        system.integrationMode = .vrm1Fixed60
         system.collisionPolicy = .standard
         try system.populateSpringBoneData(model: optedOutModel)
 
@@ -353,7 +354,7 @@ final class SpringBoneCollisionPolicyTests: XCTestCase {
             XCTAssertEqual(cb.status, .completed)
         }
 
-        // Standard policy (both PBD and Reference): no warning.
+        // Standard policy (both fixed 60 Hz and Reference): no warning.
         try step(1.0 / 60.0)
         XCTAssertEqual(system.augmentationOptOutWarningCount, 0)
 
@@ -372,8 +373,8 @@ final class SpringBoneCollisionPolicyTests: XCTestCase {
         XCTAssertEqual(system.augmentationOptOutWarningCount, 1,
             "Opt-out diagnostic warning must fire once per model load, not every frame")
 
-        // Switching to .enhanced under PBD on the same model does not re-warn.
-        system.integrationMode = .pbd
+        // Switching to .enhanced under fixed 60 Hz on the same model does not re-warn.
+        system.integrationMode = .vrm1Fixed60
         for _ in 0..<3 { try step(1.0 / 60.0) }
         XCTAssertEqual(system.augmentationOptOutWarningCount, 1)
 
@@ -401,9 +402,9 @@ final class SpringBoneCollisionPolicyTests: XCTestCase {
     // MARK: - 6. Reference Mode Zero-Perturbation Invariant
 
     func testReferenceModeZeroPerturbationWhenEnhancedMakesNoCorrection() throws {
-        // Place the strand far clear of all synthetic colliders so enhanced protection
-        // makes zero corrections; output must be bit-for-bit identical to .standard.
-        func runClearReference(policy: VRMSpringBoneCollisionPolicy) throws -> (tip: SIMD3<Float>, lastPolicy: VRMSpringBoneCollisionPolicy) {
+        func runClearReference(
+            mode: VRMSpringBoneIntegrationMode, policy: VRMSpringBoneCollisionPolicy
+        ) throws -> (samples: [SIMD3<UInt32>], lastPolicy: VRMSpringBoneCollisionPolicy) {
             let model = try VRMBuilder().setSkeleton(.defaultHumanoid).build()
             model.device = device
             for n in model.nodes where n.parent == nil { n.updateWorldTransform() }
@@ -445,11 +446,12 @@ final class SpringBoneCollisionPolicyTests: XCTestCase {
             config.synchronousSpringBone = true
             let renderer = VRMRenderer(device: device, config: config)
             renderer.enableSpringBone = true
-            renderer.springBoneIntegrationMode = .vrm1Reference
+            renderer.springBoneIntegrationMode = mode
             renderer.springBoneCollisionPolicy = policy
             renderer.simulationDeltaTime = 1.0 / 60.0
             renderer.loadModelWithoutWarmup(model)
 
+            var samples: [SIMD3<UInt32>] = []
             for stepIdx in 0..<8 {
                 let x = 2.5 + sin(Float(stepIdx) * 0.4) * 0.08
                 rootNode.translation = SIMD3<Float>(x, 1.4, 0.0)
@@ -459,24 +461,26 @@ final class SpringBoneCollisionPolicyTests: XCTestCase {
                 cb.commit()
                 cb.waitUntilCompleted()
                 XCTAssertEqual(cb.status, .completed)
+                let p = tipNode.worldPosition
+                samples.append([p.x.bitPattern, p.y.bitPattern, p.z.bitPattern])
             }
 
             let lastPolicy = try XCTUnwrap(renderer.springBoneComputeSystem?.lastExecutedCollisionPolicy)
-            return (tip: tipNode.worldPosition, lastPolicy: lastPolicy)
+            return (samples, lastPolicy)
         }
 
-        let autoResult = try runClearReference(policy: .automatic)
-        let stdResult = try runClearReference(policy: .standard)
-        let enhResult = try runClearReference(policy: .enhanced)
-
-        XCTAssertEqual(autoResult.lastPolicy, .standard)
-        XCTAssertEqual(stdResult.lastPolicy, .standard)
-        XCTAssertEqual(enhResult.lastPolicy, .enhanced)
-
-        XCTAssertEqual(autoResult.tip, stdResult.tip,
-            "Reference .automatic must resolve to .standard and match bit-for-bit")
-        XCTAssertEqual(enhResult.tip, stdResult.tip,
-            "When enhanced protection makes no correction, reference .enhanced must be bit-identical to .standard")
+        for mode in [VRMSpringBoneIntegrationMode.vrm1Reference, .vrm1Fixed60] {
+            let automatic = try runClearReference(mode: mode, policy: .automatic)
+            let standard = try runClearReference(mode: mode, policy: .standard)
+            let enhanced = try runClearReference(mode: mode, policy: .enhanced)
+            XCTAssertEqual(automatic.lastPolicy, mode == .vrm1Reference ? .standard : .enhanced)
+            XCTAssertEqual(standard.lastPolicy, .standard)
+            XCTAssertEqual(enhanced.lastPolicy, .enhanced)
+            XCTAssertGreaterThan(Set(standard.samples).count, 1, "The free strand must move")
+            XCTAssertEqual(automatic.samples, standard.samples)
+            XCTAssertEqual(enhanced.samples, standard.samples,
+                           "Without contact, enhanced protection must preserve every tip sample")
+        }
     }
 
     // MARK: - 7. Instance Clone Preserves Load-Time Augmentation Opt-Out
@@ -515,9 +519,9 @@ final class SpringBoneCollisionPolicyTests: XCTestCase {
             "Cloning an opted-out CPU blueprint must not silently synthesize colliders")
     }
 
-    // MARK: - 8. PBD Standard Disables Segment-Span Contact Aux
+    // MARK: - 8. Fixed 60 Hz Standard Disables Segment-Span Contact Aux
 
-    func testPBDStandardDisablesSegmentSpanCollisionAux() throws {
+    func testFixed60StandardDisablesSegmentSpanCollisionAux() throws {
         // Long vertical link [0, 0.2, 0] -> [0, 0.0, 0] with an authored sphere
         // centered at [0.005, 0.1, 0] (radius 0.03): both endpoints are 100 mm away
         // (outside), while the link midpoint cuts straight through the sphere.
@@ -555,10 +559,9 @@ final class SpringBoneCollisionPolicyTests: XCTestCase {
             try model.initializeSpringBoneGPUSystem(device: device, augmentColliders: false)
             let system = try SpringBoneComputeSystem(device: device)
             system.quality = .ultra
-            system.integrationMode = .pbd
+            system.integrationMode = .vrm1Fixed60
             system.collisionPolicy = policy
             try system.populateSpringBoneData(model: model)
-            model.springBoneGlobalParams?.settlingFrames = 0
 
             // Enable segment-span contact on the link in `buffers.collisionAux`
             // (mirrors `VRMLoadingOptions(enableSpringBoneSegmentCollision: true)`).
@@ -570,7 +573,7 @@ final class SpringBoneCollisionPolicyTests: XCTestCase {
             XCTAssertTrue(buffers.updateCollisionAux(aux))
 
             let cb = try XCTUnwrap(commandQueue.makeCommandBuffer())
-            system.update(model: model, deltaTime: 1.0 / 120.0, commandBuffer: cb)
+            system.update(model: model, deltaTime: 1.0 / 60.0, commandBuffer: cb)
             cb.commit()
             cb.waitUntilCompleted()
             XCTAssertEqual(cb.status, .completed)
@@ -584,9 +587,9 @@ final class SpringBoneCollisionPolicyTests: XCTestCase {
 
         // Under .standard, segment-span aux is bypassed: endpoints are outside the sphere so tip stays at rest.
         XCTAssertLessThan(simd_distance(tipStandard, SIMD3<Float>(0, 0, 0)), 1e-4,
-            "PBD .standard must bypass segment-span aux when endpoints are outside authored colliders")
+            "Fixed 60 Hz .standard must bypass segment-span aux when endpoints are outside authored colliders")
         // Under .enhanced, segment-span aux pushes the tip laterally in -X away from the sphere center.
         XCTAssertLessThan(tipEnhanced.x, -0.02,
-            "PBD .enhanced must apply segment-span aux deflection")
+            "Fixed 60 Hz .enhanced must apply segment-span aux deflection")
     }
 }

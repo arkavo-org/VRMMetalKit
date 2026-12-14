@@ -228,7 +228,7 @@ enum SpringBoneSkirtRingDetector {
             ))
 
             for jointIdx in spring.joints.indices {
-                // Match VRM 1.0 segment indexing (same as BoneParams.radius):
+                // Match VRM 1.0 segment indexing:
                 // non-root slot k simulates segment k-1 → k and uses
                 // joints[k-1].hitRadius so `max(boneRadius, aux.syntheticRadius)`
                 // never inflates slot k with child joint k's radius on chains

@@ -206,13 +206,15 @@ final class CosmeticSpringBoneTests: XCTestCase {
         // Attach a SpringBone ponytail onto subject's head mid-motion and rebuild with selective warmup
         let ponytail = makeSpringBoneCosmeticAsset(name: "Ponytail", colliderGroupCount: 0)
         let handle = try subjectModel.attach(ponytail, to: .head)
-        let preSwapSurvivorPos = subjectSys.activeLayout?.chains[0].jointNodes[2]?.worldPosition ?? .zero
         try subjectSys.rebuildSpringBoneData(model: subjectModel, warmupNewChainSteps: 12)
 
         // Selective warmup must NOT disturb surviving chain positions in GPU buffers
-        let controlCurr = controlModel.springBoneBuffers!.getCurrentPositions()
-        let subjectCurr = subjectModel.springBoneBuffers!.getCurrentPositions()
-        XCTAssertEqual(subjectCurr.count, 6) // 3 host + 3 ponytail
+        let controlCurr = controlSys.latestSolverSnapshot().flatMap(\.worldPositions)
+        let subjectCurr = subjectSys.latestSolverSnapshot().flatMap(\.worldPositions)
+        XCTAssertEqual(controlCurr.count, 3)
+        XCTAssertEqual(subjectCurr.count, 6)
+        let newChain = try XCTUnwrap(subjectSys.latestSolverSnapshot().last)
+        XCTAssertEqual(newChain.previousWorldPositions, newChain.worldPositions)
         for i in 0..<3 {
             XCTAssertEqual(
                 simd_distance(controlCurr[i], subjectCurr[i]),
@@ -221,13 +223,12 @@ final class CosmeticSpringBoneTests: XCTestCase {
                 "Surviving bone \(i) must be bit-preserved across selective warmup"
             )
         }
-        _ = preSwapSurvivorPos
 
         // Continue stepping BOTH avatars for 6 more frames -> surviving host hair trajectory matches control!
         for frame in 9...14 {
             stepBoth(headOffsetX: sin(Float(frame) * 0.35) * 0.12)
-            let cPos = controlModel.springBoneBuffers!.getCurrentPositions()
-            let sPos = subjectModel.springBoneBuffers!.getCurrentPositions()
+            let cPos = controlSys.latestSolverSnapshot().flatMap(\.worldPositions)
+            let sPos = subjectSys.latestSolverSnapshot().flatMap(\.worldPositions)
             for i in 0..<3 {
                 XCTAssertLessThan(
                     simd_distance(cPos[i], sPos[i]),
@@ -296,7 +297,6 @@ final class CosmeticSpringBoneTests: XCTestCase {
         sys.sleepThreshold = 10.0 // High threshold so stationary chains fall asleep quickly
         sys.sleepDelayFrames = 2
         try sys.populateSpringBoneData(model: model)
-        model.springBoneGlobalParams?.settlingFrames = 0
 
         // Run enough shared-CB frames for both equal-length host chains (HairA, HairB) to sleep
         for _ in 0..<6 {
@@ -313,7 +313,7 @@ final class CosmeticSpringBoneTests: XCTestCase {
         try sys.rebuildSpringBoneData(model: model, warmupNewChainSteps: 4)
 
         XCTAssertEqual(sys.testChainAsleep, [true, true, false])
-        // Verify GPU chainSleepBuffer matches restored sleep flags (1, 1, 0)
+        // The uploaded chain descriptors must agree with the restored sleep state.
         XCTAssertEqual(sys.testChainSleepBufferFlags, [1, 1, 0])
     }
 
@@ -336,11 +336,14 @@ final class CosmeticSpringBoneTests: XCTestCase {
         _ = try model.attach(ponytail, to: .head)
         try sys.rebuildSpringBoneData(model: model, warmupNewChainSteps: 0)
 
-        let restPtr = try XCTUnwrap(model.springBoneBuffers?.restLengths)
-            .contents().bindMemory(to: Float.self, capacity: 6)
-        // HairA_1 (index 1) and HairA_2 (index 2) MUST keep their 0.15m bind-pose rest lengths!
-        XCTAssertEqual(restPtr[1], 0.15, accuracy: 1e-4)
-        XCTAssertEqual(restPtr[2], 0.15, accuracy: 1e-4)
+        sys.update(model: model, deltaTime: 1.0 / 60.0)
+        sys.waitForPendingFrame()
+        let host = try XCTUnwrap(sys.latestSolverSnapshot().first)
+        XCTAssertEqual(host.restLengths.count, 3)
+        for i in 1...2 {
+            XCTAssertEqual(host.restLengths[i], 0.15, accuracy: 1e-4)
+            XCTAssertEqual(simd_distance(host.worldPositions[i - 1], host.worldPositions[i]), 0.15, accuracy: 1e-4)
+        }
     }
 
     // MARK: - 5. Foreign/External Colliders & Floor Plane Survival
@@ -370,14 +373,25 @@ final class CosmeticSpringBoneTests: XCTestCase {
         _ = try model.attach(ponytail, to: .chest)
         try sys.rebuildSpringBoneData(model: model, warmupNewChainSteps: 2)
 
-        // Floor plane survived
         XCTAssertEqual(model.springBoneBuffers?.numPlanes, 1)
         XCTAssertEqual(model.springBoneGlobalParams?.numPlanes, 1)
+        XCTAssertEqual(model.runtimeFloorPlanes.count, 1)
+        let floor = try XCTUnwrap(model.runtimeFloorPlanes.first)
+        XCTAssertEqual(floor.point.y, 0.05)
+        XCTAssertEqual(floor.normal, SIMD3<Float>(0, 1, 0))
 
         // Foreign + external colliders survived and remain active on next update
         sys.update(model: model, deltaTime: 1.0 / 60.0, commandBuffer: nil)
         sys.waitForPendingFrame()
         XCTAssertEqual(sys.activeForeignSpheres, 2)
+        let state = sys.referenceState
+        let params = try XCTUnwrap(state.enhancedParamsBuffer).contents().load(as: ReferenceEnhancedParamsGPU.self)
+        XCTAssertEqual(params.numForeignColliders, 2)
+        let uploaded = try XCTUnwrap(state.syntheticCollidersBuffer).contents()
+            .assumingMemoryBound(to: ReferenceSyntheticColliderGPU.self)
+        let first = Int(params.numSyntheticColliders)
+        XCTAssertEqual(uploaded[first].p0, foreign.spheres[0].center)
+        XCTAssertEqual(uploaded[first + 1].p0, external.spheres[0].center)
     }
 
     // MARK: - 6. Collider Group 29 Boundary, Overflow Error & Explicit Mask Isolation
@@ -436,7 +450,7 @@ final class CosmeticSpringBoneTests: XCTestCase {
         let available = try makeHostModel(device: device)
         let neighbor = ForeignColliderSnapshot(spheres: [SphereCollider(center: .zero, radius: 0.1)])
 
-        for mode in [VRMSpringBoneIntegrationMode.pbd, .vrm1Reference, .vrm1Fixed60] {
+        for mode in [VRMSpringBoneIntegrationMode.vrm1Reference, .vrm1Fixed60] {
             let system = try SpringBoneComputeSystem(device: device)
             system.integrationMode = mode
             system.collisionPolicy = .standard
@@ -564,52 +578,35 @@ final class CosmeticSpringBoneTests: XCTestCase {
         let sys = try SpringBoneComputeSystem(device: device)
         try sys.populateSpringBoneData(model: model)
 
-        // Advance simulation several frames so host chain has live momentum and completed snapshot
-        for _ in 0..<8 {
+        for frame in 1...8 {
+            model.nodes[2].translation.x = 0.12 * sin(Float(frame) * 0.35)
+            model.updateNodeTransforms()
             sys.update(model: model, deltaTime: 1.0 / 60.0)
             sys.waitForPendingFrame()
+            sys.writeBonesToNodes(model: model)
         }
 
-        // Inject distinctive live curr/prev velocity into surviving host chain tip (bone 2)
-        let buffersBefore = try XCTUnwrap(model.springBoneBuffers)
-        let currPtrBefore = try XCTUnwrap(buffersBefore.bonePosCurr).contents()
-            .bindMemory(to: SIMD3<Float>.self, capacity: buffersBefore.numBones)
-        let prevPtrBefore = try XCTUnwrap(buffersBefore.bonePosPrev).contents()
-            .bindMemory(to: SIMD3<Float>.self, capacity: buffersBefore.numBones)
-        let distinctCurr = SIMD3<Float>(0.37, 1.12, -0.21)
-        let distinctPrev = SIMD3<Float>(0.34, 1.13, -0.20)
-        currPtrBefore[2] = distinctCurr
-        prevPtrBefore[2] = distinctPrev
-
-        // Attach a new physics cosmetic (bumps springBoneRevision & physicsRevision)
         let tail = makeSpringBoneCosmeticAsset(name: "Tail")
         _ = try model.attach(tail, to: .hips)
 
-        // Trigger ensureTargetCaptureCaches BEFORE rebuildSpringBoneData (e.g., warmup/update outside drawCore)
+        // Refresh caches after the revision changes but before allocating the new layout.
         sys.update(model: model, deltaTime: 1.0 / 60.0)
         sys.waitForPendingFrame()
-
-        // activeLayout MUST still match the currently allocated 3-bone host GPU buffers
         XCTAssertEqual(sys.activeLayout?.totalBones, 3)
+        let before = try XCTUnwrap(sys.latestSolverSnapshot().first)
+        let current = try XCTUnwrap(before.worldPositions.last)
+        let previous = try XCTUnwrap(before.previousWorldPositions.last)
+        XCTAssertGreaterThan(simd_distance(current, previous), 1e-3, "The survivor must carry momentum")
+        XCTAssertGreaterThan(before.tipDisplacementFromRest, 1e-3)
 
-        // Capture live simulated tip position right before rebuild
-        let preRebuildCurr = currPtrBefore[2]
-        let preRebuildPrev = prevPtrBefore[2]
-
-        // Now perform the dynamic rebuild; surviving host chain MUST retain continuity
         try sys.rebuildSpringBoneData(model: model, warmupNewChainSteps: 6)
         XCTAssertEqual(sys.activeLayout?.totalBones, 6)
-
-        let buffersAfter = try XCTUnwrap(model.springBoneBuffers)
-        XCTAssertEqual(buffersAfter.numBones, 6)
-        let currPtrAfter = try XCTUnwrap(buffersAfter.bonePosCurr).contents()
-            .bindMemory(to: SIMD3<Float>.self, capacity: buffersAfter.numBones)
-        let prevPtrAfter = try XCTUnwrap(buffersAfter.bonePosPrev).contents()
-            .bindMemory(to: SIMD3<Float>.self, capacity: buffersAfter.numBones)
-
-        XCTAssertLessThan(simd_distance(currPtrAfter[2], preRebuildCurr), 1e-3,
-            "Surviving host chain position must be preserved even when cache refresh ran before rebuild")
-        XCTAssertLessThan(simd_distance(prevPtrAfter[2], preRebuildPrev), 1e-3,
-            "Surviving host chain momentum must be preserved even when cache refresh ran before rebuild")
+        XCTAssertEqual(model.springBoneBuffers?.numBones, 6)
+        let rebuilt = sys.latestSolverSnapshot()
+        XCTAssertEqual(rebuilt.count, 2)
+        let after = try XCTUnwrap(rebuilt.first)
+        XCTAssertEqual(after.chainName, before.chainName)
+        XCTAssertLessThan(simd_distance(try XCTUnwrap(after.worldPositions.last), current), 1e-3)
+        XCTAssertLessThan(simd_distance(try XCTUnwrap(after.previousWorldPositions.last), previous), 1e-3)
     }
 }

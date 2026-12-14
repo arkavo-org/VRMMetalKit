@@ -115,7 +115,6 @@ final class SpringBoneColliderOscillationSleepTests: XCTestCase {
         try model.initializeSpringBoneGPUSystem(device: device)
         let system = try SpringBoneComputeSystem(device: device)
         try system.populateSpringBoneData(model: model)
-        model.springBoneGlobalParams?.settlingFrames = 0
 
         let springBone = try XCTUnwrap(model.springBone)
         let colliderIndex = try XCTUnwrap(springBone.colliders.firstIndex { collider in

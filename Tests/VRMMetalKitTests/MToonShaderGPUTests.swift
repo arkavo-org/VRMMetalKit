@@ -142,12 +142,8 @@ final class MToonShaderGPUTests: XCTestCase {
             "skinned_mtoon_vertex",
             "skinned_vertex",
             // SpringBone compute shaders
-            "springBoneKinematic",
-            "springBoneCopyParentPositions",
-            "springBonePredict",
-            "springBoneDistance",
-            "springBoneCollideSpheres",
-            "springBoneCollideCapsules",
+            "springBoneReferenceStep",
+            "springBoneReferenceRingChords",
             // Morph compute shaders
             "morph_accumulate_positions",
             "morph_accumulate_normals",
@@ -246,15 +242,6 @@ final class MToonShaderGPUTests: XCTestCase {
         "skinned_mtoon_vertex",
         "skinned_vertex",
         // SpringBone*.metal
-        "springBoneApplyCenterDelta",
-        "springBoneCollideCapsules",
-        "springBoneCollidePlanes",
-        "springBoneCollideSpheres",
-        "springBoneCopyParentPositions",
-        "springBoneDistance",
-        "springBoneEnforceTravelLimit",
-        "springBoneKinematic",
-        "springBonePredict",
         "springBoneReferenceRingChords",
         "springBoneReferenceStep",
         // SpriteShader.metal

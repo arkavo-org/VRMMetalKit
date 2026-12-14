@@ -1,5 +1,7 @@
 # ADR-004: XPBD for SpringBone Physics Simulation
 
+> Historical context for the retired solver. See [SpringBone in 2.0](../MIGRATING_TO_2_0.md#springbone) for current behavior.
+
 **Status:** Accepted
 
 **Date:** 2025-01-15

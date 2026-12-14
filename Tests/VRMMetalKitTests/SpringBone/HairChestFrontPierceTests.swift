@@ -115,6 +115,7 @@ final class HairChestFrontPierceTests: XCTestCase {
         config.strict = .off
         config.synchronousSpringBone = true
         let renderer = VRMRenderer(device: device, config: config)
+        renderer.simulationDeltaTime = 1.0 / 30.0
         renderer.loadModel(model)
         renderer.enableSpringBone = true
         renderer.springBoneQuality = .ultra
@@ -283,7 +284,7 @@ final class HairChestFrontPierceTests: XCTestCase {
         model.nodes.append(contentsOf: [rootNode, tipNode])
 
         var j0 = VRMSpringJoint(node: baseIndex)
-        j0.stiffness = 1.0
+        j0.stiffness = 0.0
         j0.dragForce = 0.0
         j0.gravityPower = 0.0
         j0.hitRadius = hitRadius
@@ -345,8 +346,9 @@ final class HairChestFrontPierceTests: XCTestCase {
 
         let system = try SpringBoneComputeSystem(device: device)
         system.quality = .ultra
+        system.integrationMode = .vrm1Fixed60
+        system.collisionPolicy = .enhanced
         try system.populateSpringBoneData(model: model)
-        model.springBoneGlobalParams?.settlingFrames = 0
         guard let queue = device.makeCommandQueue() else {
             throw XCTSkip("Could not allocate Metal command queue")
         }
@@ -359,18 +361,20 @@ final class HairChestFrontPierceTests: XCTestCase {
             XCTAssertEqual(cb.status, .completed)
         }
 
-        for _ in 0..<2 { try stepSync(1.0 / 120.0) }
+        try stepSync(1.0 / 60.0)
 
         let currBuf = try XCTUnwrap(model.springBoneBuffers?.bonePosCurr)
         let prevTip = currBuf.contents().bindMemory(to: SIMD3<Float>.self, capacity: 2)[1]
 
-        // Drive the hair root across the offset breast sphere in one 120 Hz substep so the
-        // predicted tip exits past R on the front (+z) side while sweeping through the sphere core.
-        rootNode.translation = sphereCenter + SIMD3<Float>(0, 0.04, 0.085)
+        // The root stays 40 mm above the sphere, so the 40 mm strand can
+        // reach either side of the inflated 35 mm surface during a forward toss.
+        rootNode.translation = sphereCenter + SIMD3<Float>(0, 0.04, 0)
+        model.springBoneGlobalParams?.gravity = [0, 0, 7.2]
         rootNode.updateWorldTransform()
-        try stepSync(1.0 / 120.0)
+        try stepSync(1.0 / 60.0)
 
         let tipPos = currBuf.contents().bindMemory(to: SIMD3<Float>.self, capacity: 2)[1]
+        XCTAssertEqual(simd_distance(tipPos, rootNode.worldPosition), 0.04, accuracy: 1e-4)
         let sweepDist = pointSegmentDistance(sphereCenter, prevTip, tipPos)
         return SyntheticSweepResult(
             tipZRelative: tipPos.z - sphereCenter.z,
@@ -379,16 +383,8 @@ final class HairChestFrontPierceTests: XCTestCase {
             breastTwinCount: twins.count)
     }
 
-    /// GATE: with augmentation ON, hair must stay OUT of the authored chest
-    /// spheres — no joint centre and no strand segment more than 5 mm inside —
-    /// during a fast greeting emote that drives front hair into surface contact
-    /// with the chest spheres (`d < s.r + hitRadius`).
-    ///
-    /// Measured baseline (AvatarSample_A × Action_Greeting, 200 f, 4800 samples):
-    ///   augment OFF: contact 459 (9.6%, worst inflated 8.0 mm, min bare +2.7 mm), joint 0.00%, segment 0.00%
-    ///   augment ON : contact 6 (0.1%, worst inflated 3.9 mm, min bare +6.8 mm), joint 0.00%, segment 0.00%
-    /// Since #516, augment OFF also yields 0.00% deep penetration on this clip;
-    /// `testBreastTwinSweptClampCatchesDisabledTwinsAndDiscreteFallback` is the #377 discriminator.
+    /// The greeting exercises surface contact. The controlled sweep below
+    /// isolates the response of the synthetic breast twins.
     func testAugmentationKeepsHairOutOfAuthoredChestSpheres_A() async throws {
         let emote = "VRMA_Avatar_Mega_Pack/Action_Greeting.vrma"
         try requireFixture(getTestModelPath(emote), hint: emote)

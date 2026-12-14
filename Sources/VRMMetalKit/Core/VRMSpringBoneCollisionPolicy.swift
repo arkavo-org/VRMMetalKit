@@ -19,11 +19,8 @@ import Foundation
 /// Selects the collision-protection policy applied by the SpringBone solver,
 /// independently of ``VRMSpringBoneIntegrationMode``.
 ///
-/// The default ``automatic`` policy preserves each integration mode's default
-/// collision behavior:
-/// - ``VRMSpringBoneIntegrationMode/pbd`` resolves to ``enhanced``.
-/// - ``VRMSpringBoneIntegrationMode/vrm1Reference`` and
-///   ``VRMSpringBoneIntegrationMode/vrm1Fixed60`` resolve to ``standard``.
+/// Automatic selects enhanced protection at fixed 60 Hz and authored contacts
+/// alone for raw frame deltas.
 ///
 /// Select ``standard`` to evaluate authored `VRMC_springBone` colliders only
 /// (disabling synthetic body colliders, swept continuous collision, skirt
@@ -43,10 +40,7 @@ import Foundation
 /// model.springBone?.springs[tissueIndex].excludeSyntheticColliders = true
 /// ```
 public enum VRMSpringBoneCollisionPolicy: String, Sendable, Equatable, Codable, CaseIterable {
-    /// Uses the default collision policy for the active ``VRMSpringBoneIntegrationMode``:
-    /// ``enhanced`` for ``VRMSpringBoneIntegrationMode/pbd`` and ``standard`` for
-    /// ``VRMSpringBoneIntegrationMode/vrm1Reference`` and
-    /// ``VRMSpringBoneIntegrationMode/vrm1Fixed60``.
+    /// Resolve from the integration cadence.
     case automatic
     /// Evaluates authored `VRMC_springBone` colliders only.
     case standard
@@ -60,9 +54,9 @@ public enum VRMSpringBoneCollisionPolicy: String, Sendable, Equatable, Codable, 
         switch self {
         case .automatic:
             switch integrationMode {
-            case .pbd:
+            case .vrm1Fixed60:
                 return .enhanced
-            case .vrm1Reference, .vrm1Fixed60:
+            case .vrm1Reference:
                 return .standard
             }
         case .standard:

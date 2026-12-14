@@ -15,6 +15,8 @@
 //
 
 import Foundation
+import Metal
+import XCTest
 import simd
 @testable import VRMMetalKit
 
@@ -167,34 +169,29 @@ struct FuzzGenerator {
         return uniforms
     }
 
-    /// Generate random BoneParams with fuzzed values
-    mutating func randomBoneParams(maxParentIndex: UInt32 = 100) -> BoneParams {
-        BoneParams(
-            stiffness: randomFloat(in: -10...10),
-            drag: randomFloat(in: -5...5),
-            radius: randomFloat(in: -1...1),
-            parentIndex: UInt32.random(in: 0...maxParentIndex, using: &rng),
-            gravityPower: randomFloat(in: -100...100),
-            colliderGroupMask: UInt32.random(in: 0...UInt32.max, using: &rng),
-            gravityDir: randomVector(in: -10...10)
-        )
+    mutating func randomSpringJoint(node: Int) -> VRMSpringJoint {
+        var joint = VRMSpringJoint(node: node)
+        joint.stiffness = randomFloat(in: -10...10)
+        joint.dragForce = randomFloat(in: -5...5)
+        joint.hitRadius = randomFloat(in: -1...1)
+        joint.gravityPower = randomFloat(in: -100...100)
+        joint.gravityDir = randomVector(in: -10...10)
+        joint.angleLimit = randomFloat(in: -5...5)
+        return joint
     }
 
     /// Generate random SpringBoneGlobalParams with fuzzed values
     mutating func randomSpringBoneGlobalParams(numBones: UInt32 = 10) -> SpringBoneGlobalParams {
         SpringBoneGlobalParams(
             gravity: randomVector(in: -100...100),
-            dtSub: randomFloat(in: -1...1),
             windAmplitude: randomFloat(in: -50...50),
             windFrequency: randomFloat(in: -10...10),
             windPhase: randomFloat(in: -100...100),
             windDirection: randomVector(in: -10...10),
-            substeps: UInt32.random(in: 0...100, using: &rng),
             numBones: numBones,
             numSpheres: UInt32.random(in: 0...20, using: &rng),
             numCapsules: UInt32.random(in: 0...20, using: &rng),
             numPlanes: UInt32.random(in: 0...10, using: &rng),
-            settlingFrames: UInt32.random(in: 0...1000, using: &rng),
             externalVelocity: randomVector(in: -100...100),
             dragMultiplier: randomFloat(in: -10...10)
         )
@@ -361,4 +358,18 @@ final class FuzzingResultCollector {
     }
 
     var hasFailures: Bool { !failures.isEmpty }
+}
+
+/// Exercise the authored collider upload without linking malformed shapes to a chain.
+func uploadedFuzzColliders(device: MTLDevice, shapes: [VRMColliderShape]) throws -> [ReferenceColliderGPU] {
+    let colliders = shapes.map { VRMCollider(node: 0, shape: $0) }
+    let (model, system) = try SpringBoneTestFixtures.makePopulatedSystem(device: device, colliders: colliders)
+    let queue = try XCTUnwrap(device.makeCommandQueue())
+    let cb = try SpringBoneTestFixtures.runFrame(system: system, model: model, commandQueue: queue)
+    XCTAssertNil(cb.error)
+    let state = system.referenceState
+    XCTAssertEqual(state.authoredColliders.count, shapes.count)
+    let buffer = try XCTUnwrap(state.collidersBuffer)
+    let data = buffer.contents().assumingMemoryBound(to: ReferenceColliderGPU.self)
+    return Array(UnsafeBufferPointer(start: data, count: state.authoredColliders.count))
 }

@@ -259,17 +259,14 @@ final class SimulationAdvanceTests: XCTestCase {
         model.springBoneBuffers = buffers
         model.springBoneGlobalParams = SpringBoneGlobalParams(
             gravity: SIMD3<Float>(0, -9.8, 0),
-            dtSub: Float(1.0 / 120.0),
             windAmplitude: 0,
             windFrequency: 0,
             windPhase: 0,
             windDirection: SIMD3<Float>(1, 0, 0),
-            substeps: 1,
             numBones: UInt32(jointCount),
             numSpheres: 0,
             numCapsules: 0,
-            numPlanes: 0,
-            settlingFrames: 0
+            numPlanes: 0
         )
         return model
     }

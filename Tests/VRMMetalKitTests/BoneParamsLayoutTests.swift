@@ -2,184 +2,91 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import XCTest
+import Metal
 import simd
 @testable import VRMMetalKit
 
-/// Tests to validate BoneParams struct layout matches Metal shader expectations
-/// This is critical for GPU physics simulation - any mismatch causes physics failures
+/// Check the Metal ABI in SpringBoneTypes.h and the actual uploaded values.
 final class BoneParamsLayoutTests: XCTestCase {
-
-    func testStructSize() {
-        // Metal layout (size = last-byte-occupied; stride = size rounded to alignment):
-        //   stiffness/drag/radius/parentIndex: 4×4 = 16
-        //   gravityPower (4) + colliderGroupMask (4) + 8 pad = 16 (aligns float3)
-        //   gravityDir float3: 16 (with simd padding)
-        //   angleLimit: 4 bytes at offset 48
-        // size = 52 bytes; stride = 64 (16-byte aligned).
-        let expectedSize = 52
-        let actualSize = MemoryLayout<BoneParams>.size
-
-        XCTAssertEqual(actualSize, expectedSize,
-                      "BoneParams size mismatch! Expected \(expectedSize) bytes, got \(actualSize) bytes. " +
-                      "This struct must match the Metal shader's memory layout exactly. " +
-                      "If you added a field, also update the BoneParams declaration in " +
-                      "SpringBoneCollision.metal, SpringBonePredict.metal, SpringBoneDistance.metal, " +
-                      "and SpringBoneKinematic.metal.")
+    func testJointDescriptorLayout() {
+        typealias Joint = MemoryLayout<ReferenceJointDescGPU>
+        XCTAssertEqual(Joint.size, 256)
+        XCTAssertEqual(Joint.stride, 256)
+        XCTAssertEqual(Joint.alignment, 16)
+        XCTAssertEqual(Joint.offset(of: \.initialLocalRotation), 0)
+        XCTAssertEqual(Joint.offset(of: \.initialLocalChildPos), 16)
+        XCTAssertEqual(Joint.offset(of: \.boneAxis), 32)
+        XCTAssertEqual(Joint.offset(of: \.initialTranslation), 48)
+        XCTAssertEqual(Joint.offset(of: \.initialScale), 64)
+        XCTAssertEqual(Joint.offset(of: \.stiffness), 80)
+        XCTAssertEqual(Joint.offset(of: \.dragForce), 84)
+        XCTAssertEqual(Joint.offset(of: \.hitRadius), 88)
+        XCTAssertEqual(Joint.offset(of: \.gravityPower), 92)
+        XCTAssertEqual(Joint.offset(of: \.gravityDir), 96)
+        XCTAssertEqual(Joint.offset(of: \.angleLimit), 112)
+        XCTAssertEqual(Joint.offset(of: \.traceHeaderIndex), 116)
+        XCTAssertEqual(Joint.offset(of: \.traceTailOffset), 120)
+        XCTAssertEqual(Joint.offset(of: \.maxDisplacement), 124)
+        XCTAssertEqual(Joint.offset(of: \.initialLocalMatrix), 128)
+        XCTAssertEqual(Joint.offset(of: \.childRelativePrefix), 192)
     }
 
-    func testStructStride() {
-        // Stride must be 64 bytes (16-byte aligned, post angleLimit addition).
-        let expectedStride = 64
-        let actualStride = MemoryLayout<BoneParams>.stride
-
-        XCTAssertEqual(actualStride, expectedStride,
-                      "BoneParams stride mismatch! Expected \(expectedStride) bytes, got \(actualStride) bytes. " +
-                      "Metal expects 16-byte alignment for buffer arrays.")
+    func testColliderDescriptorLayout() {
+        typealias Collider = MemoryLayout<ReferenceColliderGPU>
+        XCTAssertEqual(Collider.stride, 48)
+        XCTAssertEqual(Collider.alignment, 16)
+        XCTAssertEqual(Collider.offset(of: \.p0), 0)
+        XCTAssertEqual(Collider.offset(of: \.p1), 16)
+        XCTAssertEqual(Collider.offset(of: \.radius), 32)
+        XCTAssertEqual(Collider.offset(of: \.shapeType), 36)
     }
 
-    func testStructAlignment() {
-        // SIMD3<Float> forces 16-byte alignment
-        let expectedAlignment = 16
-        let actualAlignment = MemoryLayout<BoneParams>.alignment
-
-        XCTAssertEqual(actualAlignment, expectedAlignment,
-                      "BoneParams alignment mismatch! Expected \(expectedAlignment) bytes, got \(actualAlignment) bytes.")
+    func testUploadedJointSettingsAndGravityNormalization() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal unavailable") }
+        var joints = (0..<4).map { VRMSpringJoint(node: $0) }
+        joints[1].gravityPower = 0.3
+        joints[1].gravityDir = [0, -2, 0]
+        joints[2].gravityPower = 1.5
+        joints[2].gravityDir = [1, -1, 0]
+        joints[2].stiffness = 0.35
+        joints[2].dragForce = 0.45
+        joints[2].hitRadius = 0.02
+        joints[2].angleLimit = 0.4
+        joints[3].gravityDir = .zero
+        let (_, system) = try SpringBoneTestFixtures.makePopulatedSystem(device: device, joints: joints)
+        let buffer = try XCTUnwrap(system.referenceState.jointDescsBuffer)
+        let uploaded = buffer.contents().bindMemory(to: ReferenceJointDescGPU.self, capacity: joints.count)
+        XCTAssertEqual(uploaded[0].gravityPower, 0)
+        XCTAssertEqual(uploaded[0].stiffness, 1)
+        XCTAssertEqual(uploaded[0].dragForce, 0.4)
+        XCTAssertEqual(uploaded[0].gravityDir, [0, -1, 0])
+        XCTAssertEqual(uploaded[1].gravityPower, 0.3, accuracy: 0.001)
+        XCTAssertEqual(simd_distance(uploaded[1].gravityDir, [0, -1, 0]), 0, accuracy: 1e-6)
+        XCTAssertEqual(uploaded[2].gravityPower, 1.5, accuracy: 0.001)
+        XCTAssertEqual(uploaded[2].stiffness, 0.35)
+        XCTAssertEqual(uploaded[2].dragForce, 0.45)
+        XCTAssertEqual(uploaded[2].hitRadius, 0.02)
+        XCTAssertEqual(uploaded[2].angleLimit, 0.4)
+        XCTAssertEqual(uploaded[2].gravityDir.x, 1 / sqrt(2), accuracy: 1e-6)
+        XCTAssertEqual(uploaded[2].gravityDir.y, -1 / sqrt(2), accuracy: 1e-6)
+        XCTAssertEqual(uploaded[2].gravityDir.z, 0, accuracy: 1e-6)
+        XCTAssertEqual(uploaded[3].gravityDir, [0, -1, 0])
     }
 
-    func testDefaultGravityValues() {
-        // Test that default initializer sets correct gravity values
-        let params = BoneParams(stiffness: 1.0, drag: 0.4, radius: 0.05, parentIndex: 0)
-
-        XCTAssertEqual(params.gravityPower, 1.0,
-                      "Default gravityPower should be 1.0 (full gravity)")
-        XCTAssertEqual(params.gravityDir, SIMD3<Float>(0, -1, 0),
-                      "Default gravityDir should be [0, -1, 0] (downward)")
-    }
-
-    func testDefaultColliderGroupMask() {
-        // Test that default collider group mask allows collision with all groups
-        let params = BoneParams(stiffness: 1.0, drag: 0.4, radius: 0.05, parentIndex: 0)
-
-        XCTAssertEqual(params.colliderGroupMask, 0xFFFFFFFF,
-                      "Default colliderGroupMask should be 0xFFFFFFFF (collide with all groups)")
-    }
-
-    func testCustomColliderGroupMask() {
-        // Test custom collider group mask for selective collision
-        let params = BoneParams(
-            stiffness: 1.0,
-            drag: 0.4,
-            radius: 0.05,
-            parentIndex: 0,
-            gravityPower: 1.0,
-            colliderGroupMask: 0b0011  // Only collide with groups 0 and 1
-        )
-
-        XCTAssertEqual(params.colliderGroupMask, 0b0011)
-        XCTAssertTrue(params.colliderGroupMask & (1 << 0) != 0, "Should collide with group 0")
-        XCTAssertTrue(params.colliderGroupMask & (1 << 1) != 0, "Should collide with group 1")
-        XCTAssertFalse(params.colliderGroupMask & (1 << 2) != 0, "Should NOT collide with group 2")
-    }
-
-    func testCustomGravityValues() {
-        // Test custom gravity parameters for hair/cloth
-        let hairParams = BoneParams(
-            stiffness: 1.0,
-            drag: 0.4,
-            radius: 0.05,
-            parentIndex: 0,
-            gravityPower: 0.3,           // Light gravity for floaty hair
-            gravityDir: SIMD3<Float>(0, -1, 0)
-        )
-
-        XCTAssertEqual(hairParams.gravityPower, 0.3, accuracy: 0.001)
-
-        let clothParams = BoneParams(
-            stiffness: 1.0,
-            drag: 0.4,
-            radius: 0.05,
-            parentIndex: 0,
-            gravityPower: 1.5,           // Heavy gravity for coat
-            gravityDir: SIMD3<Float>(0, -1, 0)
-        )
-
-        XCTAssertEqual(clothParams.gravityPower, 1.5, accuracy: 0.001)
-    }
-
-    func testMetalCompatibility() {
-        // This test documents the Metal shader struct layout
-        // Metal BoneParams has 8 fields with padding:
-        //   Offset 0:  float stiffness           (4 bytes)
-        //   Offset 4:  float drag                (4 bytes)
-        //   Offset 8:  float radius              (4 bytes)
-        //   Offset 12: uint parentIndex          (4 bytes)
-        //   Offset 16: float gravityPower        (4 bytes)
-        //   Offset 20: uint colliderGroupMask    (4 bytes)
-        //   Offset 24: (padding for float3)      (8 bytes)
-        //   Offset 32: float3 gravityDir         (12 bytes, padded to 16)
-        //   Offset 48: float angleLimit          (4 bytes)
-        //   Offset 52: (padding to 16-byte stride) (12 bytes)
-        //   Total: 64 bytes (16-byte aligned)
-        // angleLimit added for VRMC_springBone_extended_collider per-joint
-        // swing-cone clamp.
-
-        let layout = [
-            (offset: 0, field: "stiffness", bytes: 4),
-            (offset: 4, field: "drag", bytes: 4),
-            (offset: 8, field: "radius", bytes: 4),
-            (offset: 12, field: "parentIndex", bytes: 4),
-            (offset: 16, field: "gravityPower", bytes: 4),
-            (offset: 20, field: "colliderGroupMask", bytes: 4),
-            (offset: 32, field: "gravityDir", bytes: 12),  // padded to 16
-            (offset: 48, field: "angleLimit", bytes: 4),
-        ]
-
-        print("\nMetal Shader Layout:")
-        for item in layout {
-            print("  Offset \(item.offset): \(item.field) (\(item.bytes) bytes)")
+    func testUploadedColliderGroupSelectionAndOrder() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal unavailable") }
+        let colliders = (0..<3).map {
+            VRMCollider(node: 0, shape: .sphere(offset: [Float($0), 0, 0], radius: 0.05))
         }
-        print("  Total: 64 bytes (16-byte aligned)\n")
-
-        XCTAssertEqual(MemoryLayout<BoneParams>.stride, 64,
-                      "BoneParams must be 64 bytes to match Metal shader")
-    }
-
-    func testGravityDirectionNormalization() {
-        // Test that non-normalized directions can be handled
-        // (Normalization happens in SpringBoneComputeSystem, not in the struct)
-
-        let unnormalized = SIMD3<Float>(0, -2, 0)
-        let normalized = simd_length(unnormalized) > 0.001
-            ? simd_normalize(unnormalized)
-            : SIMD3<Float>(0, -1, 0)
-
-        // Per-component compare with accuracy tolerance: simd_normalize uses
-        // an rsqrt approximation on some Apple Silicon configurations, which
-        // can return 0.99999994 instead of exactly 1.0.
-        XCTAssertEqual(normalized.x, 0.0, accuracy: 1e-6,
-                      "Direction [0, -2, 0] should normalize to [0, -1, 0]")
-        XCTAssertEqual(normalized.y, -1.0, accuracy: 1e-6,
-                      "Direction [0, -2, 0] should normalize to [0, -1, 0]")
-        XCTAssertEqual(normalized.z, 0.0, accuracy: 1e-6,
-                      "Direction [0, -2, 0] should normalize to [0, -1, 0]")
-
-        let diagonal = SIMD3<Float>(1, -1, 0)
-        let normalizedDiagonal = simd_normalize(diagonal)
-
-        XCTAssertEqual(normalizedDiagonal.x, 0.707, accuracy: 0.01)
-        XCTAssertEqual(normalizedDiagonal.y, -0.707, accuracy: 0.01)
-        XCTAssertEqual(normalizedDiagonal.z, 0.0, accuracy: 0.01)
-    }
-
-    func testZeroGravityDirection() {
-        // Test that zero vector defaults to downward
-        let zero = SIMD3<Float>(0, 0, 0)
-        let defaultDir = simd_length(zero) > 0.001
-            ? simd_normalize(zero)
-            : SIMD3<Float>(0, -1, 0)  // Default downward
-
-        XCTAssertEqual(defaultDir, SIMD3<Float>(0, -1, 0),
-                      "Zero gravity direction should default to [0, -1, 0]")
+        for groups in [[], [2, 0], [0, 1, 2]] {
+            let (_, system) = try SpringBoneTestFixtures.makePopulatedSystem(
+                device: device, colliders: colliders, colliderGroups: groups)
+            let meta = try XCTUnwrap(system.referenceState.chainMeta.first)
+            let buffer = try XCTUnwrap(system.referenceState.chainColliderIndicesBuffer)
+            XCTAssertEqual(meta.colliderCount, groups.count)
+            let indices = buffer.contents().assumingMemoryBound(to: UInt32.self)
+            XCTAssertEqual((0..<meta.colliderCount).map { Int(indices[meta.colliderStart + $0]) }, groups)
+        }
     }
 
     // MARK: - Collider Struct Layout Tests
@@ -247,7 +154,7 @@ final class BoneParamsLayoutTests: XCTestCase {
     // MARK: - Collision Group Mask Tests
 
     func testCollisionGroupMaskBitOperations() {
-        // Simulate GPU collision group filtering logic
+        // Host collision group masks use one bit per group.
         let boneMask: UInt32 = 0b0101  // Groups 0 and 2
         let colliderMask0: UInt32 = 1 << 0  // Collider in group 0
         let colliderMask1: UInt32 = 1 << 1  // Collider in group 1

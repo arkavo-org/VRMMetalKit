@@ -34,8 +34,7 @@ import simd
 /// 4. Exact length-projected tail parity BEFORE colliders and AFTER EACH
 ///    collider on every link and every frame.
 /// 5. Checked-in golden signed tip traces across all schedules and gravity modes.
-/// 6. End-to-end `VRMRenderer` reference replay path and preservation of the
-///    default `.pbd` behavior.
+/// 6. End-to-end raw replay, fixed stepping, and continuity when switching modes.
 final class SpringBoneReferenceIntegrationTests: XCTestCase {
 
     private var device: MTLDevice!
@@ -342,67 +341,52 @@ final class SpringBoneReferenceIntegrationTests: XCTestCase {
         }
     }
 
-    // MARK: - 6. Default PBD Behavior Preserved
+    // MARK: - 6. Default stepping and raw conformance
 
     @MainActor
-    func testDefaultPBDModeIsPreservedAndDistinctFromReferenceMode() throws {
+    func testDefaultFixed60MatchesRawAt60AndInterpolatesAt30() throws {
         let renderer = VRMRenderer(device: device)
-        XCTAssertEqual(renderer.springBoneIntegrationMode, .pbd,
-            "Default integration mode must remain .pbd for existing clients")
+        XCTAssertEqual(renderer.springBoneIntegrationMode, .vrm1Fixed60)
+        XCTAssertEqual(renderer.springBoneCollisionPolicy, .automatic)
+        XCTAssertEqual(renderer.effectiveSpringBoneCollisionPolicy, .enhanced)
+        renderer.springBoneIntegrationMode = .vrm1Reference
+        XCTAssertEqual(renderer.effectiveSpringBoneCollisionPolicy, .standard)
 
-        // Run the same rig in .pbd vs .vrm1Reference and verify PBD stays deterministic
-        // and distinct from reference mode, and that dt == 0 is a no-op in reference mode.
-        let rigPBD1 = try makeCalibrationRig(gravityPower: 0.0, useCenter: true, includeColliders: false)
-        let rigPBD2 = try makeCalibrationRig(gravityPower: 0.0, useCenter: true, includeColliders: false)
-        let rigRef = try makeCalibrationRig(gravityPower: 0.0, useCenter: true, includeColliders: false)
+        func tips(raw: Bool, dt: Double) throws -> [SIMD3<Float>] {
+            let rig = try makeCalibrationRig(gravityPower: 0, useCenter: true, includeColliders: false)
+            let system = try SpringBoneComputeSystem(device: device)
+            if raw { system.integrationMode = .vrm1Reference }
+            XCTAssertEqual(system.integrationMode, raw ? .vrm1Reference : .vrm1Fixed60)
+            try system.populateSpringBoneData(model: rig.model)
+            let initial = SpringBoneTestFixtures.readBonePosition(model: rig.model, boneIndex: 2)
+            system.update(model: rig.model, deltaTime: 0)
+            system.waitForPendingFrame()
+            XCTAssertEqual(system.lastExecutedSubstepCount, 0)
+            XCTAssertEqual(SpringBoneTestFixtures.readBonePosition(model: rig.model, boneIndex: 2), initial)
 
-        let sysPBD1 = try SpringBoneComputeSystem(device: device)
-        try sysPBD1.populateSpringBoneData(model: rigPBD1.model)
-
-        let sysPBD2 = try SpringBoneComputeSystem(device: device)
-        try sysPBD2.populateSpringBoneData(model: rigPBD2.model)
-
-        let sysRef = try SpringBoneComputeSystem(device: device)
-        sysRef.integrationMode = .vrm1Reference
-        try sysRef.populateSpringBoneData(model: rigRef.model)
-
-        // Zero deltaTime in reference mode must be a strict no-op.
-        let preZeroTip = SpringBoneTestFixtures.readBonePosition(model: rigRef.model, boneIndex: 2)
-        sysRef.update(model: rigRef.model, deltaTime: 0.0, commandBuffer: nil)
-        sysRef.waitForPendingFrame()
-        let postZeroTip = SpringBoneTestFixtures.readBonePosition(model: rigRef.model, boneIndex: 2)
-        XCTAssertEqual(preZeroTip, postZeroTip, "deltaTime == 0 in .vrm1Reference must be a no-op")
-
-        var t: Double = 0
-        let dt: Double = 1.0 / 60.0
-        for _ in 0..<20 {
-            t += dt
-            applyRigPose(rig: rigPBD1, time: t, moveCenter: true, solveConstraints: true)
-            applyRigPose(rig: rigPBD2, time: t, moveCenter: true, solveConstraints: true)
-            applyRigPose(rig: rigRef, time: t, moveCenter: true, solveConstraints: true)
-
-            sysPBD1.update(model: rigPBD1.model, deltaTime: dt, commandBuffer: nil)
-            sysPBD1.waitForPendingFrame()
-            sysPBD1.writeBonesToNodes(model: rigPBD1.model)
-
-            sysPBD2.update(model: rigPBD2.model, deltaTime: dt, commandBuffer: nil)
-            sysPBD2.waitForPendingFrame()
-            sysPBD2.writeBonesToNodes(model: rigPBD2.model)
-
-            sysRef.update(model: rigRef.model, deltaTime: dt, commandBuffer: nil)
-            sysRef.waitForPendingFrame()
-            sysRef.writeBonesToNodes(model: rigRef.model)
+            return (1...20).map { frame in
+                applyRigPose(rig: rig, time: Double(frame) * dt, moveCenter: true, solveConstraints: true)
+                system.update(model: rig.model, deltaTime: dt)
+                system.waitForPendingFrame()
+                system.writeBonesToNodes(model: rig.model)
+                XCTAssertEqual(system.lastExecutedSubstepCount, raw ? 1 : Int((dt * 60).rounded()))
+                return SpringBoneTestFixtures.readBonePosition(model: rig.model, boneIndex: 2)
+            }
         }
 
-        let pbdTip1 = SpringBoneTestFixtures.readBonePosition(model: rigPBD1.model, boneIndex: 2)
-        let pbdTip2 = SpringBoneTestFixtures.readBonePosition(model: rigPBD2.model, boneIndex: 2)
-        let refTip = SpringBoneTestFixtures.readBonePosition(model: rigRef.model, boneIndex: 2)
-
-        XCTAssertEqual(pbdTip1.x.bitPattern, pbdTip2.x.bitPattern, "PBD mode must stay bit-deterministic")
-        XCTAssertEqual(pbdTip1.y.bitPattern, pbdTip2.y.bitPattern, "PBD mode must stay bit-deterministic")
-        XCTAssertEqual(pbdTip1.z.bitPattern, pbdTip2.z.bitPattern, "PBD mode must stay bit-deterministic")
-        XCTAssertGreaterThan(simd_distance(pbdTip1, refTip), 1e-3,
-            "PBD and VRMC_springBone 1.0 reference paths must remain distinct algorithms")
+        let fixed = try tips(raw: false, dt: 1.0 / 60)
+        let repeated = try tips(raw: false, dt: 1.0 / 60)
+        let raw = try tips(raw: true, dt: 1.0 / 60)
+        for i in fixed.indices {
+            for axis in 0..<3 {
+                XCTAssertEqual(fixed[i][axis].bitPattern, repeated[i][axis].bitPattern)
+                XCTAssertEqual(fixed[i][axis].bitPattern, raw[i][axis].bitPattern)
+            }
+        }
+        let fixed30 = try tips(raw: false, dt: 1.0 / 30)
+        let raw30 = try tips(raw: true, dt: 1.0 / 30)
+        let differences = zip(fixed30, raw30).map { simd_distance($0, $1) }
+        XCTAssertGreaterThan(try XCTUnwrap(differences.max()), 1e-3)
     }
 
     @MainActor
@@ -414,7 +398,7 @@ final class SpringBoneReferenceIntegrationTests: XCTestCase {
         renderer.enableSpringBone = true
         renderer.loadModelWithoutWarmup(rig.model)
 
-        // Opt in AFTER loadModelWithoutWarmup: didSet must seed reference state at frame 0.
+        // Switching immediately after load must preserve the initial pose.
         renderer.springBoneIntegrationMode = .vrm1Reference
 
         let cpu = try runCPUSimulation(
@@ -655,7 +639,7 @@ final class SpringBoneReferenceIntegrationTests: XCTestCase {
     }
 
     /// Finding 4: Cosmetic attachment chains must collide with bound host body colliders
-    /// in `.vrm1Reference` mode just as they do in `.pbd`.
+    /// in both reference stepping modes.
     func testCosmeticAttachmentChainCollidesWithHostBodyInReferenceMode() throws {
         let gltf = try JSONDecoder().decode(GLTFDocument.self, from: Data(#"{"asset":{"version":"2.0"}}"#.utf8))
         let humanoid = VRMHumanoid()
@@ -850,10 +834,8 @@ final class SpringBoneReferenceIntegrationTests: XCTestCase {
         }
     }
 
-    /// Finding 6: Switching `VRMRenderer.springBoneIntegrationMode` from `.vrm1Reference`
-    /// back to `.pbd` resets stale PBD root/center/interpolation state and clears `referenceState`.
     @MainActor
-    func testSwitchingBackFromReferenceToPBDResetsPBDStateCleanly() throws {
+    func testSwitchingFromRawToFixed60PreservesCenterSpaceHistory() throws {
         let rig = try makeCalibrationRig(gravityPower: 0.5, useCenter: true, includeColliders: false)
         var config = RendererConfig()
         config.synchronousSpringBone = true
@@ -861,8 +843,7 @@ final class SpringBoneReferenceIntegrationTests: XCTestCase {
         renderer.enableSpringBone = true
         renderer.loadModelWithoutWarmup(rig.model)
 
-        // Switch to reference mode and translate/rotate center + anchor far away so any
-        // stale pre-switch PBD center/root history would cause a huge jump if not reset.
+        // Exercise both center and anchor motion before switching at the held pose.
         renderer.springBoneIntegrationMode = .vrm1Reference
         var elapsed: Double = 0
         let dt: Double = 1.0 / 60.0
@@ -876,31 +857,31 @@ final class SpringBoneReferenceIntegrationTests: XCTestCase {
             cb.waitUntilCompleted()
         }
 
-        // Switch back to .pbd at the displaced pose. The setter is lock-free and
-        // defers teardown to the next simulation step under model.lock.
-        renderer.springBoneIntegrationMode = .pbd
-        XCTAssertNotNil(renderer.springBoneComputeSystem?.referenceState.currTailBuffer,
-            "Setter must not race the render thread by clearing referenceState outside model.lock")
-
-        // Step one PBD frame at the held pose: must clear referenceState under model.lock,
-        // stay finite, exact length, and near anchor (no phantom center delta or catapult).
+        let system = try XCTUnwrap(renderer.springBoneComputeSystem)
+        let current = try XCTUnwrap(system.referenceState.currTailBuffer)
+        let tails = current.contents().bindMemory(to: SIMD3<Float>.self, capacity: 3)
+        let before = [tails[1], tails[2]]
+        renderer.springBoneIntegrationMode = .vrm1Fixed60
+        XCTAssertTrue(system.referenceState.currTailBuffer === current)
         renderer.simulationDeltaTime = dt
-        guard let cb = commandQueue.makeCommandBuffer() else { throw XCTSkip("No CB") }
+        let cb = try XCTUnwrap(commandQueue.makeCommandBuffer())
         renderer.advanceSimulation(commandBuffer: cb)
         cb.commit()
         cb.waitUntilCompleted()
-
-        XCTAssertNil(renderer.springBoneComputeSystem?.referenceState.currTailBuffer,
-            "Switching back to .pbd must release referenceState GPU buffers on the next step")
-
+        XCTAssertNil(cb.error)
+        XCTAssertEqual(system.lastExecutedSubstepCount, 1)
+        XCTAssertTrue(system.referenceState.currTailBuffer === current)
+        let previous = try XCTUnwrap(system.referenceState.prevTailBuffer)
+        let history = previous.contents().bindMemory(to: SIMD3<Float>.self, capacity: 3)
+        XCTAssertEqual([history[1], history[2]], before)
         SpringBoneTestFixtures.assertNoNaNPositions(model: rig.model)
         let tipPos = SpringBoneTestFixtures.readBonePosition(model: rig.model, boneIndex: 2)
         let midPos = SpringBoneTestFixtures.readBonePosition(model: rig.model, boneIndex: 1)
         let rootPos = SpringBoneTestFixtures.readBonePosition(model: rig.model, boneIndex: 0)
         XCTAssertEqual(simd_distance(midPos, rootPos), 0.12, accuracy: 2e-3,
-            "First PBD frame after switching back from .vrm1Reference must preserve link 0 rest length")
+            "First fixed frame after switching back from .vrm1Reference must preserve link 0 rest length")
         XCTAssertEqual(simd_distance(tipPos, midPos), 0.10, accuracy: 2e-3,
-            "First PBD frame after switching back from .vrm1Reference must preserve link 1 rest length")
+            "First fixed frame after switching back from .vrm1Reference must preserve link 1 rest length")
     }
 
     /// A spring edit that keeps the bone count but moves the joints to other nodes pauses
@@ -939,10 +920,8 @@ final class SpringBoneReferenceIntegrationTests: XCTestCase {
             "After the rebuild, the old branch must receive no rotations")
     }
 
-    /// Reference mode must leave the layout the PBD solver state was built for in place:
-    /// an unrebuilt same-size reorder keeps PBD's generation, chain ranges and layouts as
-    /// allocated, and after the rebuild PBD drives the new chain with its own rest length.
-    func testUnrebuiltSameSizeReorderInReferenceModeLeavesPBDLayoutUntouched() throws {
+    /// A raw-to-fixed switch after rebuilding must keep the new layout and link lengths.
+    func testUnrebuiltRawReorderKeepsLayoutUntilRebuildAndSwitchToFixed60() throws {
         let rig = try makeTwoBranchRig()
         let system = try SpringBoneComputeSystem(device: device)
         system.integrationMode = .vrm1Reference
@@ -961,29 +940,26 @@ final class SpringBoneReferenceIntegrationTests: XCTestCase {
         XCTAssertEqual(system.physicsLayoutGeneration, generation,
             "Reference mode must not advance the layout generation for an unrebuilt edit")
         XCTAssertEqual(system.chainRanges, ranges,
-            "Reference mode must not rewrite PBD chain ranges for an unrebuilt edit")
+            "Reference mode must not rewrite chain ranges for an unrebuilt edit")
         XCTAssertEqual(system.committedLayout?.chains.map(\.chainKey), committedKeys,
             "Reference mode must not replace the committed layout for an unrebuilt edit")
         XCTAssertEqual(system.activeLayout?.chains.map(\.chainKey), committedKeys,
             "Reference mode must not adopt a layout with different joints without a rebuild")
 
         try system.rebuildSpringBoneData(model: rig.model, warmupNewChainSteps: 0)
-        system.integrationMode = .pbd
+        system.integrationMode = .vrm1Fixed60
         stepSystem(system, model: rig.model, frames: 10)
 
         SpringBoneTestFixtures.assertNoNaNPositions(model: rig.model)
         let head = SpringBoneTestFixtures.readBonePosition(model: rig.model, boneIndex: 0)
         let tail = SpringBoneTestFixtures.readBonePosition(model: rig.model, boneIndex: 1)
         XCTAssertEqual(simd_distance(head, tail), 0.30, accuracy: 2e-3,
-            "PBD must simulate the rebuilt long chain with its own 30 cm rest length")
+            "Fixed stepping must simulate the rebuilt long chain with its own 30 cm rest length")
         XCTAssertGreaterThan(simd_angle(rig.branchB0.rotation), 0.05,
-            "PBD must drive the rebuilt chain's nodes")
+            "Fixed stepping must drive the rebuilt chain's nodes")
     }
 
-    /// PBD's per-frame layout refresh must not adopt a same-size reorder either: until
-    /// `rebuildSpringBoneData`, the kinematic root stays on the chain whose parameters
-    /// and write-back PBD was populated for.
-    func testUnrebuiltSameSizeReorderInPBDModeKeepsCommittedLayout() throws {
+    func testUnrebuiltSameSizeReorderInFixed60KeepsCommittedLayout() throws {
         let rig = try makeTwoBranchRig()
         let system = try SpringBoneComputeSystem(device: device)
         try system.populateSpringBoneData(model: rig.model)
@@ -996,7 +972,7 @@ final class SpringBoneReferenceIntegrationTests: XCTestCase {
         stepSystem(system, model: rig.model, frames: 3)
 
         XCTAssertEqual(system.activeLayout?.chains.map(\.chainKey), committedKeys,
-            "PBD must not adopt a layout with different joints without a rebuild")
+            "Fixed stepping must not adopt a layout with different joints without a rebuild")
         let head = SpringBoneTestFixtures.readBonePosition(model: rig.model, boneIndex: 0)
         XCTAssertLessThan(simd_distance(head, rig.branchA0.worldPosition), 1e-4,
             "The kinematic root must follow the committed chain's root, not the edited one")
@@ -1009,9 +985,9 @@ final class SpringBoneReferenceIntegrationTests: XCTestCase {
         XCTAssertLessThan(simd_distance(rebuiltHead, rig.branchB0.worldPosition), 1e-4,
             "After the rebuild, the kinematic root must follow the new chain's root")
         XCTAssertEqual(simd_distance(rebuiltHead, rebuiltTail), 0.30, accuracy: 2e-3,
-            "After the rebuild, PBD must use the new chain's 30 cm rest length")
+            "After the rebuild, Fixed stepping must use the new chain's 30 cm rest length")
         XCTAssertGreaterThan(simd_angle(rig.branchB0.rotation), 0.05,
-            "After the rebuild, PBD must drive the new chain's nodes")
+            "After the rebuild, Fixed stepping must drive the new chain's nodes")
     }
 
     /// Reference warmup must not seed or dispatch a layout the installed buffers cannot
@@ -1333,10 +1309,7 @@ final class SpringBoneReferenceIntegrationTests: XCTestCase {
         }
     }
 
-    /// High-effort Findings 4 & 5: Setting `VRMRenderer.springBoneIntegrationMode`
-    /// while holding `model.lock` must not deadlock, and switching back to `.pbd`
-    /// on the async (shared command-buffer) render path must safely defer cleanup
-    /// and reset onto the command buffer without racing an in-flight frame.
+    /// Switching step schedules while holding the model lock must preserve in-flight tails.
     @MainActor
     func testSettingIntegrationModeUnderModelLockDoesNotDeadlockAndSwitchesSafelyAsync() throws {
         let rig = try makeCalibrationRig(gravityPower: 0.5, useCenter: true, includeColliders: false)
@@ -1349,7 +1322,7 @@ final class SpringBoneReferenceIntegrationTests: XCTestCase {
         // Setting the mode and trace flag while holding model.lock must return immediately (no deadlock).
         rig.model.withLock {
             renderer.springBoneIntegrationMode = .vrm1Reference
-            renderer.springBoneIntegrationMode = .pbd
+            renderer.springBoneIntegrationMode = .vrm1Fixed60
             renderer.springBoneIntegrationMode = .vrm1Reference
             renderer.captureSpringBoneReferenceTrace = true
         }
@@ -1366,11 +1339,10 @@ final class SpringBoneReferenceIntegrationTests: XCTestCase {
             cb.waitUntilCompleted()
         }
 
-        XCTAssertNotNil(renderer.springBoneComputeSystem?.referenceState.currTailBuffer)
-
-        // Switch back to .pbd while holding model.lock and step on the async path.
+        let system = try XCTUnwrap(renderer.springBoneComputeSystem)
+        let current = try XCTUnwrap(system.referenceState.currTailBuffer)
         rig.model.withLock {
-            renderer.springBoneIntegrationMode = .pbd
+            renderer.springBoneIntegrationMode = .vrm1Fixed60
             renderer.captureSpringBoneReferenceTrace = false
         }
         XCTAssertNotNil(renderer.springBoneComputeSystem?.referenceState.currTailBuffer,
@@ -1384,8 +1356,8 @@ final class SpringBoneReferenceIntegrationTests: XCTestCase {
             cb.waitUntilCompleted()
         }
 
-        XCTAssertNil(renderer.springBoneComputeSystem?.referenceState.currTailBuffer,
-            "Async step after switching back to .pbd must release referenceState buffers cleanly")
+        XCTAssertTrue(system.referenceState.currTailBuffer === current)
+        XCTAssertEqual(system.lastExecutedIntegrationMode, .vrm1Fixed60)
         SpringBoneTestFixtures.assertNoNaNPositions(model: rig.model)
         let rootPos = SpringBoneTestFixtures.readBonePosition(model: rig.model, boneIndex: 0)
         let midPos = SpringBoneTestFixtures.readBonePosition(model: rig.model, boneIndex: 1)

@@ -19,7 +19,7 @@ import XCTest
 import simd
 @testable import VRMMetalKit
 
-/// Covers high-stiffness PBD clamping, issue #529's calibrated 60 Hz response
+/// Covers high stiffness and the calibrated 60 Hz response
 /// across presentation rates and quality tiers, per-chain post-collision travel
 /// limits, and raw GPU solver position tracing.
 @MainActor
@@ -137,19 +137,8 @@ final class SpringBoneCalibrationAndLimitsTests: XCTestCase {
             numCapsules: 0
         )
         model.springBoneBuffers = buffers
-        model.springBoneGlobalParams = SpringBoneGlobalParams(
-            gravity: .zero,
-            dtSub: 1.0 / 60.0,
-            windAmplitude: 0.0,
-            windFrequency: 0.0,
-            windPhase: 0.0,
-            windDirection: SIMD3<Float>(1, 0, 0),
-            substeps: 1,
-            numBones: UInt32(totalBones),
-            numSpheres: colliderOffset != nil ? 1 : 0,
-            numCapsules: 0,
-            numPlanes: 0,
-            settlingFrames: 0
+        model.springBoneGlobalParams = SpringBoneTestFixtures.defaultGlobalParams(
+            numBones: totalBones, numSpheres: colliderOffset != nil ? 1 : 0
         )
 
         let tipNodes = lengths.indices.map { model.nodes[2 + $0 * 2] }
@@ -392,55 +381,53 @@ final class SpringBoneCalibrationAndLimitsTests: XCTestCase {
         )
     }
 
-    // MARK: - 1. Unclamped PBD Stiffness Blend Fix
+    // MARK: - High stiffness
 
-    /// High VRM 1.0 stiffness values (`> 6.67`, such as 10.8 or 20.0) previously
-    /// fed `stiffness * 0.15 > 1.0` into `mix(newPos, stiffnessTargetPos, factor)`
-    /// and inverted/overshot past rest every substep. With the clamp to `1.0`,
-    /// high stiffness converges monotonically to the rest pose without sign flip
-    /// or instability.
-    func testHighPBDStiffnessClampsWithoutOvershootOrInversion() throws {
-        for highStiffness: Float in [6.67, 10.8, 20.0, 100.0] {
-            let (model, _, _) = try makeTranslatedAnchorModel(
-                lengths: [0.07],
-                stiffness: highStiffness,
-                dragForce: 0.2
-            )
-            let system = try SpringBoneComputeSystem(device: device)
-            system.integrationMode = .pbd
-            system.quality = .ultra
-            try system.populateSpringBoneData(model: model)
+    func testHighStiffnessUsesLengthProjectedReferencePull() throws {
+        for stiffness: Float in [6.67, 10.8, 20, 100] {
+            for drag: Float in [0.2, 1] {
+                let (model, _, _) = try makeTranslatedAnchorModel(
+                    lengths: [0.07], stiffness: stiffness, dragForce: drag
+                )
+                let system = try SpringBoneComputeSystem(device: device)
+                try system.populateSpringBoneData(model: model)
 
-            // Displace the tip 3 cm in +X with zero initial velocity.
-            let buffers = try XCTUnwrap(model.springBoneBuffers)
-            let currPtr = try XCTUnwrap(buffers.bonePosCurr).contents().bindMemory(to: SIMD3<Float>.self, capacity: 2)
-            let prevPtr = try XCTUnwrap(buffers.bonePosPrev).contents().bindMemory(to: SIMD3<Float>.self, capacity: 2)
-            let restRoot = currPtr[0]
-            let displaced = restRoot + simd_normalize(SIMD3<Float>(0.03, -0.07, 0)) * 0.07
-            currPtr[1] = displaced
-            prevPtr[1] = displaced
+                // With no center node the live Verlet history is in world space.
+                let state = system.referenceState
+                let curr = try XCTUnwrap(state.currTailBuffer).contents()
+                    .bindMemory(to: SIMD3<Float>.self, capacity: 2)
+                let prev = try XCTUnwrap(state.prevTailBuffer).contents()
+                    .bindMemory(to: SIMD3<Float>.self, capacity: 2)
+                let root = curr[0]
+                let axis = SIMD3<Float>(0, -1, 0)
+                let displaced = root + simd_normalize(SIMD3<Float>(0.03, -0.07, 0)) * 0.07
+                curr[1] = displaced
+                prev[1] = displaced
+                var current = displaced
+                var previous = displaced
+                var prevAbsX = abs(displaced.x - root.x)
+                for _ in 0..<20 {
+                    let predicted = current + (current - previous) * (1 - drag) + axis * (stiffness / 60)
+                    previous = current
+                    current = root + simd_normalize(predicted - root) * 0.07
 
-            var prevAbsX = abs(displaced.x - restRoot.x)
-            for step in 0..<20 {
-                system.update(model: model, deltaTime: 1.0 / 60.0, commandBuffer: nil)
-                system.waitForPendingFrame()
-                let snap = system.latestSolverSnapshot()
-                let tip = snap[0].worldPositions[1]
-                let offsetX = tip.x - restRoot.x
-
-                XCTAssertTrue(tip.x.isFinite && tip.y.isFinite && tip.z.isFinite,
-                    "stiffness=\(highStiffness) step=\(step): non-finite position \(tip)")
-                // Must NEVER invert to the negative side of rest!
-                XCTAssertGreaterThanOrEqual(offsetX, -1e-4,
-                    "stiffness=\(highStiffness) step=\(step): inverted past rest (offsetX=\(offsetX))")
-                // Must converge monotonically (within tiny numerical tolerance).
-                XCTAssertLessThanOrEqual(abs(offsetX), prevAbsX + 1e-4,
-                    "stiffness=\(highStiffness) step=\(step): diverged from \(prevAbsX) to \(abs(offsetX))")
-                prevAbsX = abs(offsetX)
+                    system.update(model: model, deltaTime: 1.0 / 60)
+                    system.waitForPendingFrame()
+                    let chain = try XCTUnwrap(system.latestSolverSnapshot().first)
+                    let tip = chain.worldPositions[1]
+                    let offsetX = tip.x - root.x
+                    XCTAssertLessThan(simd_distance(tip, current), 1e-6)
+                    XCTAssertEqual(chain.segmentLength(at: 0), 0.07, accuracy: 1e-6)
+                    if drag == 1 {
+                        // Without inertia, even a pull much longer than the link
+                        // must approach rest monotonically from the same side.
+                        XCTAssertGreaterThanOrEqual(offsetX, -1e-4)
+                        XCTAssertLessThanOrEqual(abs(offsetX), prevAbsX + 1e-4)
+                    }
+                    prevAbsX = abs(offsetX)
+                }
+                XCTAssertLessThan(prevAbsX, 1e-4)
             }
-
-            XCTAssertLessThan(prevAbsX, 1e-4,
-                "stiffness=\(highStiffness): expected rapid convergence to rest, remaining offset=\(prevAbsX)")
         }
     }
 
@@ -502,54 +489,8 @@ final class SpringBoneCalibrationAndLimitsTests: XCTestCase {
         XCTAssertGreaterThan(f7, f9 + 0.15, "7 cm (\(f7) Hz) must oscillate faster than 9 cm (\(f9) Hz)")
     }
 
-    /// With a fixed 60 Hz PBD solver (`.medium`), 30, 60, and 120 Hz presentation
-    /// stay consistent; separately, changing the solver quality tier in `.pbd`
-    /// shifts frequency and peak displacement while `.vrm1Fixed60` stays invariant
-    /// across every active render quality tier.
-    func testSolverRateEffectInPBDVsQualityInvarianceInFixed60() throws {
+    func testFixed60ResponseIsInvariantAcrossQualityTiers() throws {
         let lengths: [Float] = [0.06, 0.07, 0.09]
-
-        // 1. Fixed 60 Hz PBD (.medium) across 30 / 60 / 120 Hz presentation.
-        let pbdMed30 = try runTranslatedAnchorSimulation(
-            lengths: lengths, mode: .pbd, quality: .medium, presentationHz: 30)
-        let pbdMed60 = try runTranslatedAnchorSimulation(
-            lengths: lengths, mode: .pbd, quality: .medium, presentationHz: 60)
-        let pbdMed120 = try runTranslatedAnchorSimulation(
-            lengths: lengths, mode: .pbd, quality: .medium, presentationHz: 120)
-
-        for i in lengths.indices {
-            // 30 Hz samples every second 60 Hz substep (and PBD seeds root interpolation on frame 1),
-            // so allow 1 mm for peak sampling while 120 Hz matches 60 Hz within 0.2 mm.
-            XCTAssertEqual(
-                pbdMed30.metricsByChain[i].peakDisplacementMeters,
-                pbdMed60.metricsByChain[i].peakDisplacementMeters,
-                accuracy: 1e-3,
-                "PBD .medium 30 Hz vs 60 Hz presentation peak displacement"
-            )
-            XCTAssertEqual(
-                pbdMed120.metricsByChain[i].peakDisplacementMeters,
-                pbdMed60.metricsByChain[i].peakDisplacementMeters,
-                accuracy: 2e-4,
-                "PBD .medium 120 Hz vs 60 Hz presentation peak displacement"
-            )
-        }
-
-        // 2. Changing solver rate in .pbd (.medium 60 Hz vs .ultra 120 Hz) changes frequency
-        //    and peak displacement (documented compatibility behavior from #529).
-        let pbdUltra60 = try runTranslatedAnchorSimulation(
-            lengths: lengths, mode: .pbd, quality: .ultra, presentationHz: 60)
-        let pbdMedFreq = try XCTUnwrap(pbdMed60.metricsByChain[1].estimatedFrequencyHz)
-        let pbdUltraFreq = try XCTUnwrap(pbdUltra60.metricsByChain[1].estimatedFrequencyHz)
-        XCTAssertGreaterThan(pbdUltraFreq, pbdMedFreq * 1.8,
-            "Documented .pbd compatibility behavior: .ultra 120 Hz (\(pbdUltraFreq) Hz) oscillates much faster than .medium 60 Hz (\(pbdMedFreq) Hz)")
-        XCTAssertLessThan(
-            pbdUltra60.metricsByChain[1].peakDisplacementMeters,
-            pbdMed60.metricsByChain[1].peakDisplacementMeters * 0.5,
-            "Documented .pbd compatibility behavior: .ultra peak displacement is much smaller than .medium"
-        )
-
-        // 3. Changing render quality tier across .low / .medium / .high / .ultra / .extreme
-        //    in .vrm1Fixed60 keeps the calibrated 60 Hz response bit/sub-micron invariant.
         let baseline = try runTranslatedAnchorSimulation(
             lengths: lengths, mode: .vrm1Fixed60, quality: .medium, presentationHz: 60)
         for tier: VRMConstants.SpringBoneQuality in [.low, .high, .ultra, .extreme] {
@@ -581,7 +522,7 @@ final class SpringBoneCalibrationAndLimitsTests: XCTestCase {
 
     /// Verifies that per-chain angular and linear displacement travel limits are
     /// enforced on the FINAL pose after collision push and exact length projection,
-    /// across `.pbd`, `.vrm1Reference`, and `.vrm1Fixed60`, without perturbing
+    /// across `.vrm1Reference` and `.vrm1Fixed60`, without perturbing
     /// unconstrained sibling chains.
     func testPerChainTravelLimitEnforcedAfterCollisionAndLengthProjection() throws {
         let boneLength: Float = 0.08
@@ -590,7 +531,7 @@ final class SpringBoneCalibrationAndLimitsTests: XCTestCase {
         let colliderOffset = SIMD3<Float>(-0.04, -boneLength, 0)
         let colliderRadius: Float = 0.09
 
-        for mode: VRMSpringBoneIntegrationMode in [.pbd, .vrm1Reference, .vrm1Fixed60] {
+        for mode: VRMSpringBoneIntegrationMode in [.vrm1Reference, .vrm1Fixed60] {
             // 1. Unconstrained baseline proves the collider pushes well past 15° (> 20 mm).
             let (unboundedModel, _, _) = try makeTranslatedAnchorModel(
                 lengths: [boneLength, boneLength],
@@ -692,13 +633,9 @@ final class SpringBoneCalibrationAndLimitsTests: XCTestCase {
         }
     }
 
-    // MARK: - 4. Issue #529: Solver Trace Reveals Sub-Millimetre Decay Hidden by PBD Writeback Deadzone
+    // MARK: - Trace and writeback
 
-    /// Verifies that `springBoneSolverTrace` / `latestSpringBoneSolverSnapshot` exposes
-    /// the raw GPU solver positions during the tail of free decay in `.pbd` mode even
-    /// when PBD's rotation writeback threshold (`dotProduct > 0.9998`, ~1.4–1.8 mm on
-    /// 7–9 cm chains) snaps the written-back `VRMNode.worldPosition` straight to rest.
-    func testSolverTraceExposesSubMillimetreDecayPastPBDWritebackDeadzone() throws {
+    func testSolverTraceAndWrittenPoseAgreeDuringSubMillimetreDecay() throws {
         let boneLength: Float = 0.09
         let (model, anchor, tipNodes) = try makeTranslatedAnchorModel(
             lengths: [boneLength],
@@ -709,13 +646,13 @@ final class SpringBoneCalibrationAndLimitsTests: XCTestCase {
         config.enableContactShadows = false
         let renderer = VRMRenderer(device: device, config: config)
         renderer.enableSpringBone = true
-        renderer.springBoneIntegrationMode = .pbd
+        renderer.springBoneIntegrationMode = .vrm1Fixed60
         renderer.springBoneQuality = .medium
         renderer.recordSpringBoneSolverTrace = true
         renderer.clearSpringBoneSolverTrace()
         renderer.loadModelWithoutWarmup(model)
 
-        var framesWhereNodeSnappedToZeroButSolverStillDecaying = 0
+        var submillimetreFrames = 0
         let dt: Double = 1.0 / 60.0
         for frame in 1...120 {
             let t = Double(frame) * dt
@@ -734,16 +671,16 @@ final class SpringBoneCalibrationAndLimitsTests: XCTestCase {
             let nodeRestTip = snap.restWorldPositions[1]
             let nodeDisp = simd_distance(tipNodes[0].worldPosition, nodeRestTip)
 
-            if t > 0.15 && nodeDisp < 1e-5 && solverDisp > 0.0002 {
-                framesWhereNodeSnappedToZeroButSolverStillDecaying += 1
+            if t > 0.15 && solverDisp > 0.0002 && solverDisp < 0.001 {
+                submillimetreFrames += 1
+                XCTAssertEqual(nodeDisp, solverDisp, accuracy: 1e-5)
+                XCTAssertLessThan(simd_distance(tipNodes[0].worldPosition, snap.worldPositions[1]), 1e-5)
+                XCTAssertEqual(renderer.springBoneSolverTrace.last?.chains.first, snap)
             }
         }
 
         XCTAssertEqual(renderer.springBoneSolverTrace.count, 120)
-        XCTAssertGreaterThan(
-            framesWhereNodeSnappedToZeroButSolverStillDecaying, 0,
-            "Solver trace must expose sub-millimetre free decay in frames where PBD's rotation writeback threshold snaps the node to exact rest"
-        )
+        XCTAssertGreaterThan(submillimetreFrames, 0)
     }
 
     func testWarmupRefreshesLimitsAcrossEditsAndModelReplacement() throws {
@@ -808,7 +745,7 @@ final class SpringBoneCalibrationAndLimitsTests: XCTestCase {
         XCTAssertEqual(added.segmentSwingAngleRadians(at: 0) * 180 / .pi, 7, accuracy: 0.1)
     }
 
-    func testPBDTravelConeFollowsCorrectedParentAcrossSteps() throws {
+    func testTravelConeFollowsCorrectedParentAcrossSteps() throws {
         let (model, _, tips) = try makeTranslatedAnchorModel(lengths: [0.08], stiffness: 0)
         let end = VRMNode(index: 3, gltfNode: GLTFNode(name: "end", translation: [0, -0.08, 0]))
         end.parent = tips[0]
@@ -822,10 +759,10 @@ final class SpringBoneCalibrationAndLimitsTests: XCTestCase {
         system.quality = .medium
         system.setChainTravelLimits([0: .angle(degrees: 12)])
         try system.rebuildSpringBoneData(model: model, warmupNewChainSteps: 0)
-        let buffers = try XCTUnwrap(model.springBoneBuffers)
+        let state = system.referenceState
         let limit = Float.pi / 15
         for _ in 0..<3 {
-            for buffer in [buffers.bonePosCurr, buffers.bonePosPrev] {
+            for buffer in [state.currTailBuffer, state.prevTailBuffer] {
                 let p = try XCTUnwrap(buffer).contents().bindMemory(to: SIMD3<Float>.self, capacity: 3)
                 p[1] = p[0] + SIMD3<Float>(sin(limit), -cos(limit), 0) * 0.08
                 p[2] = p[1] + SIMD3<Float>(-sin(limit), -cos(limit), 0) * 0.08
@@ -840,6 +777,40 @@ final class SpringBoneCalibrationAndLimitsTests: XCTestCase {
             XCTAssertEqual(acos(simd_dot(first, second)), limit, accuracy: 0.001)
             XCTAssertEqual(chain.segmentSwingAngleRadians(at: 1), limit, accuracy: 0.001)
             XCTAssertEqual(chain.segmentLength(at: 1), 0.08, accuracy: 1e-5)
+        }
+    }
+
+    func testFixed60RetainsTwelveTicksAcrossTwoHundredMillisecondStall() throws {
+        func replay(_ intervals: [Double]) throws -> [VRMSpringBoneChainSolverSnapshot] {
+            let (model, anchor, _) = try makeTranslatedAnchorModel(lengths: [0.06, 0.07, 0.09])
+            let system = try SpringBoneComputeSystem(device: device)
+            try system.populateSpringBoneData(model: model)
+            var elapsed = 0.0
+            var ticks = 0
+            for dt in intervals {
+                elapsed += dt
+                anchor.translation.x = Float(elapsed) * 0.6
+                model.updateNodeTransforms()
+                let cb = try SpringBoneTestFixtures.runFrame(
+                    system: system, model: model, commandQueue: commandQueue, deltaTime: dt)
+                XCTAssertNil(cb.error)
+                ticks += system.lastExecutedSubstepCount
+            }
+            XCTAssertEqual(ticks, 12)
+            let result = system.latestSolverSnapshot()
+            XCTAssertEqual(result.count, 3)
+            return result
+        }
+
+        let control = try replay(Array(repeating: 1.0 / 60, count: 12))
+        for schedule in [[0.2], Array(repeating: 1.0 / 90, count: 18),
+                         [0.005, 0.029, 0.011, 0.024, 0.131]] {
+            let observed = try replay(schedule)
+            for (actual, expected) in zip(observed, control) {
+                XCTAssertLessThan(simd_distance(actual.worldPositions[1], expected.worldPositions[1]), 1e-6)
+                XCTAssertLessThan(simd_distance(actual.previousWorldPositions[1], expected.previousWorldPositions[1]), 1e-6)
+                XCTAssertEqual(actual.worldPositions[0].x, 0.12, accuracy: 1e-6)
+            }
         }
     }
 
@@ -939,7 +910,7 @@ final class SpringBoneCalibrationAndLimitsTests: XCTestCase {
     }
 
     func testAsyncTracePublishesMatchingCompletedFramesAndIgnoresClearedRecordings() throws {
-        for mode: VRMSpringBoneIntegrationMode in [.pbd, .vrm1Reference, .vrm1Fixed60] {
+        for mode: VRMSpringBoneIntegrationMode in [.vrm1Reference, .vrm1Fixed60] {
             let (model, anchor, _) = try makeTranslatedAnchorModel(lengths: [0.08])
             let renderer = VRMRenderer(device: device)
             renderer.enableSpringBone = true
@@ -976,7 +947,7 @@ final class SpringBoneCalibrationAndLimitsTests: XCTestCase {
                 let expected = Float(index + 1) * 0.01
                 let chain = try XCTUnwrap(sample.chains.first)
                 XCTAssertEqual(sample.time, Double(index + 1) / 60, accuracy: 1e-6)
-                XCTAssertEqual(sample.substepsExecuted, mode == .pbd ? 2 : 1)
+                XCTAssertEqual(sample.substepsExecuted, 1)
                 XCTAssertEqual(chain.integrationMode, mode)
                 XCTAssertEqual(chain.worldPositions[0].x, expected, accuracy: 1e-5)
                 XCTAssertEqual(chain.restWorldPositions[0].x, expected, accuracy: 1e-5)
@@ -1015,7 +986,7 @@ final class SpringBoneCalibrationAndLimitsTests: XCTestCase {
         }
         try advance()
         let first = try XCTUnwrap(renderer.springBoneSolverTrace.last)
-        XCTAssertEqual(first.substepsExecuted, 2)
+        XCTAssertEqual(first.substepsExecuted, 1)
         renderer.springBoneQuality = .off
         anchor.translation.x = 0.01
         model.updateNodeTransforms()
@@ -1024,10 +995,16 @@ final class SpringBoneCalibrationAndLimitsTests: XCTestCase {
         XCTAssertEqual(renderer.latestSpringBoneSolverSnapshot, first.chains)
         renderer.springBoneQuality = .ultra
         renderer.resetPhysics()
+        renderer.simulationDeltaTime = 1.0 / 120
         try advance()
+        XCTAssertEqual(renderer.springBoneSolverTrace.last?.substepsExecuted, 0)
         XCTAssertTrue(renderer.latestSpringBoneSolverSnapshot.isEmpty)
         try advance()
+        XCTAssertEqual(renderer.springBoneSolverTrace.last?.substepsExecuted, 1)
         XCTAssertEqual(renderer.latestSpringBoneSolverSnapshot.count, 1)
+        let reset = try XCTUnwrap(renderer.latestSpringBoneSolverSnapshot.first)
+        XCTAssertEqual(reset.worldPositions[0].x, 0.01, accuracy: 1e-6)
+        XCTAssertLessThan(reset.tipDisplacementFromRest, 1e-6)
         model.springBone?.springs.removeAll()
         try renderer.commitSpringBoneChanges()
         XCTAssertTrue(renderer.latestSpringBoneSolverSnapshot.isEmpty)
@@ -1036,7 +1013,8 @@ final class SpringBoneCalibrationAndLimitsTests: XCTestCase {
     // MARK: - 5. Policy & Codable Sanity
 
     func testFixed60CollisionPolicyResolutionAndValueTypes() throws {
-        XCTAssertEqual(VRMSpringBoneCollisionPolicy.automatic.resolved(for: .vrm1Fixed60), .standard)
+        XCTAssertEqual(VRMSpringBoneCollisionPolicy.automatic.resolved(for: .vrm1Fixed60), .enhanced)
+        XCTAssertEqual(VRMSpringBoneCollisionPolicy.automatic.resolved(for: .vrm1Reference), .standard)
         XCTAssertEqual(VRMSpringBoneCollisionPolicy.standard.resolved(for: .vrm1Fixed60), .standard)
         XCTAssertEqual(VRMSpringBoneCollisionPolicy.enhanced.resolved(for: .vrm1Fixed60), .enhanced)
 

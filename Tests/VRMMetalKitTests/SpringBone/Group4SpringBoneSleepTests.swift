@@ -27,6 +27,77 @@ final class Group4SpringBoneSleepTests: XCTestCase {
     private let threshold: Float = 0.001
     private let delay = 5
 
+    func testSleepingParentSuppliesCurrentTransformsToEligibleNestedChain() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("No Metal device") }
+        let queue = try XCTUnwrap(device.makeCommandQueue())
+        let model = try SpringBoneTestFixtures.makeVerticalChain(device: device, boneCount: 4)
+        var parent = VRMSpring(name: "Internal")
+        parent.excludeSyntheticColliders = true
+        parent.joints = [VRMSpringJoint(node: 0), VRMSpringJoint(node: 1)]
+        var child = VRMSpring(name: "Tassel")
+        child.joints = [VRMSpringJoint(node: 2), VRMSpringJoint(node: 3)]
+        var springs = VRMSpringBone()
+        springs.springs = [child, parent]
+        model.springBone = springs
+        try model.initializeSpringBoneGPUSystem(device: device, augmentColliders: false)
+        let system = try SpringBoneComputeSystem(device: device)
+        try system.populateSpringBoneData(model: model)
+        try SpringBoneTestFixtures.runFrames(20, system: system, model: model, commandQueue: queue)
+        XCTAssertEqual(system.testChainAsleep, [true, true])
+
+        let prop = SphereCollider(center: [0.01, 0.7, 0], radius: 0.03)
+        system.setExternalColliders(ForeignColliderSnapshot(spheres: [prop], capsules: []))
+        // Read the parent matrix from slots that never received the original pose.
+        for slot in 1..<SpringBoneBuffers.maxBufferedFrames {
+            let cb = try XCTUnwrap(queue.makeCommandBuffer())
+            var encoder: MTLComputeCommandEncoder?
+            system.updateSharingEncoder(model: model, deltaTime: 1.0 / 60.0, commandBuffer: cb,
+                                        sharedEncoder: &encoder, frameBufferSlot: slot)
+            encoder?.endEncoding()
+            cb.commit()
+            cb.waitUntilCompleted()
+            XCTAssertEqual(cb.status, .completed)
+            XCTAssertEqual(system.testChainAsleep, [false, true])
+            let chain = try XCTUnwrap(system.latestSolverSnapshot().first)
+            XCTAssertEqual(chain.worldPositions[0].y, 0.8, accuracy: 1e-6)
+            XCTAssertEqual(chain.restWorldPositions[0].y, 0.8, accuracy: 1e-6)
+            XCTAssertLessThan(chain.worldPositions[1].x, -0.01)
+        }
+        system.setExternalColliders(ForeignColliderSnapshot())
+        try SpringBoneTestFixtures.runFrames(200, system: system, model: model, commandQueue: queue)
+        XCTAssertEqual(system.testChainAsleep, [true, true])
+        model.nodes[0].translation.x += 0.05
+        model.nodes[0].updateWorldTransform()
+        try SpringBoneTestFixtures.runFrame(system: system, model: model, commandQueue: queue)
+        XCTAssertEqual(system.testChainAsleep, [false, false])
+    }
+
+    func testMovingCenterWakesChainWithStationaryRoot() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("No Metal device") }
+        let queue = try XCTUnwrap(device.makeCommandQueue())
+        let model = try SpringBoneTestFixtures.makeVerticalChain(device: device, boneCount: 3)
+        model.nodes[1].children.removeAll()
+        model.nodes[2].parent = nil
+        model.nodes[2].updateWorldTransform()
+        var spring = VRMSpring(name: "Centered")
+        spring.center = 2
+        spring.joints = [VRMSpringJoint(node: 0), VRMSpringJoint(node: 1)]
+        var springs = VRMSpringBone()
+        springs.springs = [spring]
+        model.springBone = springs
+        try model.initializeSpringBoneGPUSystem(device: device, augmentColliders: false)
+        let system = try SpringBoneComputeSystem(device: device)
+        try system.populateSpringBoneData(model: model)
+        try SpringBoneTestFixtures.runFrames(20, system: system, model: model, commandQueue: queue)
+        XCTAssertEqual(system.testChainAsleep, [true])
+        model.nodes[2].translation.x += 0.02
+        model.nodes[2].updateWorldTransform()
+        try SpringBoneTestFixtures.runFrame(system: system, model: model, commandQueue: queue)
+        XCTAssertEqual(system.testChainAsleep, [false])
+        let chain = try XCTUnwrap(system.latestSolverSnapshot().first)
+        XCTAssertGreaterThan(chain.worldPositions[1].x, 0.01)
+    }
+
     func testVelocitiesComeFromCompletedSnapshots() {
         let curr: [SIMD3<Float>] = [
             SIMD3(0, 0, 0), SIMD3(0, 0.01, 0), SIMD3(0, 0.02, 0),
@@ -124,7 +195,6 @@ final class Group4SpringBoneSleepTests: XCTestCase {
         try model.initializeSpringBoneGPUSystem(device: device)
         let system = try SpringBoneComputeSystem(device: device)
         try system.populateSpringBoneData(model: model)
-        model.springBoneGlobalParams?.settlingFrames = 0
         XCTAssertGreaterThan(system.testChainAsleep.count, 1, "fixture needs multiple spring chains")
 
         let queue = device.makeCommandQueue()!
@@ -183,7 +253,6 @@ final class Group4SpringBoneSleepTests: XCTestCase {
         try model.initializeSpringBoneGPUSystem(device: device)
         let system = try SpringBoneComputeSystem(device: device)
         try system.populateSpringBoneData(model: model)
-        model.springBoneGlobalParams?.settlingFrames = 0
         system.sleepDelayFrames = 1
 
         let queue = device.makeCommandQueue()!
@@ -213,7 +282,6 @@ final class Group4SpringBoneSleepTests: XCTestCase {
         try model.initializeSpringBoneGPUSystem(device: device)
         let system = try SpringBoneComputeSystem(device: device)
         try system.populateSpringBoneData(model: model)
-        model.springBoneGlobalParams?.settlingFrames = 0
         system.sleepThreshold = 0
 
         let queue = device.makeCommandQueue()!
@@ -260,7 +328,6 @@ final class Group4SpringBoneSleepTests: XCTestCase {
         try model.initializeSpringBoneGPUSystem(device: device)
         let system = try SpringBoneComputeSystem(device: device)
         try system.populateSpringBoneData(model: model)
-        model.springBoneGlobalParams?.settlingFrames = 0
         let springBone = try XCTUnwrap(model.springBone)
         XCTAssertFalse(springBone.colliders.isEmpty, "fixture needs authored colliders")
 

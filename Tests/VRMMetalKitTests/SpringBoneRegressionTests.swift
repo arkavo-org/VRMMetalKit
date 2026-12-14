@@ -13,43 +13,9 @@ import Metal
 import simd
 @testable import VRMMetalKit
 
-/// Local regression gate for the SpringBone equilibrium described in #162.
-///
-/// The parser quirk in `VRMExtensionParser.parseSecondaryAnimation`
-/// (forcing `gravityPower=0 → 1.0` for VRM 0.x) and the upward-only
-/// inertia compensation block in the `springBonePredict` Metal kernel
-/// (re-enabled in PR #143) form a load-bearing combination. Touching either in isolation
-/// has historically broken hair behavior on AvatarSample_A. This test
-/// freezes a *summary characterization* of currently shipping behavior so
-/// any future spring-bone change must either preserve it or knowingly
-/// regenerate the baseline.
-///
-/// **Determinism trick.** The renderer derives spring `deltaTime` from
-/// `CACurrentMediaTime()` and clamps it to a max of `1/30 s`. Offscreen
-/// 64×64 frames complete in under a millisecond, so without help the
-/// real per-frame dt is sub-ms and varies wildly between runs. The
-/// test deliberately blocks for ≥ 35 ms before each render so dt
-/// always saturates the clamp at exactly `1/30 s`. With dt fixed,
-/// substep count and timing are deterministic and trajectories are
-/// reproducible across runs.
-///
-/// In practice, with dt pinned, two back-to-back regenerations produce
-/// byte-identical CSVs to 6-decimal precision (sub-µm), so any GPU
-/// threadgroup-order noise is well below the format's resolution. The
-/// gate uses per-bone **mean world position** averaged over the full
-/// 4-second simulation, with a 1 mm tolerance — generous against any
-/// future hardware that's noisier than current Apple Silicon, but
-/// tight enough to flag the multi-cm equilibrium shifts that
-/// real spring-bone changes produce.
-///
-/// The test is **not** a correctness assertion against any other VRM
-/// implementation — that's QA's vrm-conformance suite. This is a
-/// same-model characterization test.
-///
-/// **Regenerating the baseline.** When an intentional spring-bone change
-/// lands, set `VRM162_REGENERATE_BASELINE=1` and re-run the test once.
-/// The current summary is written to the source-tree CSV; commit it
-/// alongside the change with an explanation.
+/// All active quality tiers must reproduce the same four-second head-shake
+/// trajectory. The golden records the per-bone mean under fixed 60 Hz integration
+/// and enhanced protection, with one initial tick followed by two per frame.
 final class SpringBoneRegressionTests: XCTestCase {
 
     private var device: MTLDevice!
@@ -61,53 +27,37 @@ final class SpringBoneRegressionTests: XCTestCase {
         self.device = device
     }
 
-    /// Per-axis tolerance for mean-position comparison. With deltaTime
-    /// pinned to the renderer's 1/30 s clamp, back-to-back runs are
-    /// byte-identical to 6-decimal precision (sub-µm) on Apple Silicon.
-    /// 1 mm is loose enough to absorb plausibly noisier hardware while
-    /// still flagging the multi-cm shifts real spring-bone changes
-    /// produce.
     private static let meanTolerance: Float = 0.001
+    private static let resource = "avatar_a_fixed60"
 
-    /// Minimum wall-clock between frames to force the renderer's
-    /// `deltaTime` clamp to engage. 1/30 s + a few ms slack.
-    private static let minFrameIntervalNanos: UInt64 = 35_000_000
-
-    /// Ultra (120 Hz) — the default tier and the historical baseline.
     @MainActor
     func testAvatarSampleASpringBoneTrajectoryMatchesBaseline() async throws {
-        try await runTierRegression(quality: .ultra, resource: "avatar_a_baseline")
+        try await runTierRegression(quality: .ultra)
     }
 
-    // Per-quality-tier frozen baselines (#319). Each preset has its OWN golden:
-    // the PBD stiffness blend is dt-independent, so stiffness-per-wall-second
-    // scales with substep rate — the tiers legitimately differ and CANNOT be
-    // asserted equal to ultra. These guard each tier's own trajectory (e.g. the
-    // #316 dtSub fix is correct at ultra but changes non-ultra dynamics).
+    @MainActor
+    func testExtremeTierTrajectoryMatchesBaseline() async throws {
+        try await runTierRegression(quality: .extreme)
+    }
 
     @MainActor
     func testHighTierTrajectoryMatchesBaseline() async throws {
-        try await runTierRegression(quality: .high, resource: "avatar_a_baseline_high")
+        try await runTierRegression(quality: .high)
     }
 
     @MainActor
     func testMediumTierTrajectoryMatchesBaseline() async throws {
-        try await runTierRegression(quality: .medium, resource: "avatar_a_baseline_medium")
+        try await runTierRegression(quality: .medium)
     }
 
     @MainActor
     func testLowTierTrajectoryMatchesBaseline() async throws {
-        try await runTierRegression(quality: .low, resource: "avatar_a_baseline_low")
+        try await runTierRegression(quality: .low)
     }
 
-    /// Shared per-tier capture → (regenerate | compare) against `resource`.csv.
-    /// Set `VRM_REGENERATE_BASELINE=1` to (re)write the baselines instead of
-    /// comparing.
     @MainActor
-    private func runTierRegression(
-        quality: VRMConstants.SpringBoneQuality,
-        resource: String
-    ) async throws {
+    private func runTierRegression(quality: VRMConstants.SpringBoneQuality) async throws {
+        let resource = Self.resource
         let modelPath = getTestVRM10ModelPath()
         try requireFixture(modelPath, hint: testVRM10Filename)
 
@@ -118,6 +68,7 @@ final class SpringBoneRegressionTests: XCTestCase {
 
         let env = ProcessInfo.processInfo.environment
         if env["VRM_REGENERATE_BASELINE"] == "1" || env["VRM162_REGENERATE_BASELINE"] == "1" {
+            guard quality == .ultra else { return }
             let outPath = baselineSourcePath(resource: resource)
             try writeBaseline(summaries: observed, to: outPath)
             print("[SpringBoneRegression] Regenerated \(resource).csv (\(observed.count) bones, \(quality))")
@@ -149,9 +100,11 @@ final class SpringBoneRegressionTests: XCTestCase {
         config.sampleCount = 1
         config.strict = .off
         let renderer = VRMRenderer(device: device, config: config)
-        renderer.loadModel(model)
+        XCTAssertEqual(renderer.springBoneIntegrationMode, .vrm1Fixed60)
+        XCTAssertEqual(renderer.effectiveSpringBoneCollisionPolicy, .enhanced)
         renderer.enableSpringBone = true
         renderer.springBoneQuality = quality
+        renderer.loadModel(model)
         renderer.viewMatrix = matrix_identity_float4x4
         renderer.projectionMatrix = matrix_identity_float4x4
 
@@ -175,14 +128,7 @@ final class SpringBoneRegressionTests: XCTestCase {
         let dt: Float = 1.0 / fps
 
         for frameIndex in 0..<frameCount {
-            // Pin renderer's wall-clock-derived spring deltaTime to its
-            // 1/30 s clamp by holding off this frame for ≥ 35 ms.
-            // Skipped on the first frame (renderer uses 1/60 s default
-            // when lastUpdateTime is zero).
-            if frameIndex > 0 {
-                try await Task.sleep(nanoseconds: Self.minFrameIntervalNanos)
-            }
-
+            renderer.simulationDeltaTime = frameIndex == 0 ? 1.0 / 60 : 1.0 / 30
             player.update(deltaTime: dt, model: model)
 
             guard let cb = queue.makeCommandBuffer() else {
@@ -204,9 +150,8 @@ final class SpringBoneRegressionTests: XCTestCase {
                 commandBuffer: cb, renderPassDescriptor: rpd
             )
             cb.commit()
-            while cb.status != .completed && cb.status != .error {
-                await Task.yield()
-            }
+            await cb.completed()
+            XCTAssertNil(cb.error)
 
             dumper.recordFrame(
                 model: model,
@@ -218,8 +163,7 @@ final class SpringBoneRegressionTests: XCTestCase {
         return dumper.inMemorySamples
     }
 
-    /// 1 Hz, ±15° head shake around Y. Cyclic input that exercises both
-    /// the parser quirk (gravityPower) and inertia compensation paths.
+    /// 1 Hz, ±15° head shake around Y.
     private func makeHeadShakeClip(durationSeconds: Float) -> AnimationClip {
         var clip = AnimationClip(duration: durationSeconds)
         let amplitudeRad: Float = .pi / 12     // 15°
@@ -237,9 +181,6 @@ final class SpringBoneRegressionTests: XCTestCase {
 
     // MARK: - Per-bone summary
 
-    /// Per-bone mean-position summary. Mean averages out phase jitter
-    /// from wall-clock-derived spring deltaTime while moving when the
-    /// equilibrium genuinely drifts.
     fileprivate struct BoneSummary {
         let bone: String
         let meanX: Float

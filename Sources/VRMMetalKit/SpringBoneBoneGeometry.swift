@@ -144,7 +144,7 @@ enum SpringBoneBoneGeometry {
     /// bone (or a VRoid `*_Bust` / `*_Breast` node), emit a synthetic sphere that
     /// copies the authored `node`, `offset`, and `radius` VERBATIM. The twin
     /// lands in the synthetic group, which is the ONLY group the compute path
-    /// sweeps (`SpringBoneCollision.metal`, CLAUDE.md §4): the authored discrete
+    /// sweeps (`SpringBoneReference.metal`, CLAUDE.md §4): the authored discrete
     /// spheres are entry-blind and eject a strand that drifted past the sphere
     /// centre out the FRONT of the breast mesh, while the co-located swept twin
     /// clamps a fast tunnel-in at the entry surface before it can get there.

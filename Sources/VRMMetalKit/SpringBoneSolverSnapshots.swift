@@ -31,7 +31,6 @@ struct SpringBoneSolverGeometry: Sendable {
         let local: float4x4
         let child: SIMD3<Float>
         let prefix: float4x4
-        let pbdRestAxis: SIMD3<Float>
     }
 
     var joints: [Joint] = []
@@ -75,7 +74,6 @@ struct SpringBoneSolverFrame: Sendable {
             let root = roots[index]
             var restParent = root.parent
             var solvedParent = root.parent
-            var orientation = SpringBoneComputeSystem.parentRotation(root.parent)
             var rest: [SIMD3<Float>] = []
             var axes: [SIMD3<Float>] = []
             var lengths = Array(geometry.restLengths[range])
@@ -92,30 +90,20 @@ struct SpringBoneSolverFrame: Sendable {
                 guard i + 1 < range.upperBound else { continue }
                 restParent = restWorld * joint.prefix
 
-                if mode.usesReferenceSolver {
-                    let initial = solvedParent * local
-                    let offset = (initial * SIMD4<Float>(joint.child, 0)).xyz
-                    let radius = simd_length(offset)
-                    axes.append(radius > 1e-7 ? offset / radius : SIMD3<Float>(0, -1, 0))
-                    lengths[i + 1 - range.lowerBound] = radius
-                    if i < rotations.count {
-                        let rotation = simd_quatf(vector: rotations[i])
-                        let scale = isRoot ? root.scale : joint.scale
-                        let solved = SpringBoneComputeSystem.composeAffineTRS(
-                            translation: local.columns.3.xyz, rotation: rotation, scale: scale
-                        )
-                        solvedParent = solvedParent * solved * joint.prefix
-                    } else {
-                        solvedParent = restParent
-                    }
+                let initial = solvedParent * local
+                let offset = (initial * SIMD4<Float>(joint.child, 0)).xyz
+                let radius = simd_length(offset)
+                axes.append(radius > 1e-7 ? offset / radius : SIMD3<Float>(0, -1, 0))
+                lengths[i + 1 - range.lowerBound] = radius
+                if i < rotations.count {
+                    let rotation = simd_quatf(vector: rotations[i])
+                    let scale = isRoot ? root.scale : joint.scale
+                    let solved = SpringBoneComputeSystem.composeAffineTRS(
+                        translation: local.columns.3.xyz, rotation: rotation, scale: scale
+                    )
+                    solvedParent = solvedParent * solved * joint.prefix
                 } else {
-                    let axis = simd_normalize(simd_act(orientation, joint.pbdRestAxis))
-                    axes.append(axis)
-                    let delta = current[i + 1] - current[i]
-                    if simd_length_squared(delta) > 1e-12 {
-                        let swing = SpringBoneComputeSystem.quaternionFromTo(from: axis, to: delta)
-                        orientation = simd_normalize(swing * orientation)
-                    }
+                    solvedParent = restParent
                 }
             }
             snapshots.append(VRMSpringBoneChainSolverSnapshot(
@@ -134,10 +122,6 @@ struct SpringBoneTraceFrame: Sendable {
 }
 
 extension SpringBoneComputeSystem {
-    static func parentRotation(_ world: float4x4) -> simd_quatf {
-        simd_normalize(simd_quatf(float3x3(world.columns.0.xyz, world.columns.1.xyz, world.columns.2.xyz)))
-    }
-
     func solverRoots() -> [SpringBoneSolverRoot] {
         guard let layout = activeLayout else { return [] }
         return layout.chains.map { SpringBoneSolverRoot($0.jointNodes.first ?? nil) }

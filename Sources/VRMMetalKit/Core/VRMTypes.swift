@@ -1041,7 +1041,7 @@ public struct VRMSpring: Sendable {
     public var colliderGroups: [Int] = []
     /// Skip generated body and foreign colliders while preserving the chain's
     /// explicit collider groups and their order. An excluded chain with no groups
-    /// ignores its own model's colliders, including in PBD. A cosmetic's separate
+    /// ignores its own model's colliders. A cosmetic's separate
     /// host collider binding still applies. Set before loading the model into the
     /// renderer to apply the exclusion during warmup. This is a runtime setting
     /// and is not serialized into `VRMC_springBone`.

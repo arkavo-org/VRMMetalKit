@@ -380,138 +380,72 @@ final class FuzzingTests: XCTestCase {
         guard device != nil else { throw XCTSkip("Metal device not available") }
 
         var generator = FuzzGenerator(seed: 456)
-        let collector = FuzzingResultCollector()
-
-        for i in 0..<50 {
-            let params = generator.randomBoneParams(maxParentIndex: 100)
-
-            // Check for obviously problematic values
-            let hasNaN = params.stiffness.isNaN || params.drag.isNaN || params.radius.isNaN
-            let hasInf = params.stiffness.isInfinite || params.drag.isInfinite
-
-            // Negative values are suspicious but may be intentional
-            let hasNegativeRadius = params.radius < 0
-
-            collector.record(FuzzingResult(
-                iteration: i,
-                seed: UInt64(i),
-                passed: !hasNaN && !hasInf,
-                failureReason: hasNaN ? "NaN in params" : (hasInf ? "Infinity in params" : nil),
-                inputDescription: "stiffness=\(params.stiffness), drag=\(params.drag), radius=\(params.radius), negRadius=\(hasNegativeRadius)"
-            ))
+        let joints = (0..<50).map { generator.randomSpringJoint(node: $0) }
+        let (_, system) = try SpringBoneTestFixtures.makePopulatedSystem(device: device, joints: joints)
+        let buffer = try XCTUnwrap(system.referenceState.jointDescsBuffer)
+        let params = buffer.contents().assumingMemoryBound(to: ReferenceJointDescGPU.self)
+        for (i, joint) in joints.enumerated() {
+            XCTAssertEqual(params[i].stiffness.bitPattern, joint.stiffness.bitPattern)
+            XCTAssertEqual(params[i].dragForce.bitPattern, joint.dragForce.bitPattern)
+            XCTAssertEqual(params[i].hitRadius.bitPattern, joint.hitRadius.bitPattern)
+            XCTAssertEqual(params[i].gravityPower.bitPattern, joint.gravityPower.bitPattern)
+            XCTAssertEqual(params[i].angleLimit.bitPattern, joint.angleLimit.bitPattern)
         }
-
-        // Document findings
-        print("Spring bone param fuzzing:\n\(collector.summary)")
     }
 
-    /// Tests spring bone with NaN injection
     func testFuzzSpringBoneParams_NaNInjection() throws {
         guard device != nil else { throw XCTSkip("Metal device not available") }
 
-        // Create params with NaN in various fields
-        let nanParams = BoneParams(
-            stiffness: .nan,
-            drag: 0.5,
-            radius: 0.02,
-            parentIndex: 0,
-            gravityPower: 1.0,
-            colliderGroupMask: 0xFFFFFFFF,
-            gravityDir: SIMD3<Float>(0, -1, 0)
-        )
-
-        // NaN should be detectable
-        XCTAssertTrue(nanParams.stiffness.isNaN, "NaN should be preserved in stiffness")
-
-        let nanGravity = BoneParams(
-            stiffness: 1.0,
-            drag: 0.5,
-            radius: 0.02,
-            parentIndex: 0,
-            gravityPower: 1.0,
-            colliderGroupMask: 0xFFFFFFFF,
-            gravityDir: SIMD3<Float>(.nan, .nan, .nan)
-        )
-
-        XCTAssertTrue(nanGravity.gravityDir.x.isNaN, "NaN should be preserved in gravityDir")
+        var nanParams = SpringBoneTestFixtures.defaultJoint(node: 0)
+        nanParams.stiffness = .nan
+        var nanGravity = SpringBoneTestFixtures.defaultJoint(node: 1)
+        nanGravity.gravityDir = SIMD3(repeating: .nan)
+        XCTAssertTrue(nanParams.stiffness.isNaN)
+        XCTAssertTrue(nanGravity.gravityDir.x.isNaN)
+        let (_, system) = try SpringBoneTestFixtures.makePopulatedSystem(
+            device: device, joints: [nanParams, nanGravity])
+        let buffer = try XCTUnwrap(system.referenceState.jointDescsBuffer)
+        let params = buffer.contents().assumingMemoryBound(to: ReferenceJointDescGPU.self)
+        XCTAssertTrue(params[0].stiffness.isNaN)
+        XCTAssertEqual(params[1].gravityDir, [0, -1, 0])
     }
 
-    /// Tests spring bone divergence detection (explosion prevention)
     func testFuzzSpringBoneParams_DivergenceDetection() throws {
         guard device != nil else { throw XCTSkip("Metal device not available") }
 
-        let buffers = SpringBoneBuffers(device: device)
-        buffers.allocateBuffers(numBones: 10, numSpheres: 0, numCapsules: 0, numPlanes: 0)
-
-        // Initialize positions
-        let initialPositions = (0..<10).map { SIMD3<Float>(0, Float($0) * 0.1, 0) }
-        let ptr = buffers.bonePosCurr?.contents().bindMemory(to: SIMD3<Float>.self, capacity: 10)
-        for (i, pos) in initialPositions.enumerated() {
-            ptr?[i] = pos
+        let joints = (0..<10).map {
+            var joint = SpringBoneTestFixtures.defaultJoint(node: $0)
+            joint.stiffness = 100
+            joint.dragForce = -1
+            joint.gravityPower = 100
+            joint.gravityDir = [0, -100, 0]
+            return joint
         }
-
-        // Simulate extreme parameters that might cause divergence
-        let extremeParams = (0..<10).map { _ in
-            BoneParams(
-                stiffness: 100.0,  // Very stiff
-                drag: -1.0,        // Negative drag = acceleration!
-                radius: 0.02,
-                parentIndex: 0,
-                gravityPower: 100.0,  // Extreme gravity
-                colliderGroupMask: 0xFFFFFFFF,
-                gravityDir: SIMD3<Float>(0, -100, 0)
-            )
-        }
-        buffers.updateBoneParameters(extremeParams)
-
-        // Get final positions
-        let finalPositions = buffers.getCurrentPositions()
-
-        // Check for explosion
-        for (i, pos) in finalPositions.enumerated() {
-            let distance = simd_length(pos)
-            if distance > 1000 || pos.x.isNaN || pos.y.isNaN || pos.z.isNaN {
-                print("Divergence detected at bone \(i): position=\(pos), distance=\(distance)")
-            }
+        let (model, system) = try SpringBoneTestFixtures.makePopulatedSystem(device: device, joints: joints)
+        model.springBoneGlobalParams?.gravity = [1, 0, 0]
+        let queue = try XCTUnwrap(device.makeCommandQueue())
+        let cb = try SpringBoneTestFixtures.runFrame(system: system, model: model, commandQueue: queue)
+        XCTAssertNil(cb.error)
+        let positions = try XCTUnwrap(system.latestSolverSnapshot().first?.worldPositions)
+        XCTAssertEqual(positions.count, joints.count)
+        for (parent, child) in zip(positions, positions.dropFirst()) {
+            XCTAssertLessThan(simd_length(child), 1000)
+            XCTAssertEqual(simd_distance(parent, child), 0.1, accuracy: 1e-5)
         }
     }
 
     // MARK: - Phase 4.2: Collider Fuzzing
 
-    /// Tests sphere colliders with zero radius
     func testFuzzColliders_ZeroRadius() throws {
         guard device != nil else { throw XCTSkip("Metal device not available") }
-
-        let zeroRadiusCollider = SphereCollider(
-            center: SIMD3<Float>(0, 0, 0),
-            radius: 0,
-            groupMask: 1
-        )
-
-        // Zero radius should be valid (point collider)
-        XCTAssertEqual(zeroRadiusCollider.radius, 0)
-
-        let buffers = SpringBoneBuffers(device: device)
-        buffers.allocateBuffers(numBones: 1, numSpheres: 1, numCapsules: 0)
-        buffers.updateSphereColliders([zeroRadiusCollider])
+        let uploaded = try uploadedFuzzColliders(device: device, shapes: [.sphere(offset: .zero, radius: 0)])
+        XCTAssertEqual(uploaded.first?.radius, 0)
     }
 
-    /// Tests sphere colliders with negative radius
     func testFuzzColliders_NegativeRadius() throws {
         guard device != nil else { throw XCTSkip("Metal device not available") }
-
-        let negativeRadiusCollider = SphereCollider(
-            center: SIMD3<Float>(0, 0, 0),
-            radius: -1.0,  // Negative!
-            groupMask: 1
-        )
-
-        // Document behavior - negative radius is accepted (should it be?)
-        XCTAssertEqual(negativeRadiusCollider.radius, -1.0)
-
-        let buffers = SpringBoneBuffers(device: device)
-        buffers.allocateBuffers(numBones: 1, numSpheres: 1, numCapsules: 0)
-        buffers.updateSphereColliders([negativeRadiusCollider])
+        let uploaded = try uploadedFuzzColliders(device: device, shapes: [.sphere(offset: .zero, radius: -1)])
+        XCTAssertEqual(uploaded.first?.radius, -1)
     }
 
     /// Tests colliders at infinite positions
@@ -839,31 +773,26 @@ extension FuzzingTests {
         }
     }
 
-    /// Tests bind direction validation in SpringBoneBuffers
     func testFuzzBindDirections() throws {
         guard device != nil else { throw XCTSkip("Metal device not available") }
-
-        let buffers = SpringBoneBuffers(device: device)
-        buffers.allocateBuffers(numBones: 10, numSpheres: 0, numCapsules: 0)
-
-        // Test edge case directions
-        let edgeCaseDirections: [SIMD3<Float>] = [
-            .zero,  // Zero length - should default
-            SIMD3<Float>(.nan, .nan, .nan),  // NaN - should default
-            SIMD3<Float>(0.001, 0.001, 0.001),  // Near-zero - should normalize
-            SIMD3<Float>(1000, 1000, 1000),  // Large - should normalize
-            SIMD3<Float>(.infinity, 0, 0),  // Infinite - undefined behavior
+        let directions: [SIMD3<Float>] = [
+            .zero, [.nan, .nan, .nan], [0.001, 0.001, 0.001], [1000, 1000, 1000], [.infinity, 0, 0]
         ]
-
-        for (i, dir) in edgeCaseDirections.enumerated() {
-            let directions = Array(repeating: dir, count: 10)
-            buffers.updateBindDirections(directions)
-
-            // Read back and verify
-            let ptr = buffers.bindDirections?.contents().bindMemory(to: SIMD3<Float>.self, capacity: 10)
-            if let result = ptr?[0] {
-                let isValid = isSafeVector(result) && abs(simd_length(result) - 1.0) < 0.1
-                print("Direction test \(i): input=\(dir), output=\(result), valid=\(isValid)")
+        let joints = (0..<10).map { VRMSpringJoint(node: $0) }
+        for direction in directions {
+            let (_, system) = try SpringBoneTestFixtures.makePopulatedSystem(
+                device: device, joints: joints, boneOffset: direction)
+            let buffer = try XCTUnwrap(system.referenceState.jointDescsBuffer)
+            let uploaded = buffer.contents().assumingMemoryBound(to: ReferenceJointDescGPU.self)
+            for i in joints.indices.dropLast() {
+                let axis = uploaded[i].boneAxis
+                if direction == .zero || !simd_length_squared(direction).isFinite {
+                    XCTAssertEqual(uploaded[i].initialLocalChildPos, .zero)
+                    XCTAssertEqual(uploaded[i + 1].initialTranslation, .zero)
+                    XCTAssertEqual(axis, [0, -1, 0])
+                } else {
+                    XCTAssertEqual(simd_distance(axis, simd_normalize(direction)), 0, accuracy: 1e-6)
+                }
             }
         }
     }

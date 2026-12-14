@@ -211,11 +211,11 @@ final class SpringBoneComputeSystemTests: XCTestCase {
         try system.populateSpringBoneData(model: model)
 
         guard let buffers = model.springBoneBuffers,
-              let boneParamsBuffer = buffers.boneParams else {
+              let boneParamsBuffer = system.referenceState.jointDescsBuffer else {
             XCTFail("Spring-bone buffers not populated")
             return
         }
-        let ptr = boneParamsBuffer.contents().bindMemory(to: BoneParams.self, capacity: buffers.numBones)
+        let ptr = boneParamsBuffer.contents().bindMemory(to: ReferenceJointDescGPU.self, capacity: buffers.numBones)
         XCTAssertEqual(ptr[0].stiffness, 0.7, accuracy: 1e-6, "stiffness on GPU should be clamped")
         XCTAssertEqual(ptr[0].gravityPower, 0.5, accuracy: 1e-6, "gravityPower on GPU should be floored")
     }
@@ -229,13 +229,13 @@ final class SpringBoneComputeSystemTests: XCTestCase {
         try system.populateSpringBoneData(model: model)
 
         guard let buffers = model.springBoneBuffers,
-              let boneParamsBuffer = buffers.boneParams else {
+              let boneParamsBuffer = system.referenceState.jointDescsBuffer else {
             XCTFail("Spring-bone buffers not populated")
             return
         }
-        let ptr = boneParamsBuffer.contents().bindMemory(to: BoneParams.self, capacity: buffers.numBones)
+        let ptr = boneParamsBuffer.contents().bindMemory(to: ReferenceJointDescGPU.self, capacity: buffers.numBones)
         XCTAssertEqual(ptr[0].stiffness, 1.0, accuracy: 1e-6)
-        XCTAssertEqual(ptr[0].drag, 0.4, accuracy: 1e-6)
+        XCTAssertEqual(ptr[0].dragForce, 0.4, accuracy: 1e-6)
         XCTAssertEqual(ptr[0].gravityPower, 0.5, accuracy: 1e-6)
     }
 
@@ -299,11 +299,7 @@ final class SpringBoneComputeSystemTests: XCTestCase {
 
     // MARK: - Sleep Flag GPU Upload Tests
 
-    /// `warmupPhysics` dispatches `executeXPBDStep` directly, bypassing
-    /// `update()` entirely, so it never touches `chainSleepBuffer`. If a prior
-    /// async-path frame left stale sleep=1 flags in the GPU buffer, warmup's
-    /// kernels early-out on those chains while the CPU believes everything is
-    /// awake. The buffer must be zeroed before warmup dispatches any kernel.
+    /// Warmup must overwrite any sleeping flags left in chain descriptors by a prior frame.
     func testWarmupPhysicsPropagatesSleepFlagsToGPUBuffer() throws {
         let system = try SpringBoneComputeSystem(device: device)
         let model = try createModelForSleepFlagTest()
@@ -319,10 +315,7 @@ final class SpringBoneComputeSystemTests: XCTestCase {
                        "warmupPhysics must zero stale GPU sleep flags before dispatching kernels")
     }
 
-    /// The offline/synchronous `update()` path (commandBuffer == nil) calls
-    /// `sleepGate.wakeAll()` without `uploadChainSleepFlags()`. If the CPU
-    /// sleep gate wakes but the GPU buffer keeps stale sleep=1 flags, the
-    /// spring kernels early-out for chains the CPU believes are awake.
+    /// Offline updates must keep the CPU sleep state and GPU descriptors in sync.
     func testSynchronousUpdatePropagatesSleepFlagsToGPUBuffer() throws {
         let system = try SpringBoneComputeSystem(device: device)
         let model = try createModelForSleepFlagTest()
@@ -353,32 +346,32 @@ final class SpringBoneComputeSystemTests: XCTestCase {
         try system.populateSpringBoneData(model: model)
 
         guard let buffers = model.springBoneBuffers,
-              let boneParamsBuffer = buffers.boneParams else {
+              let boneParamsBuffer = system.referenceState.jointDescsBuffer else {
             XCTFail("Spring-bone buffers not populated")
             return
         }
-        let ptr = boneParamsBuffer.contents().bindMemory(to: BoneParams.self, capacity: buffers.numBones)
+        let ptr = boneParamsBuffer.contents().bindMemory(to: ReferenceJointDescGPU.self, capacity: buffers.numBones)
 
-        // Bone slot 1 simulates segment j0 → j1, so it must carry j0's settings.
-        XCTAssertEqual(ptr[1].stiffness, 0.9, accuracy: 1e-6)
-        XCTAssertEqual(ptr[1].drag, 0.5, accuracy: 1e-6)
-        XCTAssertEqual(ptr[1].gravityPower, 0.25, accuracy: 1e-6)
-        XCTAssertEqual(ptr[1].gravityDir.x, 0.0, accuracy: 1e-5)
-        XCTAssertEqual(ptr[1].gravityDir.y, -1.0, accuracy: 1e-5)
-        XCTAssertEqual(ptr[1].gravityDir.z, 0.0, accuracy: 1e-5)
-        XCTAssertEqual(ptr[1].radius, 0.025, accuracy: 1e-6)
-        XCTAssertEqual(ptr[1].angleLimit, 0.6, accuracy: 1e-6)
+        // Joint slot 0 simulates segment j0 → j1, so it must carry j0's settings.
+        XCTAssertEqual(ptr[0].stiffness, 0.9, accuracy: 1e-6)
+        XCTAssertEqual(ptr[0].dragForce, 0.5, accuracy: 1e-6)
+        XCTAssertEqual(ptr[0].gravityPower, 0.25, accuracy: 1e-6)
+        XCTAssertEqual(ptr[0].gravityDir.x, 0.0, accuracy: 1e-5)
+        XCTAssertEqual(ptr[0].gravityDir.y, -1.0, accuracy: 1e-5)
+        XCTAssertEqual(ptr[0].gravityDir.z, 0.0, accuracy: 1e-5)
+        XCTAssertEqual(ptr[0].hitRadius, 0.025, accuracy: 1e-6)
+        XCTAssertEqual(ptr[0].angleLimit, 0.6, accuracy: 1e-6)
 
-        // Bone slot 2 simulates segment j1 → j2, so it must carry j1's settings
+        // Joint slot 1 simulates segment j1 → j2, so it must carry j1's settings
         // and ignore terminal joint j2's all-zero parameters.
-        XCTAssertEqual(ptr[2].stiffness, 0.45, accuracy: 1e-6)
-        XCTAssertEqual(ptr[2].drag, 0.35, accuracy: 1e-6)
-        XCTAssertEqual(ptr[2].gravityPower, 0.6, accuracy: 1e-6)
-        XCTAssertEqual(ptr[2].gravityDir.x, 1.0, accuracy: 1e-5)
-        XCTAssertEqual(ptr[2].gravityDir.y, 0.0, accuracy: 1e-5)
-        XCTAssertEqual(ptr[2].gravityDir.z, 0.0, accuracy: 1e-5)
-        XCTAssertEqual(ptr[2].radius, 0.015, accuracy: 1e-6)
-        XCTAssertEqual(ptr[2].angleLimit, 0.3, accuracy: 1e-6)
+        XCTAssertEqual(ptr[1].stiffness, 0.45, accuracy: 1e-6)
+        XCTAssertEqual(ptr[1].dragForce, 0.35, accuracy: 1e-6)
+        XCTAssertEqual(ptr[1].gravityPower, 0.6, accuracy: 1e-6)
+        XCTAssertEqual(ptr[1].gravityDir.x, 1.0, accuracy: 1e-5)
+        XCTAssertEqual(ptr[1].gravityDir.y, 0.0, accuracy: 1e-5)
+        XCTAssertEqual(ptr[1].gravityDir.z, 0.0, accuracy: 1e-5)
+        XCTAssertEqual(ptr[1].hitRadius, 0.015, accuracy: 1e-6)
+        XCTAssertEqual(ptr[1].angleLimit, 0.3, accuracy: 1e-6)
     }
 
     /// End-to-end GPU check: on a 2-joint VRM 1.0 chain whose terminal joint has
@@ -390,7 +383,6 @@ final class SpringBoneComputeSystemTests: XCTestCase {
         let model = try createTwoJointSidewaysGravityModel()
 
         try system.populateSpringBoneData(model: model)
-        model.springBoneGlobalParams?.settlingFrames = 0
 
         for _ in 0..<60 {
             system.update(model: model, deltaTime: 1.0 / 60.0)
@@ -422,19 +414,19 @@ final class SpringBoneComputeSystemTests: XCTestCase {
         try system.populateSpringBoneData(model: model)
 
         guard let buffers = model.springBoneBuffers,
-              let boneParamsBuffer = buffers.boneParams else {
+              let boneParamsBuffer = system.referenceState.jointDescsBuffer else {
             XCTFail("Spring-bone buffers not populated")
             return
         }
-        let ptr = boneParamsBuffer.contents().bindMemory(to: BoneParams.self, capacity: buffers.numBones)
+        let ptr = boneParamsBuffer.contents().bindMemory(to: ReferenceJointDescGPU.self, capacity: buffers.numBones)
 
-        // Slot 1 is driven by HairRoot (unmatched) -> untouched.
-        XCTAssertEqual(ptr[1].stiffness, 0.9, accuracy: 1e-6)
-        XCTAssertEqual(ptr[1].gravityPower, 0.25, accuracy: 1e-6)
+        // Slot 0 is driven by HairRoot (unmatched) -> untouched.
+        XCTAssertEqual(ptr[0].stiffness, 0.9, accuracy: 1e-6)
+        XCTAssertEqual(ptr[0].gravityPower, 0.25, accuracy: 1e-6)
 
-        // Slot 2 is driven by HairMid (matched) -> clamped.
-        XCTAssertEqual(ptr[2].stiffness, 0.2, accuracy: 1e-6)
-        XCTAssertEqual(ptr[2].gravityPower, 0.8, accuracy: 1e-6)
+        // Slot 1 is driven by HairMid (matched) -> clamped.
+        XCTAssertEqual(ptr[1].stiffness, 0.2, accuracy: 1e-6)
+        XCTAssertEqual(ptr[1].gravityPower, 0.8, accuracy: 1e-6)
 
         // Matching only the terminal node "HairTip" must not clamp any segment.
         system.springBoneOverride = VRMSpringBoneOverride(
@@ -443,9 +435,11 @@ final class SpringBoneComputeSystemTests: XCTestCase {
             jointNameMatches: { $0 == "HairTip" }
         )
         try system.populateSpringBoneData(model: model)
-        XCTAssertEqual(ptr[1].stiffness, 0.9, accuracy: 1e-6)
-        XCTAssertEqual(ptr[2].stiffness, 0.45, accuracy: 1e-6)
-        XCTAssertEqual(ptr[2].gravityPower, 0.6, accuracy: 1e-6)
+        let updated = try XCTUnwrap(system.referenceState.jointDescsBuffer)
+            .contents().assumingMemoryBound(to: ReferenceJointDescGPU.self)
+        XCTAssertEqual(updated[0].stiffness, 0.9, accuracy: 1e-6)
+        XCTAssertEqual(updated[1].stiffness, 0.45, accuracy: 1e-6)
+        XCTAssertEqual(updated[1].gravityPower, 0.6, accuracy: 1e-6)
     }
 
     // MARK: - Helper Methods
@@ -512,17 +506,14 @@ final class SpringBoneComputeSystemTests: XCTestCase {
         model.springBoneBuffers = buffers
         model.springBoneGlobalParams = SpringBoneGlobalParams(
             gravity: .zero,
-            dtSub: Float(1.0 / 120.0),
             windAmplitude: 0.0,
             windFrequency: 0.0,
             windPhase: 0.0,
             windDirection: SIMD3<Float>(1, 0, 0),
-            substeps: 1,
             numBones: 3,
             numSpheres: 0,
             numCapsules: 0,
-            numPlanes: 0,
-            settlingFrames: 0
+            numPlanes: 0
         )
         return model
     }
@@ -577,17 +568,14 @@ final class SpringBoneComputeSystemTests: XCTestCase {
         model.springBoneBuffers = buffers
         model.springBoneGlobalParams = SpringBoneGlobalParams(
             gravity: .zero,
-            dtSub: Float(1.0 / 120.0),
             windAmplitude: 0.0,
             windFrequency: 0.0,
             windPhase: 0.0,
             windDirection: SIMD3<Float>(1, 0, 0),
-            substeps: 1,
             numBones: 2,
             numSpheres: 0,
             numCapsules: 0,
-            numPlanes: 0,
-            settlingFrames: 0
+            numPlanes: 0
         )
         return model
     }
@@ -627,17 +615,14 @@ final class SpringBoneComputeSystemTests: XCTestCase {
 
         model.springBoneGlobalParams = SpringBoneGlobalParams(
             gravity: SIMD3<Float>(0, 0, 0),
-            dtSub: Float(1.0 / 120.0),
             windAmplitude: 0.0,
             windFrequency: 0.0,
             windPhase: 0.0,
             windDirection: SIMD3<Float>(1, 0, 0),
-            substeps: 1,
             numBones: 2,
             numSpheres: 0,
             numCapsules: 0,
-            numPlanes: 0,
-            settlingFrames: 0
+            numPlanes: 0
         )
 
         return model
