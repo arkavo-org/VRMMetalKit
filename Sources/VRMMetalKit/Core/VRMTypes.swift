@@ -1039,10 +1039,11 @@ public struct VRMSpring: Sendable {
     public var joints: [VRMSpringJoint] = []
     /// Indices into ``VRMSpringBone/colliderGroups`` evaluated against this chain.
     public var colliderGroups: [Int] = []
-    /// Skip generated body colliders for this chain while preserving its authored
+    /// Skip generated body and foreign colliders for this chain while preserving its authored
     /// collider groups and their order. Set before loading the model into the
     /// renderer to apply the exclusion during warmup. This is a runtime setting
     /// and is not serialized into `VRMC_springBone`.
+    /// The loader also sets it for tissue chains with matching VRMAuthorKit adultMotion metadata.
     public var excludeSyntheticColliders: Bool = false
     /// Optional node whose transform serves as the inertia-compensation reference (typically the hips).
     public var center: Int?

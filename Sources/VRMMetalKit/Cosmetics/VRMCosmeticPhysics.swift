@@ -51,6 +51,7 @@ extension VRMColliderRegion {
 internal struct ComposedSpringChain {
     let name: String?
     let sourceIsHost: Bool
+    let allowsEnhancedContacts: Bool
     let jointNodes: [VRMNode?]
     let jointSettings: [VRMSpringJoint]
     let centerNodeIndex: Int?
@@ -314,8 +315,9 @@ internal struct ComposedSpringBoneLayout {
                 let jointNodes: [VRMNode?] = spring.joints.map { model.nodes[safe: $0.node] }
                 let jointSettings = spring.joints
 
+                let allowsEnhancedContacts = spring.allowsSyntheticColliders
                 var mask: UInt32 = 0
-                if spring.colliderGroups.isEmpty {
+                if spring.colliderGroups.isEmpty && allowsEnhancedContacts {
                     // When cosmetic colliders exist, restrict host's default empty-group
                     // mask strictly to host authored groups (not cosmetic bits!).
                     mask = hasCosmeticColliders ? hostAuthoredMask : 0xFFFFFFFF
@@ -324,10 +326,10 @@ internal struct ComposedSpringBoneLayout {
                         mask |= (1 << groupIndex)
                     }
                 }
-                mask |= syntheticGroupBit
-                mask |= foreignGroupBit
-                if !spring.allowsSyntheticColliders {
-                    mask &= ~syntheticGroupBit
+                if allowsEnhancedContacts {
+                    mask |= syntheticGroupBit | foreignGroupBit
+                } else {
+                    mask &= hostAuthoredMask
                 }
 
                 var orderedColliderIndices: [Int] = []
@@ -344,6 +346,7 @@ internal struct ComposedSpringBoneLayout {
                 chains.append(ComposedSpringChain(
                     name: spring.name,
                     sourceIsHost: true,
+                    allowsEnhancedContacts: allowsEnhancedContacts,
                     jointNodes: jointNodes,
                     jointSettings: jointSettings,
                     centerNodeIndex: spring.center,
@@ -375,6 +378,7 @@ internal struct ComposedSpringBoneLayout {
                 let jointSettings = spring.joints
 
                 // Cosmetic's own authored collider bits (NEVER falls back to 0xFFFFFFFF).
+                let allowsEnhancedContacts = spring.allowsSyntheticColliders
                 var ownMask: UInt32 = 0
                 if !spring.colliderGroups.isEmpty {
                     for g in spring.colliderGroups where g >= 0 && g < slice.groupCount {
@@ -383,7 +387,7 @@ internal struct ComposedSpringBoneLayout {
                             ownMask |= (1 << globalIdx)
                         }
                     }
-                } else if slice.groupCount > 0 {
+                } else if slice.groupCount > 0 && allowsEnhancedContacts {
                     for g in 0..<slice.groupCount {
                         let globalIdx = slice.groupOffset + g
                         if globalIdx < 32 {
@@ -393,8 +397,8 @@ internal struct ComposedSpringBoneLayout {
                 }
 
                 var mask = ownMask | hostMaskForAttachment
-                if !spring.allowsSyntheticColliders {
-                    mask &= ~syntheticGroupBit
+                if !allowsEnhancedContacts {
+                    mask &= ~(syntheticGroupBit | foreignGroupBit)
                 }
 
                 var orderedColliderIndices: [Int] = []
@@ -422,6 +426,7 @@ internal struct ComposedSpringBoneLayout {
                 chains.append(ComposedSpringChain(
                     name: spring.name,
                     sourceIsHost: false,
+                    allowsEnhancedContacts: allowsEnhancedContacts,
                     jointNodes: jointNodes,
                     jointSettings: jointSettings,
                     centerNodeIndex: spring.center,

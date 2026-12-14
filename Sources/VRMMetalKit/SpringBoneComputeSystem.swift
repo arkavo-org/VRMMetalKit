@@ -783,16 +783,21 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
         let crowdSphereBudget = sphereRoom - externalSphereBudget
         let externalCapsuleBudget = min(VRMConstants.Physics.externalColliderCapsuleSlots, capsuleRoom)
         let crowdCapsuleBudget = capsuleRoom - externalCapsuleBudget
-        return (ForeignColliderSnapshot(
-                    spheres: clampForeign(pendingForeignSnapshot.spheres, to: crowdSphereBudget,
-                                          label: "cross-avatar spheres"),
-                    capsules: clampForeign(pendingForeignSnapshot.capsules, to: crowdCapsuleBudget,
-                                           label: "cross-avatar capsules")),
+        return (crowdColliders(sphereBudget: crowdSphereBudget, capsuleBudget: crowdCapsuleBudget),
                 ForeignColliderSnapshot(
                     spheres: clampForeign(pendingExternalColliders.spheres, to: externalSphereBudget,
                                           label: "external spheres"),
                     capsules: clampForeign(pendingExternalColliders.capsules, to: externalCapsuleBudget,
                                            label: "external capsules")))
+    }
+
+    func crowdColliders(sphereBudget: Int, capsuleBudget: Int) -> ForeignColliderSnapshot {
+        guard effectiveCollisionPolicy == .enhanced, foreignColliderGroupIndex != 0xFFFFFFFF else {
+            return ForeignColliderSnapshot()
+        }
+        return ForeignColliderSnapshot(
+            spheres: clampForeign(pendingForeignSnapshot.spheres, to: sphereBudget, label: "cross-avatar spheres"),
+            capsules: clampForeign(pendingForeignSnapshot.capsules, to: capsuleBudget, label: "cross-avatar capsules"))
     }
 
     /// Clamps a foreign collider list to its reserved budget, logging any drop so
@@ -2739,8 +2744,14 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
         }
         let useSegments = model.enableSpringBoneSegmentCollision && hostChainCount > 0
         if useSegments {
-            let hostBones = layout.chains.prefix(hostChainCount).reduce(0) { $0 + $1.jointNodes.count }
-            for i in 0..<hostBones { combinedAux[i].flags |= SpringBoneCollisionAux.segmentContact }
+            var start = 0
+            for chain in layout.chains.prefix(hostChainCount) {
+                let end = start + chain.jointNodes.count
+                if chain.allowsEnhancedContacts {
+                    for i in start..<end { combinedAux[i].flags |= SpringBoneCollisionAux.segmentContact }
+                }
+                start = end
+            }
         }
         let auxUploaded = buffers.updateCollisionAux(combinedAux)
         if effectiveCollisionPolicy == .standard {

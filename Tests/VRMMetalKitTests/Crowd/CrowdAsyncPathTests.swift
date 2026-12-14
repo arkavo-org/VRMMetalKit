@@ -74,10 +74,11 @@ final class CrowdAsyncPathTests: XCTestCase {
         for _ in 0..<80 {
             group.exchange()
             stepAsync(a); stepAsync(b)
-            if a.system.sleepingBoneCount > 0 { asleep = true; break }
+            if hasSleepingContactChain(a.model, a.system) { asleep = true; break }
         }
         XCTAssertTrue(asleep, "A settles to sleep with a distant static partner on the async path")
 
+        let sleepingBefore = a.system.testChainAsleep
         // Partner approaches: B slides onto A, so its contact colliders MOVE.
         for root in b.model.nodes where root.parent == nil {
             root.translation = SIMD3<Float>(0.05, 0, 0)
@@ -85,8 +86,7 @@ final class CrowdAsyncPathTests: XCTestCase {
         b.model.updateNodeTransforms()
         group.exchange()
         stepAsync(a)
-        XCTAssertEqual(a.system.sleepingBoneCount, 0,
-            "a settled avatar must wake to an approaching partner on the async path (F1 end-to-end)")
+        assertContactWake(a.model, a.system, before: sleepingBefore)
     }
 
     /// The async multi-avatar contact path is stable end to end: contact injects,

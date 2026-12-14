@@ -35,6 +35,8 @@ import Foundation
 /// opt-out (no synthetic colliders are generated on demand) and log a one-time
 /// diagnostic warning when evaluated under ``enhanced``.
 ///
+/// Enhanced protection also accepts nearby body colliders when the renderer
+/// joins a contact group. These are resolved discretely after authored contacts.
 /// To keep hair and garment protection while excluding an internal deformation
 /// chain, set ``VRMSpring/excludeSyntheticColliders`` before renderer warmup.
 /// ```swift
