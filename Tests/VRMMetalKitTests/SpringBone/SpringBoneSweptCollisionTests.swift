@@ -125,6 +125,7 @@ struct SpringBoneReferenceCollisionHarness {
         try scratch(18, SIMD3<Float>.self, count: count)
         try scratch(19, SIMD4<Float>.self, count: count)
         try bind(20, [SIMD4<Float>.zero])
+        try scratch(21, ReferenceBodyContactTraceGPU.self, count: 1)
 
         let size = MTLSize(width: chainCount, height: 1, depth: 1)
         for pipeline in hasChords ? [step, chords] : [step] {

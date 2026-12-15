@@ -103,6 +103,10 @@ final class SpringBoneEnhancedReferenceTests: XCTestCase {
     // MARK: - 1. Metal ABI Layout Parity
 
     func testEnhancedReferenceStructLayoutsMatchMetalHeader() {
+        XCTAssertEqual(MemoryLayout<ReferenceSegmentTraceHeaderGPU>.offset(of: \.contactCount), 28)
+        XCTAssertEqual(MemoryLayout<ReferenceBodyContactTraceGPU>.stride, 20)
+        XCTAssertEqual(MemoryLayout<ReferenceBodyContactTraceGPU>.offset(of: \.fallbackReason), 16)
+
         XCTAssertEqual(MemoryLayout<ReferenceChainDescGPU>.stride, 336)
         XCTAssertEqual(MemoryLayout<ReferenceChainDescGPU>.alignment, 16)
 
@@ -267,6 +271,7 @@ final class SpringBoneEnhancedReferenceTests: XCTestCase {
         let system = try SpringBoneComputeSystem(device: device)
         system.integrationMode = .vrm1Reference
         system.collisionPolicy = .enhanced
+        system.captureReferenceTrace = true
         try system.populateSpringBoneData(model: model)
 
         func step(_ dt: TimeInterval) throws {
@@ -285,6 +290,14 @@ final class SpringBoneEnhancedReferenceTests: XCTestCase {
         let currBuf = try XCTUnwrap(model.springBoneBuffers?.bonePosCurr)
         let ptr = currBuf.contents().bindMemory(to: SIMD3<Float>.self, capacity: 2)
         let measuredLength = simd_length(ptr[1] - ptr[0])
+        let trace = try XCTUnwrap(system.latestReferenceStepTrace.first)
+        XCTAssertEqual(system.readReferenceStepTraceNow(), [trace])
+        let contact = try XCTUnwrap(trace.bodyContacts.first { $0.fallbackReason == .unreachableSurface })
+        let impact = try XCTUnwrap(contact.timeOfImpact)
+        XCTAssertTrue((0..<1).contains(impact))
+        XCTAssertEqual(contact.correctionDistance, 0)
+        XCTAssertEqual(contact.residualDepth, 0)
+        XCTAssertLessThan(trace.finalLengthError, 1e-6)
         XCTAssertEqual(measuredLength, 0.04, accuracy: 1e-4,
             "Enhanced reference must never stretch the strand past 40 mm even on an unreachable teleport")
     }
@@ -328,6 +341,7 @@ final class SpringBoneEnhancedReferenceTests: XCTestCase {
             let system = try SpringBoneComputeSystem(device: device)
             system.integrationMode = .vrm1Reference
             system.collisionPolicy = policy
+            system.captureReferenceTrace = true
             try system.populateSpringBoneData(model: model)
 
             func step(_ dt: TimeInterval) throws {
@@ -349,6 +363,21 @@ final class SpringBoneEnhancedReferenceTests: XCTestCase {
 
             let currBuf = try XCTUnwrap(model.springBoneBuffers?.bonePosCurr)
             let ptr = currBuf.contents().bindMemory(to: SIMD3<Float>.self, capacity: 2)
+            let trace = try XCTUnwrap(system.latestReferenceStepTrace.first)
+            XCTAssertEqual(system.readReferenceStepTraceNow(), [trace])
+            if policy == .enhanced {
+                // The sphere starts 60 mm away and travels 80 mm to cross the tip.
+                let contact = try XCTUnwrap(trace.bodyContacts.first)
+                XCTAssertEqual(trace.bodyContacts.count, 1)
+                XCTAssertEqual(contact.colliderIndex, 0)
+                XCTAssertEqual(try XCTUnwrap(contact.timeOfImpact), (0.060 - 0.035) / 0.080, accuracy: 1e-5)
+                XCTAssertEqual(contact.correctionDistance, simd_distance(trace.finalTail, ptr[1]), accuracy: 1e-6)
+                XCTAssertNil(contact.fallbackReason)
+                XCTAssertLessThan(contact.residualDepth, 1e-6)
+                XCTAssertLessThan(trace.finalLengthError, 1e-6)
+            } else {
+                XCTAssertTrue(trace.bodyContacts.isEmpty)
+            }
             return (ptr[1], ptr[0], moverNode.worldPosition)
         }
 
@@ -362,6 +391,53 @@ final class SpringBoneEnhancedReferenceTests: XCTestCase {
             "Relative-motion sweep must push stationary hair onto the +z leading face of the advancing sphere")
         // Standard ignores synthetic colliders completely.
         XCTAssertLessThan(abs(std.tip.z), 1e-4)
+    }
+
+    func testBodyContactTracePreservesMultipleProjectionsAndClearsReusedSlot() throws {
+        let model = try VRMBuilder().setSkeleton(.defaultHumanoid).build()
+        model.device = device
+        let body = try makeSyntheticNode(index: model.nodes.count, name: "Body", translation: .zero, parent: nil)
+        let root = try makeSyntheticNode(index: body.index + 1, name: "Hair", translation: .zero, parent: nil)
+        let tip = try makeSyntheticNode(index: root.index + 1, name: "Tip", translation: [0, -0.08, 0], parent: root)
+        model.nodes.append(contentsOf: [body, root, tip])
+        var hair = VRMSpring(name: "Hair")
+        hair.joints = [VRMSpringJoint(node: root.index), VRMSpringJoint(node: tip.index)]
+        hair.joints[0].hitRadius = 0.005
+        var sb = VRMSpringBone()
+        sb.springs = [hair]
+        // The capsule encloses every reachable endpoint, including the first sphere's correction.
+        sb.syntheticColliders = [
+            VRMCollider(node: body.index, shape: .capsule(offset: [0, 0, -0.1], radius: 0.1, tail: [0, 0, 0.1])),
+            VRMCollider(node: body.index, shape: .sphere(offset: [-0.025, -0.08, 0], radius: 0.05))
+        ]
+        model.springBone = sb
+        model.updateNodeTransforms()
+        try model.initializeSpringBoneGPUSystem(device: device, syntheticColliders: .keep)
+        let system = try SpringBoneComputeSystem(device: device)
+        system.captureReferenceTrace = true
+        try system.populateSpringBoneData(model: model)
+
+        func tick() throws -> VRMSpringBoneReferenceSegmentTrace {
+            system.update(model: model, deltaTime: 1.0 / 60)
+            system.waitForPendingFrame()
+            XCTAssertEqual(system.latestReferenceStepTrace, system.readReferenceStepTraceNow())
+            return try XCTUnwrap(system.latestReferenceStepTrace.first)
+        }
+
+        let trace = try tick()
+        XCTAssertEqual(trace.bodyContacts.map(\.colliderIndex), [0, 1])
+        let sphere = try XCTUnwrap(trace.bodyContacts.first)
+        let capsule = try XCTUnwrap(trace.bodyContacts.last)
+        XCTAssertGreaterThan(sphere.correctionDistance, 0)
+        XCTAssertNil(sphere.fallbackReason)
+        XCTAssertEqual(capsule.fallbackReason, .enclosedLink)
+        XCTAssertNil(capsule.timeOfImpact)
+        XCTAssertEqual(capsule.residualDepth, 0.025, accuracy: 1e-6)
+        XCTAssertLessThan(trace.finalLengthError, 1e-6)
+
+        body.translation = [1, 0, 0]
+        body.updateWorldTransform()
+        XCTAssertTrue(try tick().bodyContacts.isEmpty)
     }
 
     func testContactVelocityCorrectionPreventsCoastOffBounce() throws {
@@ -440,7 +516,7 @@ final class SpringBoneEnhancedReferenceTests: XCTestCase {
     func testSweptCapsuleStopsTunnelingAndPreservesLengthWithDepthGate() throws {
         func runCapsuleSweep(
             rootZStart: Float, rootZEnd: Float, rootYOffset: Float, policy: VRMSpringBoneCollisionPolicy
-        ) throws -> (tip: SIMD3<Float>, root: SIMD3<Float>) {
+        ) throws -> (tip: SIMD3<Float>, root: SIMD3<Float>, trace: VRMSpringBoneReferenceSegmentTrace) {
             let model = try VRMBuilder().setSkeleton(.defaultHumanoid).build()
             model.device = device
             for n in model.nodes where n.parent == nil { n.updateWorldTransform() }
@@ -482,6 +558,7 @@ final class SpringBoneEnhancedReferenceTests: XCTestCase {
             let system = try SpringBoneComputeSystem(device: device)
             system.integrationMode = .vrm1Reference
             system.collisionPolicy = policy
+            system.captureReferenceTrace = true
             try system.populateSpringBoneData(model: model)
 
             func step(_ dt: TimeInterval) throws {
@@ -499,11 +576,18 @@ final class SpringBoneEnhancedReferenceTests: XCTestCase {
 
             let currBuf = try XCTUnwrap(model.springBoneBuffers?.bonePosCurr)
             let ptr = currBuf.contents().bindMemory(to: SIMD3<Float>.self, capacity: 2)
-            return (ptr[1], ptr[0])
+            return (ptr[1], ptr[0], try XCTUnwrap(system.latestReferenceStepTrace.first))
         }
 
         // Core sweep: tip cuts directly through the capsule axis (y = 1.0, axisApproach = 0 < 0.025).
         let coreEnh = try runCapsuleSweep(rootZStart: -0.045, rootZEnd: 0.020, rootYOffset: 0.05, policy: .enhanced)
+        let contact = try XCTUnwrap(coreEnh.trace.bodyContacts.first)
+        let impact = try XCTUnwrap(contact.timeOfImpact)
+        let entry = simd_mix(SIMD3<Float>(1, 1, -0.045), coreEnh.trace.finalTail, SIMD3(repeating: impact))
+        XCTAssertEqual(pointSegmentDistance(entry, [0.9, 1, 0], [1.1, 1, 0]), 0.035, accuracy: 1e-5)
+        XCTAssertGreaterThan(contact.correctionDistance, 0)
+        XCTAssertNil(contact.fallbackReason)
+        XCTAssertLessThan(contact.residualDepth, 1e-6)
         let capDist = pointSegmentDistance(coreEnh.tip, SIMD3<Float>(0.9, 1.0, 0), SIMD3<Float>(1.1, 1.0, 0))
         XCTAssertEqual(simd_length(coreEnh.tip - coreEnh.root), 0.05, accuracy: 1e-4,
             "Swept capsule resolution must preserve exact 50 mm bone length")
@@ -516,6 +600,8 @@ final class SpringBoneEnhancedReferenceTests: XCTestCase {
         // with endpoints outside R: depth gate must NOT snap the grazing strand.
         let grazeEnh = try runCapsuleSweep(rootZStart: -0.045, rootZEnd: 0.045, rootYOffset: 0.080, policy: .enhanced)
         let grazeStd = try runCapsuleSweep(rootZStart: -0.045, rootZEnd: 0.045, rootYOffset: 0.080, policy: .standard)
+        XCTAssertTrue(grazeEnh.trace.bodyContacts.isEmpty)
+        XCTAssertTrue(grazeStd.trace.bodyContacts.isEmpty)
         XCTAssertEqual(grazeEnh.tip, grazeStd.tip,
             "Solid-core depth gate must leave shallow bone-radius grazes bit-identical to standard")
     }
@@ -896,6 +982,7 @@ final class SpringBoneEnhancedReferenceTests: XCTestCase {
                 let trace = system.latestReferenceStepTrace
                 XCTAssertEqual(trace.count, 5)
                 for (i, sample) in trace.enumerated() {
+                    XCTAssertTrue(sample.bodyContacts.isEmpty)
                     XCTAssertEqual(sample.finalTail, sample.tailBeforeColliders)
                     XCTAssertEqual(sample.postProtectionTail != sample.finalTail,
                                    policy == .enhanced && [1, 2].contains(i), "\(context) \(i)")
@@ -988,6 +1075,16 @@ final class SpringBoneEnhancedReferenceTests: XCTestCase {
                 XCTAssertEqual(trace, system.readReferenceStepTraceNow(), context)
                 XCTAssertEqual(trace.map(\.postProtectionTail), chains.map { $0.worldPositions[1] }, context)
                 guard trace.count == 3 else { continue }
+                XCTAssertTrue(trace[0].bodyContacts.isEmpty)
+                XCTAssertTrue(trace[2].bodyContacts.isEmpty)
+                if policy == .enhanced {
+                    let contact = try XCTUnwrap(trace[1].bodyContacts.first)
+                    XCTAssertNil(contact.timeOfImpact)
+                    XCTAssertNil(contact.fallbackReason)
+                    XCTAssertGreaterThan(contact.correctionDistance, 0)
+                } else {
+                    XCTAssertTrue(trace[1].bodyContacts.isEmpty)
+                }
                 XCTAssertEqual(trace[0].postProtectionTail, trace[0].finalTail, context)
                 XCTAssertEqual(trace[1].finalTail, trace[1].tailBeforeColliders, context)
                 XCTAssertEqual(trace[1].postProtectionTail != trace[1].finalTail, policy == .enhanced, context)

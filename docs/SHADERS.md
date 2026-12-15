@@ -28,7 +28,7 @@ The [Makefile](../Makefile) compiles every `.metal` file in [Shaders](../Sources
 
 | Source | Purpose |
 | --- | --- |
-| `SpringBoneReference.metal` | `springBoneReferenceStep` integrates chains and resolves contacts. `springBoneReferenceRingChords` protects the spans between connected garment chains. |
+| `SpringBoneReference.metal` | `springBoneReferenceStep` integrates chains and resolves contacts. Bind buffer 21 for generated body contact traces, even when tracing is disabled. `springBoneReferenceRingChords` protects the spans between connected garment chains. |
 | `MorphAccumulate.metal` | Morph target accumulation, including `morph_accumulate_positions` |
 | `SkinnedShader.metal` | Skinned mesh deformation and rendering |
 | `MToonShader.metal` | MToon shading and outlines |

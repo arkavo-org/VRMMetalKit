@@ -242,6 +242,30 @@ public struct VRMSpringBoneSolverTraceSample: Sendable, Equatable {
     }
 }
 
+/// One endpoint contact with an outside sphere or capsule generated for the wearer.
+public struct VRMSpringBoneBodyContactTrace: Sendable, Equatable {
+    /// Why the solver could not place the endpoint on the requested surface.
+    public enum FallbackReason: UInt32, Sendable {
+        /// The entry surface is beyond the link's reach. The predicted tail is retained.
+        case unreachableSurface = 1
+        /// The link cannot clear the collider. The solver aims away from its center.
+        case enclosedLink = 2
+        /// The link or contact radius is too small for a stable projection.
+        case degenerateGeometry = 3
+    }
+
+    /// Index in this layout's generated collider list, spheres first, then capsules.
+    public let colliderIndex: Int
+    /// Entry fraction (0...1) along the relative sweep for this tick, or nil for discrete contact.
+    public let timeOfImpact: Float?
+    /// Tail movement in metres from this projection alone, before refinement or span corrections.
+    public let correctionDistance: Float
+    /// Remaining endpoint penetration in metres against this inflated collider after all passes.
+    public let residualDepth: Float
+    /// Geometric fallback taken during this projection, independent of final clearance.
+    public let fallbackReason: FallbackReason?
+}
+
 /// Per-segment diagnostic snapshot captured during a ``VRMSpringBoneIntegrationMode/vrm1Reference``
 /// or ``VRMSpringBoneIntegrationMode/vrm1Fixed60`` simulation step.
 ///
@@ -269,6 +293,15 @@ public struct VRMSpringBoneReferenceSegmentTrace: Sendable, Equatable {
     /// World-space solver output after enhanced contacts, ring corrections and
     /// travel limits. Compare with ``finalTail`` to measure their net correction.
     public var postProtectionTail: SIMD3<Float>
+    /// Final head position, including any ring correction to the preceding link.
+    public var postProtectionHead: SIMD3<Float>
+    /// First-pass contacts in solver order. Sweeps that cannot reach the entry surface
+    /// are included even when they leave the tail unchanged.
+    public var bodyContacts: [VRMSpringBoneBodyContactTrace]
+    /// Absolute link length error in metres using both endpoints after all passes.
+    public var finalLengthError: Float {
+        abs(simd_distance(postProtectionHead, postProtectionTail) - boneLength)
+    }
 
     public init(
         chainIndex: Int,
@@ -278,7 +311,9 @@ public struct VRMSpringBoneReferenceSegmentTrace: Sendable, Equatable {
         tailBeforeColliders: SIMD3<Float>,
         tailsAfterEachCollider: [SIMD3<Float>],
         finalTail: SIMD3<Float>,
-        postProtectionTail: SIMD3<Float>? = nil
+        postProtectionTail: SIMD3<Float>? = nil,
+        bodyContacts: [VRMSpringBoneBodyContactTrace] = [],
+        postProtectionHead: SIMD3<Float>? = nil
     ) {
         self.chainIndex = chainIndex
         self.segmentIndex = segmentIndex
@@ -288,5 +323,7 @@ public struct VRMSpringBoneReferenceSegmentTrace: Sendable, Equatable {
         self.tailsAfterEachCollider = tailsAfterEachCollider
         self.finalTail = finalTail
         self.postProtectionTail = postProtectionTail ?? finalTail
+        self.postProtectionHead = postProtectionHead ?? headPosition
+        self.bodyContacts = bodyContacts
     }
 }

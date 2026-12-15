@@ -116,8 +116,16 @@ struct ReferenceSegmentTraceHeader {
     float boneLength;        // offset 16
     uint colliderCount;      // offset 20
     uint tailOffset;         // offset 24
-    uint _pad0;              // offset 28
+    uint contactCount;       // offset 28
 };                           // stride 32
+
+struct ReferenceBodyContactTrace {
+    uint colliderIndex;
+    float timeOfImpact;
+    float correctionDistance;
+    float inflatedRadius;
+    uint fallbackReason;
+};                           // stride 20
 
 struct ReferenceEnhancedParams {
     uint enabled;                // offset 0: 0 = authored-only standard, 1 = VMK enhanced
