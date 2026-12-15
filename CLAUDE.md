@@ -98,7 +98,7 @@ Add `--json` for machine-readable output (agent-friendly). Sessions persist betw
   *   **MSAA Alpha-to-Coverage:** `RendererConfig(sampleCount: 4)` enables 4x MSAA with alpha-to-coverage for MASK materials. Smoothly fades alpha cutout edges using subpixel coverage.
 *   **Animation:**
   *   **VRMA Retargeting:** Automatically maps animation rest pose to model rest pose (T-pose).
-  *   **Morph Compute:** Morph accumulation always runs on a GPU compute kernel, capped at 8 active targets per primitive dispatch; surplus lowest-weight targets are dropped. There is no CPU morph path.
+  *   **Morph Compute:** Morph accumulation always runs on GPU compute kernels in passes of up to 8 active targets per dispatch; when a primitive stream has more than 8 active morphs, passes are chunked sequentially so lower-weight targets are accumulated rather than dropped. There is no CPU morph path.
 *   **Physics (`SpringBone*`):**
   *   One VRM 1.0 integrator in Metal. Production uses fixed 60 Hz ticks with enhanced contacts. Raw playback uses frame delta with authored contacts.
 *   **ARKit Integration:**

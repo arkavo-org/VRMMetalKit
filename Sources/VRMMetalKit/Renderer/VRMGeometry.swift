@@ -330,6 +330,10 @@ public final class VRMPrimitive: @unchecked Sendable {
     public internal(set) var morphPositionsSoA: MTLBuffer?
     /// Per-(target, 64-vertex block) physical block map (`0xFFFFFFFF` = all-zero block).
     internal var morphBlockMapBuffer: MTLBuffer?
+    /// Per-target flag indicating whether at least one vertex on this primitive's shared morph
+    /// stream has a non-zero position delta. Used by `VRMRenderer` to skip zero-delta targets
+    /// before active-set sorting and chunked GPU dispatch.
+    internal var nonZeroMorphMask: [Bool] = []
     /// Zero-allocation alias of ``vertexBuffer`` (`VRMPositionVertex` is already 16-byte `SIMD3<Float>`).
     public var basePositionsBuffer: MTLBuffer? { vertexBuffer }
 
@@ -726,6 +730,7 @@ public final class VRMPrimitive: @unchecked Sendable {
         primitive.morphTargets = leader.morphTargets
         primitive.morphPositionsSoA = leader.morphPositionsSoA
         primitive.morphBlockMapBuffer = leader.morphBlockMapBuffer
+        primitive.nonZeroMorphMask = leader.nonZeroMorphMask
         primitive.localMin = leader.localMin
         primitive.localMax = leader.localMax
         primitive.skinningInputSample = leader.skinningInputSample
@@ -1120,6 +1125,21 @@ public final class VRMPrimitive: @unchecked Sendable {
         uploadedMorphTargetCount = morphCount
         uploadedMorphVertexCount = vertexCount
 
+        var mask = [Bool](repeating: false, count: morphCount)
+        if blocksPerTarget > 0 {
+            for morphIdx in 0..<morphCount {
+                let rowStart = morphIdx * blocksPerTarget
+                let rowEnd = min(rowStart + blocksPerTarget, blockMap.count)
+                for entryIdx in rowStart..<rowEnd {
+                    if blockMap[entryIdx] != 0xFFFFFFFF {
+                        mask[morphIdx] = true
+                        break
+                    }
+                }
+            }
+        }
+        nonZeroMorphMask = mask
+
         morphBlockMapBuffer = blockMap.withUnsafeBytes { bytes in
             device.makeBuffer(
                 bytes: bytes.baseAddress!,
@@ -1318,6 +1338,7 @@ public final class VRMPrimitive: @unchecked Sendable {
         morphStreamHandle = other.morphStreamHandle
         morphPositionsSoA = other.morphPositionsSoA
         morphBlockMapBuffer = other.morphBlockMapBuffer
+        nonZeroMorphMask = other.nonZeroMorphMask
         localMin = other.localMin
         localMax = other.localMax
         skinningInputSample = other.skinningInputSample

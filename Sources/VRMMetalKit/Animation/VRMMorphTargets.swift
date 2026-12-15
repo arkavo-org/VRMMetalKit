@@ -71,10 +71,13 @@ public struct ActiveMorph {
 /// ``VRMSkinningSystem``. It manages three buffer families:
 /// 1. A flat weights buffer of size ``VRMConstants/Rendering/maxMorphTargets``,
 ///    written by ``updateMorphWeights(_:)`` for legacy single-pass paths.
-/// 2. An "active set" buffer of at most ``maxActiveMorphs`` (8) entries,
-///    rebuilt each frame by ``buildActiveSet(weights:)``: weights with
-///    absolute value above ``morphEpsilon`` are sorted by `|weight|`
-///    descending and the top entries kept.
+/// 2. An "active set" buffer of at most ``maxActiveMorphs`` (8) entries per dispatch,
+///    rebuilt each frame by ``buildActiveSet(weights:nonZeroMask:)``: weights with
+///    absolute value above ``morphEpsilon`` are sorted by `|weight|` descending.
+///    When more than ``maxActiveMorphs`` targets are active on a stream, the serial
+///    compute encoder dispatches in sequential chunks of ``maxActiveMorphs`` (each
+///    subsequent chunk reading back the previous chunk's output buffer) so lower-weight
+///    targets (e.g. gaze morphs sharing a face vertex stream) are never evicted.
 /// 3. Per-primitive private-storage output buffers, allocated lazily per frame slot by
 ///    ``getOrCreateMorphedPositionBuffer(for:vertexCount:frameSlot:)``.
 ///
@@ -83,11 +86,16 @@ public struct ActiveMorph {
 /// `applyMorphsCompute(basePositions:deltaPositions:outputPositions:vertexCount:morphCount:commandBuffer:)`
 /// blit-copies base positions into the output (so the output is always
 /// well-defined). When the set is non-empty, the
-/// `morph_accumulate_positions` kernel reads the SoA delta buffer and
-/// accumulates `weight_i * delta_i` for each active morph. The active-set
-/// cap of ``maxActiveMorphs`` (8) keeps shader register pressure bounded
-/// — additional active morphs beyond the cap are silently dropped after
-/// sorting by absolute weight.
+/// `morph_accumulate_positions` (or block-sparse) kernel reads the SoA
+/// delta buffer and accumulates `weight_i * delta_i` for up to
+/// ``maxActiveMorphs`` (8) targets per dispatch to keep shader register
+/// pressure bounded. Public single-pass ``buildActiveSet(weights:nonZeroMask:)``
+/// caps its returned set at ``maxActiveMorphs`` (8); the renderer's
+/// stream-keyed path collects all active non-zero targets for the stream
+/// (`limit: nil`) and dispatches sequential chunks of ``maxActiveMorphs``
+/// so lower-weight targets are accumulated rather than silently dropped.
+/// ``getActiveSetBuffer()`` grows on demand to match ``getActiveCount()``
+/// whenever the active set exceeds ``maxActiveMorphs``.
 ///
 /// ### Threading
 /// All public methods are intended to be called on the same thread that
@@ -100,13 +108,15 @@ public final class VRMMorphTargetSystem {
 
     /// Maximum number of morphs the compute kernel will accumulate in a single dispatch (sourced from ``VRMConstants/Rendering/maxActiveMorphs``).
     public static let maxActiveMorphs = VRMConstants.Rendering.maxActiveMorphs
-    /// Weights with absolute value below this threshold are filtered out by ``buildActiveSet(weights:)``.
+    /// Weights with absolute value below this threshold are filtered out by ``buildActiveSet(weights:nonZeroMask:)``.
     public static let morphEpsilon = VRMConstants.Physics.morphEpsilon
     private var activeSet: [ActiveMorph] = []
     private var activeSetBuffer: MTLBuffer?
+    private var activeSetBufferCapacity: Int = 0
     private var lastActiveSetWeights: [Float]?
     private var activeSetsByStream: [ObjectIdentifier: [ActiveMorph]] = [:]
     private var lastWeightsByStream: [ObjectIdentifier: [Float]] = [:]
+    private var maskedWeightsScratch: [Float] = []
 
     // Triple-buffered morphed output buffers keyed by shared morph stream ID (or primitive ObjectIdentifier).
     private var morphedPositionRings: [ObjectIdentifier: [MTLBuffer?]] = [:]
@@ -138,6 +148,7 @@ public final class VRMMorphTargetSystem {
         let activeSetSize = MemoryLayout<ActiveMorph>.stride * VRMMorphTargetSystem.maxActiveMorphs
         activeSetBuffer = device.makeBuffer(length: activeSetSize, options: .storageModeShared)
         activeSetBuffer?.label = "Morph ActiveSet"
+        activeSetBufferCapacity = activeSetBuffer != nil ? VRMMorphTargetSystem.maxActiveMorphs : 0
     }
 
     private func setupComputePipeline() throws {
@@ -235,29 +246,52 @@ public final class VRMMorphTargetSystem {
 
     // MARK: - Active Set Management
 
-    /// Filters `weights` against ``morphEpsilon``, sorts the survivors by `|weight|` descending, and keeps up to ``maxActiveMorphs``.
+    /// Filters `weights` against ``morphEpsilon`` (and optional per-stream `nonZeroMask`),
+    /// sorts the survivors by `|weight|` descending, and keeps up to ``maxActiveMorphs``.
     ///
     /// Updates the GPU active-set buffer and the cached ``getActiveSet()``
     /// in place; returns the resulting array for callers that want to
     /// inspect it.
-    public func buildActiveSet(weights: [Float]) -> [ActiveMorph] {
-        return buildActiveSetImpl(weights, streamKey: nil)
+    public func buildActiveSet(weights: [Float], nonZeroMask: [Bool]? = nil) -> [ActiveMorph] {
+        return buildActiveSetImpl(weights, nonZeroMask: nonZeroMask, streamKey: nil, limit: Self.maxActiveMorphs)
     }
 
-    internal func buildActiveSet(weights: ArraySlice<Float>, streamKey: ObjectIdentifier? = nil) -> [ActiveMorph] {
-        return buildActiveSetImpl(weights, streamKey: streamKey)
+    internal func buildActiveSet(
+        weights: ArraySlice<Float>,
+        nonZeroMask: [Bool]? = nil,
+        streamKey: ObjectIdentifier? = nil,
+        limit: Int? = VRMMorphTargetSystem.maxActiveMorphs
+    ) -> [ActiveMorph] {
+        return buildActiveSetImpl(weights, nonZeroMask: nonZeroMask, streamKey: streamKey, limit: limit)
     }
 
-    private func buildActiveSetImpl<C: Collection>(_ weights: C, streamKey: ObjectIdentifier?) -> [ActiveMorph] where C.Element == Float {
+    private func buildActiveSetImpl<C: Collection>(
+        _ weights: C,
+        nonZeroMask: [Bool]?,
+        streamKey: ObjectIdentifier?,
+        limit: Int?
+    ) -> [ActiveMorph] where C.Element == Float {
         let epsilon = VRMMorphTargetSystem.morphEpsilon
 
+        // Materialize masked weights once into scratch storage to avoid repeated mask checks.
+        maskedWeightsScratch.removeAll(keepingCapacity: true)
+        maskedWeightsScratch.reserveCapacity(weights.count)
         var anyActive = false
-        for w in weights {
-            if abs(w) > epsilon {
-                anyActive = true
-                break
+        if let mask = nonZeroMask, !mask.isEmpty {
+            var idx = 0
+            for w in weights {
+                let effective = (idx < mask.count && !mask[idx]) ? 0 : w
+                maskedWeightsScratch.append(effective)
+                if abs(effective) > epsilon { anyActive = true }
+                idx &+= 1
+            }
+        } else {
+            for w in weights {
+                maskedWeightsScratch.append(w)
+                if abs(w) > epsilon { anyActive = true }
             }
         }
+
         if !anyActive {
             activeSet.removeAll(keepingCapacity: true)
             if let streamKey {
@@ -274,96 +308,105 @@ public final class VRMMorphTargetSystem {
 
         if let streamKey {
             if let last = lastWeightsByStream[streamKey],
-               last.count == weights.count,
+               last.count == maskedWeightsScratch.count,
                let cached = activeSetsByStream[streamKey] {
                 var changed = false
-                var i = 0
-                for w in weights {
-                    if abs(last[i] - w) > epsilon {
+                for i in 0..<maskedWeightsScratch.count {
+                    if abs(last[i] - maskedWeightsScratch[i]) > epsilon {
                         changed = true
                         break
                     }
-                    i += 1
                 }
                 if !changed {
                     activeSet = cached
                     return activeSet
                 }
             }
-        } else if let last = lastActiveSetWeights, last.count == weights.count {
+        } else if let last = lastActiveSetWeights, last.count == maskedWeightsScratch.count {
             var changed = false
-            var i = 0
-            for w in weights {
-                if abs(last[i] - w) > epsilon {
+            for i in 0..<maskedWeightsScratch.count {
+                if abs(last[i] - maskedWeightsScratch[i]) > epsilon {
                     changed = true
                     break
                 }
-                i += 1
             }
             if !changed {
                 return activeSet
             }
         }
 
-        let maxActive = VRMMorphTargetSystem.maxActiveMorphs
+        let cap = limit ?? maskedWeightsScratch.count
         activeSet.removeAll(keepingCapacity: true)
-        if activeSet.capacity < maxActive {
-            activeSet.reserveCapacity(maxActive)
+        if activeSet.capacity < min(cap, maskedWeightsScratch.count) {
+            activeSet.reserveCapacity(min(cap, maskedWeightsScratch.count))
         }
-        var minAbsInTop: Float = 0
 
-        var idx: UInt32 = 0
-        for weight in weights {
-            let aw = abs(weight)
-            if aw > epsilon {
-                if activeSet.count < maxActive || aw > minAbsInTop {
-                    let entry = ActiveMorph(index: idx, weight: weight)
+        if let limit {
+            var minAbsInTop: Float = 0
+            for i in 0..<maskedWeightsScratch.count {
+                let weight = maskedWeightsScratch[i]
+                let aw = abs(weight)
+                if aw > epsilon && (activeSet.count < limit || aw > minAbsInTop) {
+                    let entry = ActiveMorph(index: UInt32(i), weight: weight)
                     var insertAt = activeSet.count
                     while insertAt > 0 && aw > abs(activeSet[insertAt - 1].weight) {
                         insertAt -= 1
                     }
-                    if activeSet.count < maxActive {
+                    if activeSet.count < limit {
                         activeSet.insert(entry, at: insertAt)
-                    } else if insertAt < maxActive {
+                    } else if insertAt < limit {
                         activeSet.removeLast()
                         activeSet.insert(entry, at: insertAt)
                     }
-                    if activeSet.count == maxActive {
-                        minAbsInTop = abs(activeSet[maxActive - 1].weight)
+                    if activeSet.count == limit {
+                        minAbsInTop = abs(activeSet[limit - 1].weight)
                     }
                 }
             }
-            idx &+= 1
+        } else {
+            for i in 0..<maskedWeightsScratch.count {
+                let weight = maskedWeightsScratch[i]
+                if abs(weight) > epsilon {
+                    activeSet.append(ActiveMorph(index: UInt32(i), weight: weight))
+                }
+            }
+            activeSet.sort { abs($0.weight) > abs($1.weight) }
         }
 
-        if let buffer = activeSetBuffer, !activeSet.isEmpty {
-            let pointer = buffer.contents().bindMemory(to: ActiveMorph.self, capacity: activeSet.count)
-            for i in 0..<activeSet.count {
-                pointer[i] = activeSet[i]
+        if !activeSet.isEmpty {
+            if activeSet.count > activeSetBufferCapacity {
+                let requiredBytes = MemoryLayout<ActiveMorph>.stride * activeSet.count
+                if let grown = device.makeBuffer(length: requiredBytes, options: .storageModeShared) {
+                    grown.label = "Morph ActiveSet"
+                    activeSetBuffer = grown
+                    activeSetBufferCapacity = activeSet.count
+                }
+            }
+            if let buffer = activeSetBuffer {
+                let copyCount = min(activeSet.count, activeSetBufferCapacity)
+                let pointer = buffer.contents().bindMemory(to: ActiveMorph.self, capacity: copyCount)
+                for i in 0..<copyCount {
+                    pointer[i] = activeSet[i]
+                }
             }
         }
 
         if let streamKey {
             activeSetsByStream[streamKey] = activeSet
-            if var existing = lastWeightsByStream.removeValue(forKey: streamKey) {
-                existing.removeAll(keepingCapacity: true)
-                existing.append(contentsOf: weights)
-                lastWeightsByStream[streamKey] = existing
-            } else {
-                lastWeightsByStream[streamKey] = Array(weights)
-            }
+            var stored = lastWeightsByStream.removeValue(forKey: streamKey) ?? []
+            stored.removeAll(keepingCapacity: true)
+            stored.append(contentsOf: maskedWeightsScratch)
+            lastWeightsByStream[streamKey] = stored
         } else {
-            if lastActiveSetWeights == nil {
-                lastActiveSetWeights = Array(weights)
-            } else {
-                lastActiveSetWeights!.removeAll(keepingCapacity: true)
-                lastActiveSetWeights!.append(contentsOf: weights)
-            }
+            var stored = lastActiveSetWeights ?? []
+            stored.removeAll(keepingCapacity: true)
+            stored.append(contentsOf: maskedWeightsScratch)
+            lastActiveSetWeights = stored
         }
         return activeSet
     }
 
-    /// Returns the cached active-morph set from the most recent ``buildActiveSet(weights:)`` call.
+    /// Returns the cached active-morph set from the most recent ``buildActiveSet(weights:nonZeroMask:)`` call.
     public func getActiveSet() -> [ActiveMorph] {
         return activeSet
     }
@@ -373,9 +416,11 @@ public final class VRMMorphTargetSystem {
         return activeSetBuffer
     }
 
-    /// Returns the number of entries currently in the active set.
+    /// Returns the number of entries currently in the active set (guaranteed not to exceed
+    /// ``getActiveSetBuffer()`` capacity when a GPU buffer is allocated).
     public func getActiveCount() -> Int {
-        return activeSet.count
+        guard activeSetBuffer != nil else { return activeSet.count }
+        return min(activeSet.count, activeSetBufferCapacity)
     }
 
     /// Returns `true` when the active set is non-empty (used by the renderer to decide whether to dispatch the morph compute pass).
@@ -459,21 +504,12 @@ public final class VRMMorphTargetSystem {
         }
 
         encoder.setComputePipelineState(pipelineState)
-        encoder.setBuffer(basePositions, offset: 0, index: 0)
         encoder.setBuffer(deltaBlocks, offset: 0, index: 1)
-
-        let activeBytes = MemoryLayout<ActiveMorph>.stride * activeSet.count
-        activeSet.withUnsafeBufferPointer { pointer in
-            encoder.setBytes(pointer.baseAddress!, length: activeBytes, index: 2)
-        }
 
         var vCount = UInt32(vertexCount)
         var bCount = UInt32(blocksPerTarget)
-        var aCount = UInt32(activeSet.count)
-
         encoder.setBytes(&vCount, length: MemoryLayout<UInt32>.size, index: 3)
         encoder.setBytes(&bCount, length: MemoryLayout<UInt32>.size, index: 4)
-        encoder.setBytes(&aCount, length: MemoryLayout<UInt32>.size, index: 5)
         encoder.setBuffer(outputPositions, offset: 0, index: 6)
         encoder.setBuffer(blockMap, offset: 0, index: 7)
 
@@ -483,7 +519,22 @@ public final class VRMMorphTargetSystem {
             height: 1,
             depth: 1
         )
-        encoder.dispatchThreadgroups(threadgroupsPerGrid, threadsPerThreadgroup: threadsPerThreadgroup)
+
+        let chunkSize = Self.maxActiveMorphs
+        activeSet.withUnsafeBufferPointer { pointer in
+            guard let basePtr = pointer.baseAddress else { return }
+            var chunkStart = 0
+            while chunkStart < pointer.count {
+                let chunkCount = min(chunkSize, pointer.count - chunkStart)
+                // Serial compute encoder guarantees prior chunk writes to outputPositions complete before the next dispatch.
+                encoder.setBuffer(chunkStart == 0 ? basePositions : outputPositions, offset: 0, index: 0)
+                encoder.setBytes(basePtr + chunkStart, length: MemoryLayout<ActiveMorph>.stride * chunkCount, index: 2)
+                var aCount = UInt32(chunkCount)
+                encoder.setBytes(&aCount, length: MemoryLayout<UInt32>.size, index: 5)
+                encoder.dispatchThreadgroups(threadgroupsPerGrid, threadsPerThreadgroup: threadsPerThreadgroup)
+                chunkStart += chunkCount
+            }
+        }
         return true
     }
 
@@ -540,27 +591,14 @@ public final class VRMMorphTargetSystem {
 
         encoder.setComputePipelineState(pipelineState)
 
-        // Set buffers
-        encoder.setBuffer(basePositions, offset: 0, index: 0)
+        // Set invariant buffers & constants
         encoder.setBuffer(deltaPositions, offset: 0, index: 1)
-        // Per-dispatch setBytes so batched primitives do not share one
-        // overwriteable active-set buffer (the GPU sees each draw's set).
-        let activeBytes = MemoryLayout<ActiveMorph>.stride * activeSet.count
-        activeSet.withUnsafeBufferPointer { pointer in
-            encoder.setBytes(pointer.baseAddress!, length: activeBytes, index: 2)
-        }
-
-        // Set constants
         var vCount = UInt32(vertexCount)
         var mCount = UInt32(morphCount)
-        var aCount = UInt32(activeSet.count)
-
         encoder.setBytes(&vCount, length: MemoryLayout<UInt32>.size, index: 3)
         encoder.setBytes(&mCount, length: MemoryLayout<UInt32>.size, index: 4)
-        encoder.setBytes(&aCount, length: MemoryLayout<UInt32>.size, index: 5)
         encoder.setBuffer(outputPositions, offset: 0, index: 6)
 
-        // Dispatch threads
         let threadsPerThreadgroup = MTLSize(width: 256, height: 1, depth: 1)
         let threadgroupsPerGrid = MTLSize(
             width: (vertexCount + 255) / 256,
@@ -568,7 +606,23 @@ public final class VRMMorphTargetSystem {
             depth: 1
         )
 
-        encoder.dispatchThreadgroups(threadgroupsPerGrid, threadsPerThreadgroup: threadsPerThreadgroup)
+        // Dispatch in chunks of maxActiveMorphs (8) so shared-stream avatars with >8 active
+        // morphs (e.g. face + eye gaze on VRoid meshes) accumulate all active morphs without eviction.
+        let chunkSize = Self.maxActiveMorphs
+        activeSet.withUnsafeBufferPointer { pointer in
+            guard let basePtr = pointer.baseAddress else { return }
+            var chunkStart = 0
+            while chunkStart < pointer.count {
+                let chunkCount = min(chunkSize, pointer.count - chunkStart)
+                // Serial compute encoder guarantees prior chunk writes to outputPositions complete before the next dispatch.
+                encoder.setBuffer(chunkStart == 0 ? basePositions : outputPositions, offset: 0, index: 0)
+                encoder.setBytes(basePtr + chunkStart, length: MemoryLayout<ActiveMorph>.stride * chunkCount, index: 2)
+                var aCount = UInt32(chunkCount)
+                encoder.setBytes(&aCount, length: MemoryLayout<UInt32>.size, index: 5)
+                encoder.dispatchThreadgroups(threadgroupsPerGrid, threadsPerThreadgroup: threadsPerThreadgroup)
+                chunkStart += chunkCount
+            }
+        }
 
         return true
     }
