@@ -74,10 +74,10 @@ public struct ActiveMorph {
 /// 2. An "active set" buffer of at most ``maxActiveMorphs`` (8) entries per dispatch,
 ///    rebuilt each frame by ``buildActiveSet(weights:nonZeroMask:)``: weights with
 ///    absolute value above ``morphEpsilon`` are sorted by `|weight|` descending.
-///    When more than ``maxActiveMorphs`` targets are active on a stream, the compute
-///    pass dispatches in sequential chunks of ``maxActiveMorphs`` with an output-buffer
-///    memory barrier between passes so lower-weight targets (e.g. gaze morphs sharing a
-///    face vertex stream) are never evicted.
+///    When more than ``maxActiveMorphs`` targets are active on a stream, the serial
+///    compute encoder dispatches in sequential chunks of ``maxActiveMorphs`` (each
+///    subsequent chunk reading back the previous chunk's output buffer) so lower-weight
+///    targets (e.g. gaze morphs sharing a face vertex stream) are never evicted.
 /// 3. Per-primitive private-storage output buffers, allocated lazily per frame slot by
 ///    ``getOrCreateMorphedPositionBuffer(for:vertexCount:frameSlot:)``.
 ///
@@ -526,9 +526,7 @@ public final class VRMMorphTargetSystem {
             var chunkStart = 0
             while chunkStart < pointer.count {
                 let chunkCount = min(chunkSize, pointer.count - chunkStart)
-                if chunkStart > 0 {
-                    encoder.memoryBarrier(resources: [outputPositions])
-                }
+                // Serial compute encoder guarantees prior chunk writes to outputPositions complete before the next dispatch.
                 encoder.setBuffer(chunkStart == 0 ? basePositions : outputPositions, offset: 0, index: 0)
                 encoder.setBytes(basePtr + chunkStart, length: MemoryLayout<ActiveMorph>.stride * chunkCount, index: 2)
                 var aCount = UInt32(chunkCount)
@@ -616,9 +614,7 @@ public final class VRMMorphTargetSystem {
             var chunkStart = 0
             while chunkStart < pointer.count {
                 let chunkCount = min(chunkSize, pointer.count - chunkStart)
-                if chunkStart > 0 {
-                    encoder.memoryBarrier(resources: [outputPositions])
-                }
+                // Serial compute encoder guarantees prior chunk writes to outputPositions complete before the next dispatch.
                 encoder.setBuffer(chunkStart == 0 ? basePositions : outputPositions, offset: 0, index: 0)
                 encoder.setBytes(basePtr + chunkStart, length: MemoryLayout<ActiveMorph>.stride * chunkCount, index: 2)
                 var aCount = UInt32(chunkCount)
