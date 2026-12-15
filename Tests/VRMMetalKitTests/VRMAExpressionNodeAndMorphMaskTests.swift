@@ -391,6 +391,18 @@ final class VRMAExpressionNodeAndMorphMaskTests: XCTestCase {
             limit: nil
         )
         XCTAssertEqual(active.count, 12, "shared-stream active set must retain all 12 non-zero morphs for chunked dispatch")
+        XCTAssertEqual(morphSys.getActiveCount(), 12)
+        let activeBuf = try XCTUnwrap(morphSys.getActiveSetBuffer())
+        XCTAssertGreaterThanOrEqual(
+            activeBuf.length,
+            12 * MemoryLayout<ActiveMorph>.stride,
+            "getActiveSetBuffer() must grow to hold all getActiveCount() entries without OOB read"
+        )
+        let bufEntries = activeBuf.contents().bindMemory(to: ActiveMorph.self, capacity: 12)
+        for i in 0..<12 {
+            XCTAssertEqual(bufEntries[i].index, active[i].index)
+            XCTAssertEqual(bufEntries[i].weight, active[i].weight, accuracy: 1e-6)
+        }
 
         guard let cmdBuf = queue.makeCommandBuffer(),
               let enc = cmdBuf.makeComputeCommandEncoder() else {

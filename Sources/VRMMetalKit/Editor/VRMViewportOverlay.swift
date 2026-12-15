@@ -215,7 +215,6 @@ public struct VRMDeformedSurface: Sendable {
         let active = weights.enumerated()
             .filter { abs($0.element) > VRMMorphTargetSystem.morphEpsilon }
             .sorted { abs($0.element) > abs($1.element) }
-            .prefix(VRMMorphTargetSystem.maxActiveMorphs)
 
         let skin = node.skin.flatMap { model.skins[safe: $0] }
         let palette = skin.map { skin in

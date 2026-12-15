@@ -86,11 +86,16 @@ public struct ActiveMorph {
 /// `applyMorphsCompute(basePositions:deltaPositions:outputPositions:vertexCount:morphCount:commandBuffer:)`
 /// blit-copies base positions into the output (so the output is always
 /// well-defined). When the set is non-empty, the
-/// `morph_accumulate_positions` kernel reads the SoA delta buffer and
-/// accumulates `weight_i * delta_i` for each active morph. The active-set
-/// cap of ``maxActiveMorphs`` (8) keeps shader register pressure bounded
-/// — additional active morphs beyond the cap are silently dropped after
-/// sorting by absolute weight.
+/// `morph_accumulate_positions` (or block-sparse) kernel reads the SoA
+/// delta buffer and accumulates `weight_i * delta_i` for up to
+/// ``maxActiveMorphs`` (8) targets per dispatch to keep shader register
+/// pressure bounded. Public single-pass ``buildActiveSet(weights:nonZeroMask:)``
+/// caps its returned set at ``maxActiveMorphs`` (8); the renderer's
+/// stream-keyed path collects all active non-zero targets for the stream
+/// (`limit: nil`) and dispatches sequential chunks of ``maxActiveMorphs``
+/// so lower-weight targets are accumulated rather than silently dropped.
+/// ``getActiveSetBuffer()`` grows on demand to match ``getActiveCount()``
+/// whenever the active set exceeds ``maxActiveMorphs``.
 ///
 /// ### Threading
 /// All public methods are intended to be called on the same thread that
@@ -107,6 +112,7 @@ public final class VRMMorphTargetSystem {
     public static let morphEpsilon = VRMConstants.Physics.morphEpsilon
     private var activeSet: [ActiveMorph] = []
     private var activeSetBuffer: MTLBuffer?
+    private var activeSetBufferCapacity: Int = 0
     private var lastActiveSetWeights: [Float]?
     private var activeSetsByStream: [ObjectIdentifier: [ActiveMorph]] = [:]
     private var lastWeightsByStream: [ObjectIdentifier: [Float]] = [:]
@@ -142,6 +148,7 @@ public final class VRMMorphTargetSystem {
         let activeSetSize = MemoryLayout<ActiveMorph>.stride * VRMMorphTargetSystem.maxActiveMorphs
         activeSetBuffer = device.makeBuffer(length: activeSetSize, options: .storageModeShared)
         activeSetBuffer?.label = "Morph ActiveSet"
+        activeSetBufferCapacity = activeSetBuffer != nil ? VRMMorphTargetSystem.maxActiveMorphs : 0
     }
 
     private func setupComputePipeline() throws {
@@ -366,11 +373,21 @@ public final class VRMMorphTargetSystem {
             activeSet.sort { abs($0.weight) > abs($1.weight) }
         }
 
-        if let buffer = activeSetBuffer, !activeSet.isEmpty {
-            let copyCount = min(activeSet.count, Self.maxActiveMorphs)
-            let pointer = buffer.contents().bindMemory(to: ActiveMorph.self, capacity: copyCount)
-            for i in 0..<copyCount {
-                pointer[i] = activeSet[i]
+        if !activeSet.isEmpty {
+            if activeSet.count > activeSetBufferCapacity {
+                let requiredBytes = MemoryLayout<ActiveMorph>.stride * activeSet.count
+                if let grown = device.makeBuffer(length: requiredBytes, options: .storageModeShared) {
+                    grown.label = "Morph ActiveSet"
+                    activeSetBuffer = grown
+                    activeSetBufferCapacity = activeSet.count
+                }
+            }
+            if let buffer = activeSetBuffer {
+                let copyCount = min(activeSet.count, activeSetBufferCapacity)
+                let pointer = buffer.contents().bindMemory(to: ActiveMorph.self, capacity: copyCount)
+                for i in 0..<copyCount {
+                    pointer[i] = activeSet[i]
+                }
             }
         }
 
@@ -399,9 +416,11 @@ public final class VRMMorphTargetSystem {
         return activeSetBuffer
     }
 
-    /// Returns the number of entries currently in the active set.
+    /// Returns the number of entries currently in the active set (guaranteed not to exceed
+    /// ``getActiveSetBuffer()`` capacity when a GPU buffer is allocated).
     public func getActiveCount() -> Int {
-        return activeSet.count
+        guard activeSetBuffer != nil else { return activeSet.count }
+        return min(activeSet.count, activeSetBufferCapacity)
     }
 
     /// Returns `true` when the active set is non-empty (used by the renderer to decide whether to dispatch the morph compute pass).
