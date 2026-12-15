@@ -264,6 +264,20 @@ public struct VRMSpringBoneBodyContactTrace: Sendable, Equatable {
     public let residualDepth: Float
     /// Geometric fallback taken during this projection, independent of final clearance.
     public let fallbackReason: FallbackReason?
+
+    public init(
+        colliderIndex: Int,
+        timeOfImpact: Float?,
+        correctionDistance: Float,
+        residualDepth: Float,
+        fallbackReason: FallbackReason?
+    ) {
+        self.colliderIndex = colliderIndex
+        self.timeOfImpact = timeOfImpact
+        self.correctionDistance = correctionDistance
+        self.residualDepth = residualDepth
+        self.fallbackReason = fallbackReason
+    }
 }
 
 /// Per-segment diagnostic snapshot captured during a ``VRMSpringBoneIntegrationMode/vrm1Reference``
