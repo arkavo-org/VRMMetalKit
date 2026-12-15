@@ -403,6 +403,7 @@ public final class VRMModelEditor {
             if !primitive.morphTargets.isEmpty {
                 primitive.morphPositionsSoA = nil
                 primitive.morphBlockMapBuffer = nil
+                primitive.nonZeroMorphMask = []
                 primitive.morphBlocksPerTarget = 0
                 primitive.morphPhysicalBlockCount = 0
                 primitive.uploadedMorphTargetCount = 0

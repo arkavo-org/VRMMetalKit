@@ -132,16 +132,14 @@ final class VRMASpecComplianceTests: XCTestCase {
         let clip = try VRMAnimationLoader.loadVRMA(from: url, model: nil)
 
         let headTrack = clip.jointTracks.first { $0.bone == .head }
-        if let track = headTrack {
-            XCTAssertNil(track.scaleSampler,
-                         "scaleSampler must be nil for humanoid bones per spec")
-        }
+        XCTAssertNil(headTrack,
+                     "scale-only humanoid track must be dropped per spec (no empty JointTrack)")
     }
 
     // MARK: - B6: Translation-track restricted to hips
 
     /// Spec: "must not include translations for bones other than the Hips bone."
-    /// A non-hips bone with a translation track must produce a JointTrack with nil translationSampler.
+    /// A non-hips bone with only a translation track must produce no JointTrack.
     func testB6_nonHipsTranslationDropped() throws {
         let glb = try VRMAGLBBuilder()
             .addHumanoidBone(name: "head", nodeIndex: 1)
@@ -154,10 +152,8 @@ final class VRMASpecComplianceTests: XCTestCase {
         let clip = try VRMAnimationLoader.loadVRMA(from: url, model: nil)
 
         let headTrack = clip.jointTracks.first { $0.bone == .head }
-        if let track = headTrack {
-            XCTAssertNil(track.translationSampler,
-                         "translationSampler must be nil for non-hips humanoid bones per spec")
-        }
+        XCTAssertNil(headTrack,
+                     "translation-only non-hips track must be dropped per spec (no empty JointTrack)")
     }
 
     /// Hips bone MUST retain translation track.
@@ -172,11 +168,10 @@ final class VRMASpecComplianceTests: XCTestCase {
 
         let clip = try VRMAnimationLoader.loadVRMA(from: url, model: nil)
 
-        let hipsTrack = clip.jointTracks.first { $0.bone == .hips }
-        if let track = hipsTrack {
-            XCTAssertNotNil(track.translationSampler,
-                            "translationSampler must be present for hips bone per spec")
-        }
+        let hipsTrack = try XCTUnwrap(clip.jointTracks.first { $0.bone == .hips },
+                                      "hips JointTrack must be present")
+        XCTAssertNotNil(hipsTrack.translationSampler,
+                        "translationSampler must be present for hips bone per spec")
     }
 
     // MARK: - B1: lookAt block parsing + lookAtTargetSampler

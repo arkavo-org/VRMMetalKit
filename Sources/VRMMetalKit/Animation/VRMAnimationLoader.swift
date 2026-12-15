@@ -294,6 +294,7 @@ public enum VRMAnimationLoader {
         }()
 
         // Map expression names to their node indices from VRMC_vrm_animation extension
+        var expressionNodeIndices: Set<Int> = []
         let animationExpressionNodes: [String: Int] = {
             guard
                 let extensionDict = document.extensions?["VRMC_vrm_animation"] as? [String: Any],
@@ -310,15 +311,16 @@ public enum VRMAnimationLoader {
             // Parse preset expressions
             if let preset = expressions["preset"] as? [String: Any] {
                 for (expressionName, value) in preset {
-                    if gazePresets.contains(expressionName) {
-                        #if VRM_METALKIT_ENABLE_LOGS
-                        vrmLogLoader("[VRMAnimationLoader] Skipping gaze preset '\(expressionName)' per VRMC_vrm_animation spec")
-                        #endif
-                        continue
-                    }
                     if let expressionDict = value as? [String: Any],
                        let nodeAny = expressionDict["node"],
                        let nodeIndex = intValue(from: nodeAny) {
+                        expressionNodeIndices.insert(nodeIndex)
+                        if gazePresets.contains(expressionName) {
+                            #if VRM_METALKIT_ENABLE_LOGS
+                            vrmLogLoader("[VRMAnimationLoader] Skipping gaze preset '\(expressionName)' per VRMC_vrm_animation spec")
+                            #endif
+                            continue
+                        }
                         map[expressionName] = nodeIndex
                     }
                 }
@@ -330,12 +332,23 @@ public enum VRMAnimationLoader {
                     if let expressionDict = value as? [String: Any],
                        let nodeAny = expressionDict["node"],
                        let nodeIndex = intValue(from: nodeAny) {
+                        expressionNodeIndices.insert(nodeIndex)
                         map[expressionName] = nodeIndex
                     }
                 }
             }
 
             return map
+        }()
+
+        // Spec (VRMC_vrm_animation-1.0): lookAt node drives gaze, not a humanoid or scene bone.
+        let lookAtNodeIndex: Int? = {
+            guard let extensionDict = document.extensions?["VRMC_vrm_animation"] as? [String: Any],
+                  let lookAtBlock = extensionDict["lookAt"] as? [String: Any],
+                  let lookAtNodeAny = lookAtBlock["node"] else {
+                return nil
+            }
+            return intValue(from: lookAtNodeAny)
         }()
 
         // Map VRMA node names to bones using the target model's humanoid mapping when extension data isn't available.
@@ -376,6 +389,8 @@ public enum VRMAnimationLoader {
 
         for nodeIndex in nodeTracks.keys.sorted() {
             if excludedEyeNodes.contains(nodeIndex) { continue }
+            if expressionNodeIndices.contains(nodeIndex) && animationNodeToBone[nodeIndex] == nil { continue }
+            if lookAtNodeIndex == nodeIndex && animationNodeToBone[nodeIndex] == nil { continue }
             guard let tracks = nodeTracks[nodeIndex] else { continue }
             let nodeName = document.nodes?[safe: nodeIndex]?.name ?? ""
             if let resolved = Self.resolveHumanoidBone(
@@ -410,17 +425,20 @@ public enum VRMAnimationLoader {
         var assignedBones: Set<VRMHumanoidBone> = []
 
         for candidate in humanoidCandidates {
-            if assignedBones.insert(candidate.bone).inserted {
-                #if DEBUG
-                if debugLoggedBones.insert(candidate.bone).inserted {
-                    vrmLogLoader("[VRMAnimationLoader] Retargeted node \(candidate.nodeName) -> bone \(candidate.bone)")
+            if !assignedBones.contains(candidate.bone) {
+                let added = processHumanoidTrack(bone: candidate.bone, nodeName: candidate.nodeName, tracks: candidate.tracks,
+                                                 animationRestTransforms: animationRestTransforms,
+                                                 modelRestTransforms: modelRestTransforms,
+                                                 nodeIndex: candidate.nodeIndex,
+                                                 clip: &clip)
+                if added {
+                    assignedBones.insert(candidate.bone)
+                    #if DEBUG
+                    if debugLoggedBones.insert(candidate.bone).inserted {
+                        vrmLogLoader("[VRMAnimationLoader] Retargeted node \(candidate.nodeName) -> bone \(candidate.bone)")
+                    }
+                    #endif
                 }
-                #endif
-                processHumanoidTrack(bone: candidate.bone, nodeName: candidate.nodeName, tracks: candidate.tracks,
-                                    animationRestTransforms: animationRestTransforms,
-                                    modelRestTransforms: modelRestTransforms,
-                                    nodeIndex: candidate.nodeIndex,
-                                    clip: &clip)
             } else {
                 #if DEBUG
                 vrmLogLoader("[VRMAnimationLoader] Skipping duplicate humanoid candidate '\(candidate.nodeName)' for bone \(candidate.bone)")
@@ -476,10 +494,7 @@ public enum VRMAnimationLoader {
         // Distance for the head-local target is 1.0 by convention because
         // VRMLookAtController normalises the direction internally; only the
         // direction matters for the eventual yaw/pitch.
-        if let extensionDict = document.extensions?["VRMC_vrm_animation"] as? [String: Any],
-           let lookAtBlock = extensionDict["lookAt"] as? [String: Any],
-           let lookAtNodeAny = lookAtBlock["node"],
-           let lookAtNodeIndex = intValue(from: lookAtNodeAny),
+        if let lookAtNodeIndex,
            let lookAtTracks = nodeTracks[lookAtNodeIndex] {
             if let translationTrack = lookAtTracks["translation"] {
                 clip.lookAtTargetSampler = { t in sampleVector3(translationTrack, at: t) }
@@ -516,6 +531,7 @@ public enum VRMAnimationLoader {
 
     // MARK: - Humanoid Track Processing
 
+    @discardableResult
     private static func processHumanoidTrack(
         bone: VRMHumanoidBone,
         nodeName: String,
@@ -524,7 +540,7 @@ public enum VRMAnimationLoader {
         modelRestTransforms: [VRMHumanoidBone: RestTransform],
         nodeIndex: Int,
         clip: inout AnimationClip
-    ) {
+    ) -> Bool {
         // Prepare samplers
         let animationRest = animationRestTransforms[nodeIndex] ?? RestTransform.identity
         let modelRest = modelRestTransforms[bone]
@@ -602,6 +618,10 @@ public enum VRMAnimationLoader {
         }
         #endif
 
+        guard rotationSampler != nil || translationSampler != nil else {
+            return false
+        }
+
         let jointTrack = JointTrack(
             bone: bone,
             rotationSampler: rotationSampler,
@@ -609,6 +629,7 @@ public enum VRMAnimationLoader {
             scaleSampler: scaleSampler
         )
         clip.addJointTrack(jointTrack)
+        return true
     }
 
     // MARK: - Bone-Name Fallback Heuristics

@@ -2000,13 +2000,10 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
                 }
 
                 let morphCount = primitive.morphTargets.count
-                let availableCount = min(rawMeshWeights.count, morphCount)
-                let localWeights = rawMeshWeights[0..<availableCount]
-
                 performanceTracker?.beginPhase(.morphActiveSet)
-                let primitiveActiveSet = morphTargetSystem.buildActiveSet(
-                    weights: localWeights,
-                    streamKey: streamID
+                let primitiveActiveSet = buildActiveMorphsForStream(
+                    primitive: primitive,
+                    rawMeshWeights: rawMeshWeights
                 )
                 performanceTracker?.endPhase(.morphActiveSet)
 
@@ -2076,6 +2073,22 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
         }
 
         return morphedBuffers
+    }
+
+    internal func buildActiveMorphsForStream(
+        primitive: VRMPrimitive,
+        rawMeshWeights: [Float]
+    ) -> [ActiveMorph] {
+        guard let morphTargetSystem else { return [] }
+        let availableCount = min(rawMeshWeights.count, primitive.morphTargets.count)
+        let localWeights = rawMeshWeights[0..<availableCount]
+        let nonZeroMask = primitive.nonZeroMorphMask.isEmpty ? nil : primitive.nonZeroMorphMask
+        return morphTargetSystem.buildActiveSet(
+            weights: localWeights,
+            nonZeroMask: nonZeroMask,
+            streamKey: primitive.morphStreamID,
+            limit: nil
+        )
     }
 
     private func encodePreSkinnedStreams(
