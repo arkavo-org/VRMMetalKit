@@ -1,0 +1,28 @@
+# Copyright 2026 Arkavo. Licensed under the Apache License, Version 2.0.
+name: SpringBoneBenchmark
+packages:
+  VRMMetalKit:
+    path: ../..
+targets:
+  SpringBoneBenchmark:
+    type: application
+    platform: iOS
+    deploymentTarget: "26.0"
+    sources:
+      - SpringBoneBenchmark.swift
+      - path: ../../AvatarSample_A_1.0.vrm.glb
+        buildPhase: resources
+      - path: ../../AvatarSample_U_1.0.vrm.glb
+        buildPhase: resources
+      - path: .
+        includes: ["avatar.vrm"]
+        buildPhase: resources
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: org.arkavo.SpringBoneBenchmark
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
+        INFOPLIST_KEY_UISupportedInterfaceOrientations: "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
+    dependencies:
+      - package: VRMMetalKit
