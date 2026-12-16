@@ -82,7 +82,33 @@ struct ReferenceSegmentTraceHeaderGPU: Sendable {
     var boneLength: Float
     var colliderCount: UInt32
     var tailOffset: UInt32
-    var _pad0: UInt32 = 0
+    var contactCount: UInt32 = 0
+}
+
+struct ReferenceBodyContactTraceGPU: Sendable {
+    var colliderIndex: UInt32
+    var timeOfImpact: Float
+    var correctionDistance: Float
+    var inflatedRadius: Float
+    var fallbackReason: UInt32
+
+    func decode(collider: ReferenceSyntheticColliderGPU, tail: SIMD3<Float>) -> VRMSpringBoneBodyContactTrace {
+        var center = collider.p0
+        if collider.shapeType == 2 {
+            let axis = collider.p1 - collider.p0
+            let lengthSquared = simd_length_squared(axis)
+            if lengthSquared > 1e-12 {
+                center += axis * simd_clamp(simd_dot(tail - center, axis) / lengthSquared, 0, 1)
+            }
+        }
+        return VRMSpringBoneBodyContactTrace(
+            colliderIndex: Int(colliderIndex),
+            timeOfImpact: timeOfImpact >= 0 ? timeOfImpact : nil,
+            correctionDistance: correctionDistance,
+            residualDepth: max(0, inflatedRadius - simd_distance(tail, center)),
+            fallbackReason: .init(rawValue: fallbackReason)
+        )
+    }
 }
 
 struct ReferenceEnhancedParamsGPU: Sendable {
@@ -342,6 +368,7 @@ extension SpringBoneComputeSystem {
         return Self.decodeReferenceTrace(
             headersBuffer: referenceState.traceHeadersBuffer,
             headersOffset: slot * referenceState.traceHeadersStride,
+            bodyColliders: referenceState.previousSyntheticColliders,
             tailsBuffer: referenceState.traceTailsBuffer,
             tailsOffset: slot * referenceState.traceTailsStride,
             worldPositions: UnsafeBufferPointer(start: worldCurr, count: numBones),
@@ -1052,11 +1079,21 @@ extension SpringBoneComputeSystem {
         referenceState.builtCollisionAuxRevision = buffers.collisionAuxRevision
     }
 
+    private static func traceContactOffset(headerCount: Int) -> Int {
+        refAlignedStride(MemoryLayout<ReferenceSegmentTraceHeaderGPU>.stride * headerCount)
+    }
+
     private func ensureReferenceTraceBuffers(fullSize: Bool) {
         let frames = SpringBoneBuffers.maxBufferedFrames
         let requiredHeaders = fullSize ? max(1, referenceState.segmentMeta.count) : 1
         let requiredTails = fullSize ? max(1, referenceState.totalTraceTailEntries) : 1
-        let headerStride = Self.refAlignedStride(MemoryLayout<ReferenceSegmentTraceHeaderGPU>.stride * requiredHeaders)
+        // Each segment owns a slice after the headers, with at most one endpoint
+        // projection per generated collider. No contact storage when tracing is off.
+        let contactCount = fullSize ? requiredHeaders * referenceState.syntheticColliders.count : 0
+        let headerStride = Self.refAlignedStride(
+            Self.traceContactOffset(headerCount: requiredHeaders)
+                + MemoryLayout<ReferenceBodyContactTraceGPU>.stride * contactCount
+        )
         let tailStride = Self.refAlignedStride(MemoryLayout<SIMD3<Float>>.stride * requiredTails)
         let totalHeaderBytes = headerStride * frames
         let totalTailBytes = tailStride * frames
@@ -1690,6 +1727,9 @@ extension SpringBoneComputeSystem {
         computeEncoder.setBuffer(jointDescsBuf, offset: 0, index: 7)
         computeEncoder.setBuffer(chainColliderIndicesBuf, offset: 0, index: 8)
         computeEncoder.setBuffer(traceHeadersBuf, offset: traceHeadersOffset, index: 10)
+        let contactOffset = captureReferenceTrace && !currSynthetics.isEmpty
+            ? Self.traceContactOffset(headerCount: referenceState.segmentMeta.count) : 0
+        computeEncoder.setBuffer(traceHeadersBuf, offset: traceHeadersOffset + contactOffset, index: 21)
         computeEncoder.setBuffer(traceTailsBuf, offset: traceTailsOffset, index: 11)
         computeEncoder.setBuffer(jointWorldMatricesBuf, offset: jointWorldMatricesOffset, index: 12)
         computeEncoder.setBuffer(outTailSnapshotBuf, offset: outTailSnapshotOffset, index: 14)
@@ -1902,6 +1942,7 @@ extension SpringBoneComputeSystem {
         let finalInputOffset = (baseInputSlot + substepCount - 1) * referenceState.chainDescsStride
         let trace = traceForCompletedStep(substeps: substepCount)
         let capturedTraceHeaders = traceHeadersBuf
+        let capturedBodyColliders = captureReferenceTrace ? sweepStart : []
         let capturedTraceTails = traceTailsBuf
         let capturedSegmentMeta = referenceState.segmentMeta
         let capturedTotalTailEntries = referenceState.totalTraceTailEntries
@@ -1952,6 +1993,7 @@ extension SpringBoneComputeSystem {
                 traceEnabled: capturedTraceEnabled,
                 traceHeaders: capturedTraceHeaders,
                 traceHeadersOffset: traceHeadersOffset,
+                bodyColliders: capturedBodyColliders,
                 traceTails: capturedTraceTails,
                 traceTailsOffset: traceTailsOffset,
                 segmentMeta: capturedSegmentMeta,
@@ -1979,6 +2021,7 @@ extension SpringBoneComputeSystem {
         traceEnabled: Bool,
         traceHeaders: MTLBuffer?,
         traceHeadersOffset: Int,
+        bodyColliders: [ReferenceSyntheticColliderGPU],
         traceTails: MTLBuffer?,
         traceTailsOffset: Int,
         segmentMeta: [SpringBoneReferenceState.SegmentMeta],
@@ -2006,6 +2049,7 @@ extension SpringBoneComputeSystem {
             decodedTrace = Self.decodeReferenceTrace(
                 headersBuffer: traceHeaders,
                 headersOffset: traceHeadersOffset,
+                bodyColliders: bodyColliders,
                 tailsBuffer: traceTails,
                 tailsOffset: traceTailsOffset,
                 worldPositions: UnsafeBufferPointer(start: worldCurrPtr, count: numBones),
@@ -2070,6 +2114,7 @@ extension SpringBoneComputeSystem {
     private static func decodeReferenceTrace(
         headersBuffer: MTLBuffer?,
         headersOffset: Int,
+        bodyColliders: [ReferenceSyntheticColliderGPU],
         tailsBuffer: MTLBuffer?,
         tailsOffset: Int,
         worldPositions: UnsafeBufferPointer<SIMD3<Float>>,
@@ -2083,7 +2128,9 @@ extension SpringBoneComputeSystem {
             return []
         }
         let headerCount = segmentMeta.count
-        guard headersOffset + headerCount * MemoryLayout<ReferenceSegmentTraceHeaderGPU>.stride <= headersBuffer.length,
+        let contactsOffset = headersOffset + traceContactOffset(headerCount: headerCount)
+        let capacity = headerCount * bodyColliders.count
+        guard contactsOffset + capacity * MemoryLayout<ReferenceBodyContactTraceGPU>.stride <= headersBuffer.length,
               tailsOffset + totalTailEntries * MemoryLayout<SIMD3<Float>>.stride <= tailsBuffer.length else {
             return []
         }
@@ -2091,6 +2138,8 @@ extension SpringBoneComputeSystem {
         let headerPtr = headersBuffer.contents()
             .advanced(by: headersOffset)
             .bindMemory(to: ReferenceSegmentTraceHeaderGPU.self, capacity: headerCount)
+        let contacts = headersBuffer.contents().advanced(by: contactsOffset)
+            .bindMemory(to: ReferenceBodyContactTraceGPU.self, capacity: capacity)
         let tailPtr = tailsBuffer.contents()
             .advanced(by: tailsOffset)
             .bindMemory(to: SIMD3<Float>.self, capacity: totalTailEntries)
@@ -2112,6 +2161,14 @@ extension SpringBoneComputeSystem {
                 after.append(tailPtr[base + 1 + c])
             }
             let finalTail = after.last ?? before
+            let output = worldPositions[meta.tailBoneIndex]
+            var bodyContacts: [VRMSpringBoneBodyContactTrace] = []
+            for j in 0..<min(Int(hdr.contactCount), bodyColliders.count) {
+                let contact = contacts[i * bodyColliders.count + j]
+                let index = Int(contact.colliderIndex)
+                guard bodyColliders.indices.contains(index) else { continue }
+                bodyContacts.append(contact.decode(collider: bodyColliders[index], tail: output))
+            }
             result.append(VRMSpringBoneReferenceSegmentTrace(
                 chainIndex: meta.chainIndex,
                 segmentIndex: meta.segmentIndex,
@@ -2120,7 +2177,9 @@ extension SpringBoneComputeSystem {
                 tailBeforeColliders: before,
                 tailsAfterEachCollider: after,
                 finalTail: finalTail,
-                postProtectionTail: worldPositions[meta.tailBoneIndex]
+                postProtectionTail: output,
+                bodyContacts: bodyContacts,
+                postProtectionHead: worldPositions[meta.tailBoneIndex - 1]
             ))
         }
         return result

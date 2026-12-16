@@ -136,6 +136,30 @@ for sample in renderer.springBoneSolverTrace {
 }
 ```
 
+### Inspect generated body contacts
+
+Set `renderer.captureSpringBoneReferenceTrace = true` before advancing a frame.
+After GPU completion, `renderer.latestSpringBoneReferenceTrace` describes the
+last executed tick. At 30 fps, the default solver generally runs two ticks per
+frame and records the second. Capture keeps chains awake and reserves space for
+one contact per segment and generated collider. Turn it off for timing runs.
+
+Each segment retains the authored projections in order. Its `bodyContacts`
+list covers the first endpoint pass against the wearer's generated outside
+spheres and capsules, in solver order. Authored colliders, peers, props, span
+tests and refinement passes do not add entries. A collider index is local to
+the current physics layout.
+
+For each contact, `timeOfImpact` is the fraction along the relative path to
+the inflated surface. A discrete projection has no impact time. A fast crossing
+can have an impact time and zero correction when the entry surface is out of
+reach. Check `fallbackReason` even when `residualDepth` is zero.
+
+`correctionDistance` measures the individual projection. Later contacts can
+change the result. Use `residualDepth` and `finalLengthError` to check the
+completed pose in metres. Compare `finalTail` and `postProtectionTail` for
+the net change, including span, ring and travel constraints.
+
 ## Topics
 
 ### Spec types
@@ -163,6 +187,9 @@ for sample in renderer.springBoneSolverTrace {
 - ``VRMSpringBoneChainSolverSnapshot``
 - ``VRMSpringBoneSolverTraceSample``
 - ``VRMSpringBoneReferenceSegmentTrace``
+- ``VRMSpringBoneBodyContactTrace``
+- ``VRMRenderer/captureSpringBoneReferenceTrace``
+- ``VRMRenderer/latestSpringBoneReferenceTrace``
 - ``VRMRenderer/springBoneChainTravelLimits``
 - ``VRMRenderer/setSpringBoneTravelLimit(_:forChainNamed:)``
 - ``VRMRenderer/latestSpringBoneSolverSnapshot``
