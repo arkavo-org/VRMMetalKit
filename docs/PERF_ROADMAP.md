@@ -1,5 +1,8 @@
 # Performance Roadmap
 
+For the current release, see the [2.0 RC performance plan](releases/2.0-rc-performance.md)
+for benchmark results, implementation order and acceptance tests.
+
 Engineering tracking doc for the prioritized performance work captured in the
 **[Romero-style perf review epic — #200][epic]**. Each row links to a focused
 issue. This file is an index, not a spec — design and implementation detail

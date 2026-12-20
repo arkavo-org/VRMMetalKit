@@ -57,6 +57,7 @@ public final class ArmCounterbalanceLayer: AnimationLayer {
     private var solver: ArmCounterbalanceSolver
     private weak var model: VRMModel?
     private var pending: [VRMHumanoidBone: simd_quatf] = [:]
+    private var applied: [(index: Int, base: simd_quatf, result: simd_quatf)] = []
 
     public var currentIntensity: Float { solver.pose.intensity }
     public var currentPose: ArmCounterbalancePose { solver.pose }
@@ -67,6 +68,7 @@ public final class ArmCounterbalanceLayer: AnimationLayer {
 
     public func initialize(with model: VRMModel) {
         self.model = model
+        applied.removeAll(keepingCapacity: true)
     }
 
     public func update(deltaTime: Float, context: AnimationContext) {
@@ -126,12 +128,29 @@ public final class ArmCounterbalanceLayer: AnimationLayer {
         }
     }
 
+    /// Remove the last brace before sampling a sparse or paused clip. Keep any
+    /// intervening host edits to the same bones.
+    func restoreBasePose(in model: VRMModel) {
+        guard !applied.isEmpty, model === self.model else { return }
+        for pose in applied where model.nodes.indices.contains(pose.index) {
+            let node = model.nodes[pose.index]
+            if node.rotation.vector == pose.result.vector {
+                node.rotation = pose.base
+            }
+        }
+        applied.removeAll(keepingCapacity: true)
+    }
+
     public func applyDirect(to model: VRMModel) {
+        applied.removeAll(keepingCapacity: true)
         guard !pending.isEmpty, let humanoid = model.humanoid else { return }
         for (bone, share) in pending {
             guard let idx = humanoid.getBoneNode(bone), idx < model.nodes.count else { continue }
             guard share.angle > 1e-4 else { continue }
-            model.nodes[idx].rotation = simd_normalize(model.nodes[idx].rotation * share)
+            let node = model.nodes[idx]
+            let base = node.rotation
+            node.rotation = simd_normalize(base * share)
+            applied.append((idx, base, node.rotation))
         }
     }
 

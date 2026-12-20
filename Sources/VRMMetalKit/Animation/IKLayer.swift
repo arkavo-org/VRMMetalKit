@@ -226,6 +226,7 @@ public final class IKLayer: AnimationLayer {
     /// Reset the IK layer state (call when animation changes).
     public func reset() {
         contactDetector.reset()
+        footTargetSource?.reset()
         pendingOutput = nil
     }
 
@@ -353,9 +354,17 @@ extension AnimationLayerCompositor {
 
 /// Supplies world-space planting targets after root motion and postural edits.
 public protocol FootTargetSource: AnyObject {
+    /// Drop cached world targets when the layer resets, including after a capture step.
+    /// Stateful sources should seed from the next update's ankle positions.
+    func reset()
     func update(leftFootPos: SIMD3<Float>, rightFootPos: SIMD3<Float>, deltaTime: Float)
     /// Returns nil when the foot is free.
     func plantedTarget(_ foot: BalanceModel.Foot) -> SIMD3<Float>?
+}
+
+public extension FootTargetSource {
+    /// Stateless sources have no cached plants to discard.
+    func reset() {}
 }
 
 extension FootContactDetector: FootTargetSource {

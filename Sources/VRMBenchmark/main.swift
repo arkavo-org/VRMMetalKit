@@ -85,8 +85,7 @@ extension BenchmarkOptions {
         renderer.outlineMinimumPixels = outlineMinPixels
     }
 
-    /// Non-default surface features, recorded in the JSON report so runs with
-    /// different feature sets are not compared as if they were the same.
+    /// Record non-default settings that change the work performed by each mode.
     var enabledFeatureLabels: [String] {
         var labels: [String] = []
         if materialFinish { labels.append("materialFinish") }
@@ -95,6 +94,23 @@ extension BenchmarkOptions {
         if contactShadow { labels.append("contactShadow") }
         if effectiveOutlineScale != 1 { labels.append("outlineScale=\(effectiveOutlineScale)") }
         if outlineMinPixels != 0 { labels.append("outlineMinPixels=\(outlineMinPixels)") }
+        if mode == "render" || mode == "visionos" {
+            if enableSpringBone { labels.append("springBone") }
+            if skipPreDrawTransform { labels.append("skipPreDraw") }
+            if depthPrepass { labels.append("depthPrepass") }
+            if wireframe { labels.append("wireframe") }
+            if debugUVs != 0 { labels.append("debugUVs=\(debugUVs)") }
+            if cameraOffsetY != 0 { labels.append("cameraOffsetY=\(cameraOffsetY)") }
+        }
+        if mode == "visionos" {
+            labels.append("views=\(visionOSViews)")
+            labels.append("submit=\(visionOSSubmit)")
+        }
+        if mode == "render" {
+            if fixedStep { labels.append("fixedStep") }
+            if avatarCount > 1 { labels.append("avatars=\(avatarCount),spacing=\(avatarSpacing)") }
+        }
+        if (mode == "render" || mode == "animation") && fps != 60 { labels.append("fps=\(fps)") }
         return labels
     }
 }
@@ -422,6 +438,16 @@ struct RenderFrameSample {
     let totalMs: Double
 }
 
+/// Validate the buffer after its normal retirement, without adding an extra GPU wait.
+func measuredGPUTime(_ buffer: MTLCommandBuffer) -> Double {
+    let milliseconds = (buffer.gpuEndTime - buffer.gpuStartTime) * 1000
+    guard buffer.status == .completed, milliseconds.isFinite, milliseconds > 0 else {
+        print("ERROR: invalid GPU sample. \(buffer.error?.localizedDescription ?? "Check Metal timestamp availability.")")
+        exit(1)
+    }
+    return milliseconds
+}
+
 func printStats(title: String, label: String, unit: String, stats: FrameStats, wallMs: Double) {
     print("""
 
@@ -529,10 +555,6 @@ func finalizeReport(opts: BenchmarkOptions, report: BenchmarkReport) -> Int32 {
     do {
         let baseData = try Data(contentsOf: URL(fileURLWithPath: basePath))
         let baseline = try BenchmarkReport.decode(from: baseData)
-        guard BenchmarkReport.workloadsMatch(baseline: baseline, current: report) else {
-            print("ERROR: the baseline measured a different crowd workload; use the same model, animation, renderer settings and crowd options.")
-            return 1
-        }
         let threshold = BenchmarkComparison.Threshold(
             medianPercent: opts.thresholdMedianPct,
             p95Percent: opts.thresholdP95Pct)
@@ -540,6 +562,7 @@ func finalizeReport(opts: BenchmarkOptions, report: BenchmarkReport) -> Int32 {
             baseline: baseline, current: report, threshold: threshold)
         print("\nBaseline comparison (\(basePath))")
         print(comparison.renderTable())
+        if comparison.invalidReason != nil { return 1 }
         if comparison.passed {
             print("\nResult: PASS — all gated metrics within threshold.")
             return 0
@@ -645,7 +668,13 @@ func runPipelineBaseline(device: MTLDevice, label: String, archiveDir: String?) 
 struct VRMBenchmarkCLI {
     @MainActor
     static func main() async {
-        guard let opts = parseArguments() else { exit(0) }
+        guard let opts = parseArguments() else {
+            exit(CommandLine.arguments.contains("--baseline") ? 1 : 0)
+        }
+        guard opts.frames > 0, opts.warmup >= 0, opts.fps.isFinite, opts.fps > 0 else {
+            print("ERROR: frames and fps must be positive and warmup must be nonnegative.")
+            exit(1)
+        }
 
         // The pipeline-compile baseline measures only shader/pipeline build cost,
         // so it needs no input model.
@@ -662,6 +691,10 @@ struct VRMBenchmarkCLI {
         }
 
         if opts.mode == "pipeline" {
+            guard opts.baselinePath == nil else {
+                print("ERROR: pipeline mode does not produce a comparable timing report.")
+                exit(1)
+            }
             runPipelineBaseline(device: device, label: opts.label, archiveDir: opts.archiveDir)
             exit(0)
         }
@@ -685,24 +718,23 @@ struct VRMBenchmarkCLI {
             let loadOptions = loadingOptions(for: opts.loadingPreset)
             var samples: [Double] = []
             samples.reserveCapacity(opts.frames)
-            let benchStart = CACurrentMediaTime()
-            for _ in 0..<opts.frames {
+            var benchStart = CACurrentMediaTime()
+            for index in -opts.warmup..<opts.frames {
+                if index == 0 { benchStart = CACurrentMediaTime() }
                 let t0 = CACurrentMediaTime()
                 do {
-                    _ = try await VRMModel.load(
+                    let loaded = try await VRMModel.load(
                         from: URL(fileURLWithPath: opts.inputPath),
                         device: device,
                         options: loadOptions)
+                    if index >= 0 {
+                        withExtendedLifetime(loaded) {
+                            samples.append((CACurrentMediaTime() - t0) * 1000.0)
+                        }
+                    }
                 } catch {
                     print("ERROR: failed to load VRM: \(error)")
                     exit(1)
-                }
-                let elapsedMs = (CACurrentMediaTime() - t0) * 1000.0
-                autoreleasepool {
-                    // Per-iteration drain so CG/Foundation autoreleased objects
-                    // from texture decode and glTF parse don't accumulate across
-                    // long sample runs.
-                    samples.append(elapsedMs)
                 }
             }
             let wallMs = (CACurrentMediaTime() - benchStart) * 1000.0
@@ -1015,7 +1047,10 @@ struct VRMBenchmarkCLI {
                 rpd.depthAttachment.storeAction = .dontCare
                 rpd.depthAttachment.clearDepth = 1.0
 
-                guard let cb = commandQueue.makeCommandBuffer() else { return }
+                guard let cb = commandQueue.makeCommandBuffer() else {
+                    print("ERROR: could not allocate the render command buffer.")
+                    exit(1)
+                }
 
                 let t0 = CACurrentMediaTime()
                 let animationStart = CACurrentMediaTime()
@@ -1042,6 +1077,10 @@ struct VRMBenchmarkCLI {
                 let waitStart = CACurrentMediaTime()
                 cb.commit()
                 cb.waitUntilCompleted()
+                guard cb.status == .completed else {
+                    print("ERROR: render submission failed. \(cb.error?.localizedDescription ?? "No GPU diagnostic.")")
+                    exit(1)
+                }
                 waitMs = (CACurrentMediaTime() - waitStart) * 1000.0
                 totalMs = (CACurrentMediaTime() - t0) * 1000.0
             }

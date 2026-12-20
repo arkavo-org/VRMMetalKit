@@ -167,7 +167,7 @@ func runCrowdBenchmark(opts: BenchmarkOptions, device: MTLDevice,
         item.buffer.waitUntilCompleted()
         if let error = item.buffer.error { throw error }
         if let index = item.measuredIndex {
-            gpuSamples[index] = max(0, item.buffer.gpuEndTime - item.buffer.gpuStartTime) * 1000
+            gpuSamples[index] = measuredGPUTime(item.buffer)
         }
     }
 

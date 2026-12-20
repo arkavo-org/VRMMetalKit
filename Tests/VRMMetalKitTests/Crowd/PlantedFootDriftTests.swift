@@ -84,11 +84,86 @@ final class PlantedFootDriftTests: XCTestCase {
 
 private final class FixedPlant: FootTargetSource {
     var target: SIMD3<Float>?
-    func update(leftFootPos: SIMD3<Float>, rightFootPos: SIMD3<Float>, deltaTime: Float) {}
+    private(set) var updates = 0
+    private(set) var resets = 0
+    private(set) var lastLeft: SIMD3<Float>?
+    func reset() {
+        resets += 1
+        target = nil
+    }
+    func update(leftFootPos: SIMD3<Float>, rightFootPos: SIMD3<Float>, deltaTime: Float) {
+        updates += 1
+        lastLeft = leftFootPos
+    }
     func plantedTarget(_ foot: BalanceModel.Foot) -> SIMD3<Float>? { foot == .left ? target : nil }
 }
 
 extension PlantedFootDriftTests {
+    @MainActor func testFootIKResumesAfterEachStagger() async throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("No Metal device") }
+        let a = try await avatar(device, index: 0)
+        let b = try await avatar(device, index: 1)
+        let plant = FixedPlant()
+        let ik = IKLayer()
+        ik.footTargetSource = plant
+        let first = CrowdFrameStepper.Avatar(renderer: a.renderer, model: a.model, player: a.player,
+                                             index: 0, footIK: ik)
+        let driver = CrowdMotionDriver(startSep: 0.8, holdSep: 0.05, approachStart: 0.1,
+                                       approachEnd: 0.3, holdEnd: 0.5, partEnd: 0.7)
+        let stepper = CrowdFrameStepper(avatars: [first, b], driver: driver, group: nil, fps: 60,
+                                        stagger: StaggerShoveParams(shoveGain: 1),
+                                        armCounterbalance: ArmCounterbalanceParams())
+        let controller = try XCTUnwrap(stepper.captureStepController(forAvatar: 0))
+        controller.params.swingDuration = 0.21
+        let brace = try XCTUnwrap(stepper.armCounterbalanceLayer(forAvatar: 0))
+        let armIndex = try XCTUnwrap(a.model.humanoid?.getBoneNode(.leftUpperArm))
+        let arm = a.model.nodes[armIndex]
+        var expectedArm = arm.rotation
+
+        for cycle in 1...2 {
+            var duringContact = 0
+            var afterSeparation = 0
+            var peakOffset: Float = 0
+            var peakArmAngle: Float = 0
+            var resumed = false
+            var hostEdited = false
+            for frame in 0..<360 {
+                if cycle == 2 && brace.currentPose.isActive && !hostEdited {
+                    expectedArm = simd_quatf(angle: 0.1, axis: SIMD3<Float>(0, 0, 1))
+                    arm.rotation = expectedArm
+                    hostEdited = true
+                }
+                if frame == 140 { plant.target = try anklePositions(a.model).0 }
+                let previous = plant.updates
+                stepper.step(frameTime: Float(frame) / 359)
+                let calls = plant.updates - previous
+                if frame > 170 && calls > 0 && !resumed {
+                    resumed = true
+                    XCTAssertNil(plant.target)
+                    XCTAssertEqual(plant.resets, cycle)
+                    let ankle = try anklePositions(a.model).0
+                    XCTAssertLessThan(try simd_distance(ankle, XCTUnwrap(plant.lastLeft)), 0.002)
+                }
+                if (130..<170).contains(frame) { duringContact += calls }
+                if frame >= 300 && calls == 1 { afterSeparation += 1 }
+                let solver = try XCTUnwrap(stepper.staggerSolver(forAvatar: 0))
+                peakOffset = max(peakOffset, simd_length(solver.offset))
+                peakArmAngle = max(peakArmAngle, simd_angle(expectedArm.inverse * arm.rotation))
+            }
+            XCTAssertGreaterThan(peakOffset, 0.01)
+            XCTAssertEqual(duringContact, 0, "Capture stepping owns the feet during contact")
+            XCTAssertEqual(afterSeparation, 60, "Foot IK must resume after cycle \(cycle)")
+            XCTAssertEqual(plant.resets, cycle)
+            XCTAssertTrue(stepper.captureStepController(forAvatar: 0) === controller)
+            XCTAssertEqual(controller.params.swingDuration, 0.21)
+            XCTAssertNil(controller.lastBalance)
+            XCTAssertFalse(brace.currentPose.isActive)
+            XCTAssertGreaterThan(peakArmAngle, 0.01)
+            if cycle == 2 { XCTAssertTrue(hostEdited) }
+            XCTAssertEqual(arm.rotation.vector, expectedArm.vector, "An unkeyed arm must return to its base pose")
+        }
+    }
+
     @MainActor func testCompositorReSolvesAgainstDisplacedRoot() async throws {
         guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("No Metal device") }
         let model = try await avatar(device, index: 0).model
