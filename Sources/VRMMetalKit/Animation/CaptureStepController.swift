@@ -193,6 +193,30 @@ public final class CaptureStepController {
         seeded = true
     }
 
+    /// Land a committed swing without evaluating another step against a departing root.
+    /// Returns true once the next pose can supply fresh ankle positions.
+    func finishCapture(deltaTime: Float, model: VRMModel) -> Bool {
+        lastBalance = nil
+        lastStepClamped = false
+        if isEnabled, seeded, isSwinging {
+            let dt = max(0, deltaTime)
+            advanceSwing(&left, dt: dt)
+            advanceSwing(&right, dt: dt)
+            placeAnkle(.left, worldTarget: target(.left), model: model)
+            placeAnkle(.right, worldTarget: target(.right), model: model)
+            model.updateNodeTransforms()
+            if isSwinging { return false }
+        }
+        seeded = false
+        return true
+    }
+
+    var isSwinging: Bool {
+        if case .swinging = left { return true }
+        if case .swinging = right { return true }
+        return false
+    }
+
     /// Translate planted (and mid-swing) foot world targets by `delta`.
     /// Use when the app soft-resolves the root from collision so planted feet
     /// stay under the body instead of sliding into reverse-knee hyperextension.

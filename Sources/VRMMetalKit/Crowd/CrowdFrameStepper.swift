@@ -74,7 +74,7 @@ public final class CrowdFrameStepper {
     /// ≈0.076 m over-capacity — StaggerShoveIntegrationTests) so a hard shove reads
     /// as a near-full brace and the step's contraction releases it.
     private static let fullBraceResidual: Float = 0.08
-    /// Avatars whose stagger channel has activated (first frame with depth > 0).
+    /// Avatars in contact, returning from a shove, or landing a capture step.
     /// Dormant avatars are byte-identical to the stagger-off path, so Phase 0b's
     /// scripted approach never reads as a CoM disturbance.
     private var staggerActive: Set<Int> = []
@@ -222,6 +222,7 @@ public final class CrowdFrameStepper {
 
         for avatar in avatars {
             // Phase 0a: animation (applies to bones + internal updateNodeTransforms).
+            armLayers[avatar.index]?.restoreBasePose(in: avatar.model)
             avatar.player.update(deltaTime: dt, model: avatar.model, deferConstraints: true)
             // Phase 0b: scripted placement/motion on the scene root(s), via T/R/S.
             let offset = CrowdPlacement.rootTranslation(
@@ -259,6 +260,7 @@ public final class CrowdFrameStepper {
             // snapshot) so it reflects 0d's lean and never spuriously overlaps
             // the partner's equally-stale pre-placement pose on frame 0; the
             // partner side stays on the stale snapshot by design (§4 lag).
+            var captureOwnsFeet = false
             if staggerParams != nil {
                 var depth: Float = 0
                 var pushDirXZ = SIMD2<Float>.zero
@@ -270,7 +272,7 @@ public final class CrowdFrameStepper {
                     pushDirXZ = SIMD2<Float>(away.x, away.z)
                 }
                 if depth > 0 { staggerActive.insert(avatar.index) }
-                if staggerActive.contains(avatar.index) {
+                if staggerActive.contains(avatar.index), let controller = captureSteppers[avatar.index] {
                     let offset = staggerSolvers[avatar.index]?.update(depth: depth, pushDirXZ: pushDirXZ, dt: dt) ?? .zero
                     if offset != .zero {
                         for root in avatar.model.nodes where root.parent == nil {
@@ -279,29 +281,32 @@ public final class CrowdFrameStepper {
                         }
                         avatar.model.updateNodeTransforms()
                     }
-                    // The controller seeds itself from the current ankle worlds on
-                    // its first update — the contact-onset seeding the design's
-                    // activation rule requires.
-                    captureSteppers[avatar.index]?.update(deltaTime: dt, model: avatar.model)
-                    avatar.model.updateNodeTransforms()
-                    // Phase 0f: arm counterbalance. Driven by the controller's own
-                    // balance read, so the brace engages with the imbalance
-                    // transient and RELEASES as the capture step restores the
-                    // margin — intensity is this frame's residual, never a latched
-                    // state. Runs after 0e so the brace sits on the stepped pose
-                    // and the snapshot sees the braced arms.
-                    if let layer = armLayers[avatar.index] {
-                        let balance = captureSteppers[avatar.index]?.lastBalance
-                        let residual = max(0, -(balance?.margin ?? 0))
-                        layer.intensity = min(residual / Self.fullBraceResidual, 1)
-                        layer.fallDirXZ = balance?.imbalanceDirection ?? .zero
-                        layer.update(deltaTime: dt, context: AnimationContext())
-                        layer.applyDirect(to: avatar.model)
+                    if depth == 0 && offset == .zero {
+                        // The landing frame still belongs to capture, even when the swing ends.
+                        captureOwnsFeet = controller.isEnabled && controller.isSwinging
+                        if controller.finishCapture(deltaTime: dt, model: avatar.model) {
+                            staggerActive.remove(avatar.index)
+                            avatar.footIK?.reset()
+                        }
+                    } else {
+                        captureOwnsFeet = controller.isEnabled
+                        controller.update(deltaTime: dt, model: avatar.model)
                         avatar.model.updateNodeTransforms()
                     }
                 }
+                // Phase 0f: let the brace decay independently of the leg handoff.
+                if let layer = armLayers[avatar.index],
+                   staggerActive.contains(avatar.index) || layer.currentPose.isActive {
+                    let balance = captureSteppers[avatar.index]?.lastBalance
+                    let residual = max(0, -(balance?.margin ?? 0))
+                    layer.intensity = min(residual / Self.fullBraceResidual, 1)
+                    layer.fallDirXZ = balance?.imbalanceDirection ?? .zero
+                    layer.update(deltaTime: dt, context: AnimationContext())
+                    layer.applyDirect(to: avatar.model)
+                    avatar.model.updateNodeTransforms()
+                }
             }
-            if !staggerActive.contains(avatar.index), let ik = avatar.footIK {
+            if !captureOwnsFeet, let ik = avatar.footIK {
                 ik.applyAfterPose(to: avatar.model, deltaTime: dt, context: AnimationContext())
             }
             // Constraints follow the final pose even for avatars without an active clip.

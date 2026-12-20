@@ -242,6 +242,33 @@ final class CaptureStepControllerTests: XCTestCase {
         return model
     }
 
+    @MainActor func testFinishCaptureLandsOnceAndReseedsFromMovedAnkles() async throws {
+        let model = try await loadRig()
+        let humanoid = try XCTUnwrap(model.humanoid)
+        let left = model.nodes[try XCTUnwrap(humanoid.getBoneNode(.leftFoot))]
+        let right = model.nodes[try XCTUnwrap(humanoid.getBoneNode(.rightFoot))]
+        let controller = CaptureStepController(params: CaptureStepParams(
+            triggerMargin: 1, swingDuration: 0.2, minStepInterval: 0))
+        controller.seed(leftAnkle: left.worldPosition, rightAnkle: right.worldPosition)
+        let balance = balanceFrom(feet: controller.plantedPositions(), com: SIMD3<Float>(0.5, 1, 0))
+        _ = controller.step(balance: balance, dt: 0.01)
+        XCTAssertTrue(controller.isSwinging)
+        XCTAssertFalse(controller.finishCapture(deltaTime: 0.1, model: model))
+        XCTAssertEqual(controller.plantedFeet.count, 1)
+        XCTAssertTrue(controller.finishCapture(deltaTime: 0.1, model: model))
+        XCTAssertEqual(controller.plantedFeet.count, 2)
+        XCTAssertNil(controller.lastBalance)
+
+        for root in model.nodes where root.parent == nil { root.translation.x += 0.6 }
+        model.updateNodeTransforms()
+        let nextLeft = left.worldPosition
+        let nextRight = right.worldPosition
+        controller.params.triggerMargin = -10
+        controller.update(deltaTime: 1 / 60, model: model)
+        XCTAssertEqual(controller.target(.left), nextLeft)
+        XCTAssertEqual(controller.target(.right), nextRight)
+    }
+
     /// seed() sets the seeded latch: an explicit caller seed survives the first
     /// update() instead of being silently overwritten by the rig's ankle positions.
     @MainActor func testUpdate_explicitSeedSurvivesFirstUpdate() async throws {
