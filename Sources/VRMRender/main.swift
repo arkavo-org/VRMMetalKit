@@ -153,8 +153,8 @@ func printUsage() {
         --camera-pos <x,y,z>       Camera position (default: 0,1.3,1.8)
         --camera-target <x,y,z>    Camera look-at target (default: 0,1.3,0)
         --msaa <samples>           MSAA sample count (1, 2, 4, default: 4)
-        --expression <name>        Apply VRM expression (happy, angry, sad, relaxed,
-                                   surprised, aa, ih, ou, ee, oh, blink, etc.)
+        --expression <name>        Apply a preset (happy, aa, blink, etc.) or an
+                                   exact custom name from the model (e.g. tongueOut)
         --expression-weight <0-1>  Expression weight (default: 1.0)
         --silhouette               Render avatar as a pure-black silhouette
                                    with an additive directional rim
@@ -459,10 +459,12 @@ struct VRMRenderCLI {
             if let expressionName = options.expression {
                 if let preset = VRMExpressionPreset(rawValue: expressionName) {
                     print("  ✓ Expression: \(expressionName) @ \(options.expressionWeight)")
-                    renderer.expressionController?.setExpressionWeight(preset, weight: options.expressionWeight)
+                    renderer.setExpression(preset, weight: options.expressionWeight)
+                } else if model.expressions?.custom[expressionName] != nil {
+                    print("  ✓ Custom expression: \(expressionName) @ \(options.expressionWeight)")
+                    renderer.setExpression(expressionName, weight: options.expressionWeight)
                 } else {
-                    print("  ⚠️ Unknown expression: \(expressionName)")
-                    print("     Available: happy, angry, sad, relaxed, surprised, aa, ih, ou, ee, oh, blink, neutral")
+                    print("  ⚠️ Unknown expression '\(expressionName)' for \(modelURL.lastPathComponent). Use a preset or an exact custom name from this model.")
                 }
             }
 

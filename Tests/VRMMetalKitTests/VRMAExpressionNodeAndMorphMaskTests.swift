@@ -51,10 +51,10 @@ final class VRMAExpressionNodeAndMorphMaskTests: XCTestCase {
         return model
     }
 
-    private func writeFaceOnlyVRMAGLB() throws -> URL {
+    private func writeFaceOnlyVRMAGLB(endWeight: Float = 0.9) throws -> URL {
         // Binary buffer:
         // [0..8):   times: [0.0, 1.0] (2 floats = 8 bytes)
-        // [8..32):  expression translation: [(0.7, 0, 0), (0.9, 0, 0)] (6 floats = 24 bytes)
+        // [8..32):  expression translation: [(0.7, 0, 0), (endWeight, 0, 0)] (6 floats = 24 bytes)
         // [32..56): lookAt translation: [(0.2, 0.1, 1.0), (0.3, -0.1, 1.0)] (6 floats = 24 bytes)
         var bin = Data()
         func appendFloats(_ values: [Float]) {
@@ -63,11 +63,11 @@ final class VRMAExpressionNodeAndMorphMaskTests: XCTestCase {
             }
         }
         appendFloats([0.0, 1.0])
-        appendFloats([0.7, 0.0, 0.0, 0.9, 0.0, 0.0])
+        appendFloats([0.7, 0.0, 0.0, endWeight, 0.0, 0.0])
         appendFloats([0.2, 0.1, 1.0, 0.3, -0.1, 1.0])
         while bin.count % 4 != 0 { bin.append(0) }
 
-        let exprNames = ["aa", "jawOpen", "jawForward", "jawLeft", "jawRight", "mouthSmileLeft"]
+        let exprNames = ["aa", "jawOpen", "jawForward", "jawLeft", "jawRight", "mouthSmileLeft", "tongueOut"]
         var nodes: [[String: Any]] = [["name": "root", "translation": [0, 0, 0], "rotation": [0, 0, 0, 1]]]
         for name in exprNames {
             nodes.append(["name": "Expression_\(name)", "translation": [0, 0, 0]])
@@ -114,6 +114,7 @@ final class VRMAExpressionNodeAndMorphMaskTests: XCTestCase {
                             "jawLeft": ["node": 4],
                             "jawRight": ["node": 5],
                             "mouthSmileLeft": ["node": 6],
+                            "tongueOut": ["node": 7],
                         ],
                     ],
                     "lookAt": ["node": lookAtNodeIndex],
@@ -173,6 +174,36 @@ final class VRMAExpressionNodeAndMorphMaskTests: XCTestCase {
         let lookAt0 = clip.lookAtTargetSampler?(0.0) ?? .zero
         XCTAssertEqual(lookAt0.x, 0.2, accuracy: 1e-4)
         XCTAssertEqual(lookAt0.z, 1.0, accuracy: 1e-4)
+    }
+
+    @MainActor
+    func testCrowdPlaybackForwardsTongueOutAndPresetThroughRelease() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("No Metal device") }
+        let model = try makeModelWithJawBone()
+        let url = try writeFaceOnlyVRMAGLB(endWeight: 0)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let player = AnimationPlayer()
+        player.isLooping = false
+        player.load(try VRMAnimationLoader.loadVRMA(from: url, model: model))
+        let renderer = VRMRenderer(device: device)
+        let controller = try XCTUnwrap(renderer.expressionController)
+        var tongue = VRMExpression(name: "tongueOut")
+        tongue.morphTargetBinds = [VRMMorphTargetBind(node: 3, index: 64, weight: 1, meshIndex: 0)]
+        controller.registerCustomExpression(tongue, name: "tongueOut")
+        renderer.setExpression(.blink, weight: 0.25)
+        let driver = CrowdMotionDriver(startSep: 1, holdSep: 1, approachStart: 0,
+                                       approachEnd: 0.25, holdEnd: 0.75, partEnd: 1)
+        let avatar = CrowdFrameStepper.Avatar(renderer: renderer, model: model, player: player, index: 0)
+        let stepper = CrowdFrameStepper(avatars: [avatar], driver: driver, group: nil, fps: 2)
+
+        stepper.step(frameTime: 0.5)
+        XCTAssertEqual(controller.weight(for: .aa), 0.35, accuracy: 1e-5)
+        XCTAssertEqual(controller.weightsForMesh(0, morphCount: 65)[64], 0.35, accuracy: 1e-5)
+        XCTAssertNil(controller.weight(forCustom: "jawForward"))
+        stepper.step(frameTime: 1)
+        XCTAssertEqual(controller.weightsForMesh(0, morphCount: 65)[64], 0, accuracy: 1e-5)
+        XCTAssertEqual(controller.weight(for: .aa), 0, accuracy: 1e-5)
+        XCTAssertEqual(controller.weight(for: .blink), 0.25)
     }
 
     func testNonHipsTranslationOnlyCandidateIsDroppedWithoutBlockingFallbackRotation() throws {

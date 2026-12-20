@@ -224,6 +224,7 @@ public final class CrowdFrameStepper {
             // Phase 0a: animation (applies to bones + internal updateNodeTransforms).
             armLayers[avatar.index]?.restoreBasePose(in: avatar.model)
             avatar.player.update(deltaTime: dt, model: avatar.model, deferConstraints: true)
+            avatar.player.applyMorphWeights(to: avatar.renderer.expressionController)
             // Phase 0b: scripted placement/motion on the scene root(s), via T/R/S.
             let offset = CrowdPlacement.rootTranslation(
                 avatarIndex: avatar.index, avatarCount: avatars.count, halfSeparation: halfSep)
