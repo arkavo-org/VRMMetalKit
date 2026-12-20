@@ -309,9 +309,9 @@ public final class TextureLoader {
 
     private func createTexture(from imageData: Data, mimeType: String?, textureIndex: Int, sRGB: Bool, mipmapped: Bool, alphaIsCoverage: Bool) async throws -> MTLTexture? {
         // Try using CGImage directly to avoid MTKTextureLoader async crash
-        if let cgImage = TextureUploader.decodeImage(from: imageData) {
+        if let decoded = TextureUploader.decodeBitmap(from: imageData) {
             do {
-                let texture = try createTexture(from: cgImage, textureIndex: textureIndex, sRGB: sRGB,
+                let texture = try createTexture(from: decoded, textureIndex: textureIndex, sRGB: sRGB,
                                                 mipmapped: mipmapped, alphaIsCoverage: alphaIsCoverage)
                 return texture
             } catch {
@@ -343,15 +343,15 @@ public final class TextureLoader {
         }
     }
 
-    private func createTexture(from cgImage: CGImage, textureIndex: Int, sRGB: Bool, mipmapped: Bool, alphaIsCoverage: Bool) throws -> MTLTexture? {
+    private func createTexture(from decoded: TextureUploader.DecodedImage, textureIndex: Int, sRGB: Bool, mipmapped: Bool, alphaIsCoverage: Bool) throws -> MTLTexture? {
         vrmLog("[TextureLoader] createTexture(from CGImage) called, sRGB=\(sRGB), mipmapped=\(mipmapped), alphaIsCoverage=\(alphaIsCoverage)")
 
         // MTKTextureLoader seems to crash when called from background async context
         // Let's create the texture manually instead
 
         vrmLog("[TextureLoader] Getting image dimensions...")
-        let width = cgImage.width
-        let height = cgImage.height
+        let width = decoded.cgImage.width
+        let height = decoded.cgImage.height
         vrmLog("[TextureLoader] Image size: \(width)x\(height)")
 
         let pixelFormat: MTLPixelFormat = sRGB ? .rgba8Unorm_srgb : .rgba8Unorm
@@ -362,7 +362,7 @@ public final class TextureLoader {
         // TextureUploader / TextureMipUploader.
         vrmLog("[TextureLoader] Uploading texture...")
         guard let texture = TextureUploader.makeTexture(
-            cgImage: cgImage,
+            decoded: decoded,
             pixelFormat: pixelFormat,
             device: device,
             mipmapped: mipmapped,

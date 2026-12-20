@@ -367,7 +367,7 @@ public final class ParallelTextureLoader: @unchecked Sendable {
     }
     
     private func createTexture(from imageData: Data, textureIndex: Int, sRGB: Bool, mipmapped: Bool, alphaIsCoverage: Bool) async throws -> MTLTexture? {
-        guard let cgImage = TextureUploader.decodeImage(from: imageData) else {
+        guard let decoded = TextureUploader.decodeBitmap(from: imageData) else {
             throw GLTFError.invalidImageData(
                 textureIndex: textureIndex,
                 reason: "Failed to decode image data",
@@ -382,7 +382,7 @@ public final class ParallelTextureLoader: @unchecked Sendable {
         // material's use of the texture whether alpha weights it. See
         // TextureUploader / TextureMipUploader.
         return TextureUploader.makeTexture(
-            cgImage: cgImage,
+            decoded: decoded,
             pixelFormat: pixelFormat,
             device: device,
             mipmapped: mipmapped,
