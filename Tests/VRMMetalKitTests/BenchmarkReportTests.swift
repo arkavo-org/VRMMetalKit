@@ -95,6 +95,84 @@ final class BenchmarkReportTests: XCTestCase {
 
     // MARK: - Comparator: pass cases
 
+    func testRenderSummaryUsesMedianOfEachMetricAndStillRejectsRepeatRegressions() throws {
+        let a = makeReport(label: "a", render: (1, 2), encode: (1, 2))
+        let b = makeReport(label: "b", render: (1.05, 2.1), encode: (1.5, 2.1))
+        let c = makeReport(label: "c", render: (4, 6), encode: (1.2, 4))
+        let summary = try XCTUnwrap(BenchmarkReport.medianRenderReport([a, b, c]))
+        XCTAssertEqual(summary.stats["render"]?.medianMs, 1.05)
+        XCTAssertEqual(summary.stats["encode"]?.medianMs, 1.2)
+        XCTAssertEqual(summary.stats["encode"]?.p95Ms, 2.1)
+        XCTAssertEqual(summary.stats["render"]?.count, 500)
+        XCTAssertFalse(BenchmarkComparison.compare(baseline: a, current: summary).passed)
+    }
+
+    func testRenderSummaryRetainsCappedAndIntermittentPhaseCounts() throws {
+        let base = makeReport(label: "base", render: (1, 2), encode: (1, 2))
+        let trials = [24, 7, 19].map { readbacks in
+            BenchmarkReport(timestamp: base.timestamp, label: "long",
+                            input: .init(vrm: base.input.vrm, vrma: nil, frames: 1_000, warmup: 30),
+                            config: base.config, system: base.system, stats: [
+                                "render": makeStats(median: 1, p95: 2, count: 1_000),
+                                "encode": makeStats(median: 1, p95: 2, count: 1_000),
+                                "commandEncode": makeStats(median: 0.2, p95: 0.3, count: 600),
+                                "springReadback": makeStats(median: 0.1, p95: 0.2, count: readbacks)
+                            ])
+        }
+        let summary = try XCTUnwrap(BenchmarkReport.medianRenderReport(trials))
+        XCTAssertEqual(summary.stats["render"]?.count, 1_000)
+        XCTAssertEqual(summary.stats["encode"]?.count, 1_000)
+        XCTAssertEqual(summary.stats["commandEncode"]?.count, 600)
+        XCTAssertEqual(summary.stats["springReadback"]?.count, 19)
+        XCTAssertTrue(BenchmarkComparison.compare(baseline: trials[0], current: summary).passed)
+    }
+
+    func testRenderSummaryRejectsInvalidCountsEvenInOneTrial() {
+        let base = makeReport(label: "base", render: (1, 2), encode: (1, 2))
+        func trial(_ key: String, _ count: Int) -> BenchmarkReport {
+            var stats = base.stats
+            stats[key] = makeStats(median: 1, p95: 2, count: count)
+            return BenchmarkReport(timestamp: base.timestamp, label: "trial", input: base.input,
+                                   config: base.config, system: base.system, stats: stats)
+        }
+        for key in ["render", "animation", "encode", "wait", "cpuBudget"] {
+            let full = trial(key, 500)
+            XCTAssertNil(BenchmarkReport.medianRenderReport([full, trial(key, 499), full]))
+        }
+        let partial = trial("morphActiveSet", 12)
+        for badCount in [-1, 0, 501] {
+            XCTAssertNil(BenchmarkReport.medianRenderReport([partial, trial("morphActiveSet", badCount), partial]))
+        }
+    }
+
+    func testRenderSummaryRejectsAnInvalidOrIncomparableTrial() {
+        let a = makeReport(label: "a", render: (1, 2), encode: (1, 2))
+        let invalid = makeReport(label: "bad", render: (0, 1), encode: (1, 2))
+        let foreign = BenchmarkReport(timestamp: a.timestamp, label: "other", input: a.input,
+                                      config: a.config, system: .init(os: "macOS", host: "other"), stats: a.stats)
+        var stats = a.stats
+        stats["encode"] = nil
+        let missing = BenchmarkReport(timestamp: a.timestamp, label: "bad", input: a.input,
+                                      config: a.config, system: a.system, stats: stats)
+        for trial in [invalid, foreign, missing] {
+            XCTAssertNil(BenchmarkReport.medianRenderReport([a, trial, a]))
+        }
+        XCTAssertNil(BenchmarkReport.medianRenderReport([a, a]))
+    }
+
+    func testDifferentMachineRequiresItsOwnReference() throws {
+        let base = makeReport(label: "base", render: (1, 2), encode: (1, 2))
+        for system in [BenchmarkReport.System(os: "macOS", host: "other"),
+                       BenchmarkReport.System(os: "iOS", host: "ci-host")] {
+            let current = BenchmarkReport(timestamp: base.timestamp, label: "current", input: base.input,
+                                          config: base.config, system: system, stats: base.stats)
+            let comparison = BenchmarkComparison.compare(baseline: base, current: current)
+            XCTAssertFalse(comparison.passed)
+            XCTAssertTrue(comparison.deltas.isEmpty)
+            XCTAssertTrue(try XCTUnwrap(comparison.invalidReason).contains("host or OS"))
+        }
+    }
+
     func testComparisonPassesWhenWithinThreshold() {
         // Baseline: render median 1.5 / p95 3.0. Current: 1.6 (+6.7 %) / 3.2 (+6.7 %).
         // Thresholds (default): median 10 %, p95 15 %. Both pass.

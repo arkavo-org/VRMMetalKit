@@ -58,6 +58,7 @@ class ConsumerPinsTests(unittest.TestCase):
         self.script = self.root / "VRMMetalKit/scripts/sync_consumer_pins.sh"
         self.script.parent.mkdir(parents=True)
         shutil.copy(Path(__file__).with_name(self.script.name), self.script)
+        shutil.copy(Path(__file__).with_name("muse_diagnostics.py"), self.script.parent)
         tagged_repo(self.root / "VRMMetalKit", "2.0.0-beta.12")
 
         self.packages = [self.root / name / "Package.swift" for name in
@@ -96,6 +97,34 @@ class ConsumerPinsTests(unittest.TestCase):
         stage_two = self.sync("--musecore", "0.49.0")
         self.assertEqual(stage_two.returncode, 0, stage_two.stderr)
         self.assertEqual(self.project.read_text(), project("2.0.0-beta.12", "0.49.0"))
+
+    def test_muse_requires_matching_release_and_migrates_only_diagnostics(self):
+        self.assertNotEqual(self.sync("--muse").returncode, 0)
+        self.packages[0].write_text(manifest("2.0.0-beta.12"))
+        tagged_repo(self.root / "MuseCore", "0.49.0")
+        app = self.root / "Muse/AvatarMuse.xcodeproj/project.pbxproj"
+        app.parent.mkdir(parents=True)
+        app.write_text(project("2.0.0-beta.7", "0.48.0"))
+        source = self.root / "Muse/Muse"
+        source.mkdir()
+        renderer = source / "Renderer.swift"
+        manager = source / "PhysicsQualityManager.swift"
+        renderer.write_text(r'print("Hz, \(quality.constraintIterations) iterations")')
+        manager.write_text("let iterations = currentQuality.constraintIterations")
+        args = ("--musecore", "0.49.0", "--muse")
+        self.assertNotEqual(self.sync(*args).returncode, 0)
+        self.assertEqual(self.packages[1].read_text(), manifest("2.0.0-beta.11"))
+        manager.write_text(r'Settings: Hz, \(currentQuality.constraintIterations) iterations')
+        dry = self.sync(*args, "--dry-run")
+        self.assertEqual(dry.returncode, 0, dry.stderr)
+        self.assertIn("constraintIterations", renderer.read_text())
+        self.assertEqual(app.read_text(), project("2.0.0-beta.7", "0.48.0"))
+        for _ in range(2):
+            result = self.sync(*args)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(app.read_text(), project("2.0.0-beta.12", "0.49.0"))
+            self.assertEqual(renderer.read_text(), 'print("Hz")')
+            self.assertEqual(manager.read_text(), "Settings: Hz")
 
     def test_mismatched_musecore_release_aborts_before_any_edit(self):
         tagged_repo(self.root / "MuseCore", "0.49.0")

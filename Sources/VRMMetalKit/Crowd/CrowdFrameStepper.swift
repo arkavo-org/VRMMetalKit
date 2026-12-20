@@ -43,6 +43,36 @@ public final class CrowdFrameStepper {
         }
     }
 
+    /// Offsets are in world metres, heading is a rotation about +Y in radians.
+    public struct Placement {
+        public enum Motion { case additive, absolute }
+        public let translation: SIMD3<Float>
+        public let heading: Float
+        public let motion: Motion
+
+        public init(translation: SIMD3<Float>, heading: Float = 0, motion: Motion = .absolute) {
+            self.translation = translation
+            self.heading = heading
+            self.motion = motion
+        }
+    }
+
+    /// Replace the ring driver with independent paths. Called once per avatar per step.
+    public var placement: ((_ avatarID: Int, _ frameTime: Float) -> Placement)?
+    public var reactions: CrowdReactionController? {
+        willSet { if reactions !== newValue { reactions?.reset() } }
+    }
+
+    private struct RootPose {
+        let node: VRMNode
+        let translation: SIMD3<Float>
+        let rotation: simd_quatf
+        var placedTranslation: SIMD3<Float>
+        var placedRotation: simd_quatf
+    }
+    private var placed: [RootPose] = []
+    private var previousTime: Float?
+
     private let avatars: [Avatar]
     private let driver: CrowdMotionDriver
     private let group: SpringBoneContactGroup?
@@ -176,15 +206,27 @@ public final class CrowdFrameStepper {
 
     /// Phase 0 (pose all) + Phase 1+2 (exchange). `frameTime` is normalized [0,1].
     public func step(frameTime: Float) {
-        let driverHalfSep = driver.halfSeparation(at: frameTime)
+        let driverHalfSep = placement == nil ? driver.halfSeparation(at: frameTime) : 0
 
+        if let previousTime, frameTime < previousTime, reactions?.submittedTick == nil {
+            reactions?.reset()
+        }
+        guard reactions?.beginTick() != false else { return }
+        previousTime = frameTime
+        reactions?.restore()
+        for pose in placed {
+            if pose.node.translation == pose.placedTranslation { pose.node.translation = pose.translation }
+            if pose.node.rotation.vector == pose.placedRotation.vector { pose.node.rotation = pose.rotation }
+        }
+        placed.removeAll(keepingCapacity: true)
+        let placement = self.placement
         // World-space torso capsules from the CURRENT (previous-frame-committed)
         // world matrices — the one-frame-lagged partner geometry (design §4) both
         // the clamp and the postural feed read. Gathered only when a component
         // needs it, so the default path stays untouched.
         let needsTorsos = bodyContactMargin != nil || !posturalLayers.isEmpty || staggerParams != nil
         var torsos: [Int: CapsuleCollider] = [:]
-        if needsTorsos {
+        if placement == nil && (bodyContactMargin != nil || (needsTorsos && reactions == nil)) {
             for avatar in avatars {
                 if let t = SpringBoneContactColliderSet.worldTorsoCapsule(model: avatar.model) {
                     torsos[avatar.index] = t
@@ -201,7 +243,7 @@ public final class CrowdFrameStepper {
         // outward by ≈(2r − margin)/chordFactor for exactly one frame, a visible
         // pop at video start.
         let halfSep: Float
-        if let margin = bodyContactMargin, let lastHalfSep = lastAppliedHalfSeparation {
+        if placement == nil, let margin = bodyContactMargin, let lastHalfSep = lastAppliedHalfSeparation {
             halfSep = CrowdContactClamp.clampedHalfSeparation(
                 driverHalfSep: driverHalfSep,
                 lastAppliedHalfSep: lastHalfSep,
@@ -210,15 +252,7 @@ public final class CrowdFrameStepper {
         } else {
             halfSep = driverHalfSep
         }
-        lastAppliedHalfSeparation = halfSep
-
-        // Component B: feed each avatar's layer its nearest partner's torso (lag).
-        if !posturalLayers.isEmpty {
-            for avatar in avatars {
-                posturalLayers[avatar.index]?.partnerTorso =
-                    nearestPartnerTorso(of: avatar.index, torsos: torsos)
-            }
-        }
+        lastAppliedHalfSeparation = placement == nil ? halfSep : nil
 
         for avatar in avatars {
             // Phase 0a: animation (applies to bones + internal updateNodeTransforms).
@@ -226,15 +260,46 @@ public final class CrowdFrameStepper {
             avatar.player.update(deltaTime: dt, model: avatar.model, deferConstraints: true)
             avatar.player.applyMorphWeights(to: avatar.renderer.expressionController)
             // Phase 0b: scripted placement/motion on the scene root(s), via T/R/S.
-            let offset = CrowdPlacement.rootTranslation(
-                avatarIndex: avatar.index, avatarCount: avatars.count, halfSeparation: halfSep)
-            let bases = baseTranslations[avatar.index] ?? [:]
-            for root in avatar.model.nodes where root.parent == nil {
-                let base = bases[ObjectIdentifier(root)] ?? .zero
-                root.translation = base + offset
+            if let placement {
+                let pose = placement(avatar.index, frameTime)
+                let yaw = simd_quatf(angle: pose.heading, axis: SIMD3<Float>(0, 1, 0))
+                for root in avatar.model.nodes where root.parent == nil {
+                    let t = root.translation, q = root.rotation
+                    root.translation = pose.motion == .absolute ? pose.translation : t + pose.translation
+                    root.rotation = pose.motion == .absolute ? yaw : yaw * q
+                    placed.append(RootPose(node: root, translation: t, rotation: q,
+                                           placedTranslation: root.translation, placedRotation: root.rotation))
+                }
+            } else {
+                let offset = CrowdPlacement.rootTranslation(
+                    avatarIndex: avatar.index, avatarCount: avatars.count, halfSeparation: halfSep)
+                let bases = baseTranslations[avatar.index] ?? [:]
+                for root in avatar.model.nodes where root.parent == nil {
+                    let base = bases[ObjectIdentifier(root)] ?? .zero
+                    root.translation = base + offset
+                }
             }
-            // Phase 0c: propagate root motion into world matrices for the snapshot.
             avatar.model.updateNodeTransforms()
+        }
+
+        // Host paths have no shared radius. Correct pairs before any observer or
+        // physical response reads the new placement, including frame zero.
+        if placement != nil, let margin = bodyContactMargin { separate(margin: margin) }
+        if (!posturalLayers.isEmpty || staggerParams != nil) && (placement != nil || reactions != nil) {
+            for avatar in avatars {
+                torsos[avatar.index] = SpringBoneContactColliderSet.worldTorsoCapsule(model: avatar.model)
+            }
+        }
+        if let reactions {
+            var models: [Int: VRMModel] = [:]
+            for avatar in avatars { models[avatar.index] = avatar.model }
+            reactions.advance(models: models, dt: dt)
+        }
+        for avatar in avatars {
+            var brace: ArmCounterbalanceLayer?
+            if let layer = posturalLayers[avatar.index] {
+                layer.partnerTorso = nearestPartnerTorso(of: avatar.index, torsos: torsos)
+            }
             // Phase 0d: postural yield in the kinematic phase — writes the leaned
             // spine/chest BEFORE the spring solver (in drawComposite) runs, so the
             // chest's spring bones inherit the lean (design §3/§3.1). Direct
@@ -259,8 +324,8 @@ public final class CrowdFrameStepper {
             // depth = bodyContactMargin. `mine` is recomputed fresh from this
             // avatar's just-updated pose (not the one-frame-stale `torsos`
             // snapshot) so it reflects 0d's lean and never spuriously overlaps
-            // the partner's equally-stale pre-placement pose on frame 0; the
-            // partner side stays on the stale snapshot by design (§4 lag).
+            // an unplaced partner. Host placement and reactions use a common
+            // current-tick snapshot. The original ring demo retains its lag.
             var captureOwnsFeet = false
             if staggerParams != nil {
                 var depth: Float = 0
@@ -303,20 +368,57 @@ public final class CrowdFrameStepper {
                     layer.intensity = min(residual / Self.fullBraceResidual, 1)
                     layer.fallDirXZ = balance?.imbalanceDirection ?? .zero
                     layer.update(deltaTime: dt, context: AnimationContext())
-                    layer.applyDirect(to: avatar.model)
-                    avatar.model.updateNodeTransforms()
+                    if reactions == nil {
+                        layer.applyDirect(to: avatar.model)
+                        avatar.model.updateNodeTransforms()
+                    } else {
+                        brace = layer
+                    }
                 }
             }
             if !captureOwnsFeet, let ik = avatar.footIK {
                 ik.applyAfterPose(to: avatar.model, deltaTime: dt, context: AnimationContext())
             }
+            reactions?.compose(id: avatar.index, model: avatar.model, dt: dt, brace: brace)
             // Constraints follow the final pose even for avatars without an active clip.
             avatar.model.withLock {
                 avatar.player.solveConstraintsLocked(on: avatar.model)
             }
+            reactions?.didConstrain(id: avatar.index)
+        }
+        for i in placed.indices {
+            placed[i].placedTranslation = placed[i].node.translation
+            placed[i].placedRotation = placed[i].node.rotation
         }
         // Phase 1+2: snapshot all (post-motion, post-yield poses), inject union-minus-self.
         group?.exchange()
+    }
+
+    /// Split horizontal correction equally. Re-measure after each correction
+    /// because a third participant can move either member of an earlier pair.
+    private func separate(margin: Float) {
+        for _ in 0..<8 {
+            var changed = false
+            for (i, a) in avatars.enumerated() {
+                for b in avatars[(i + 1)...] {
+                    guard let ca = SpringBoneContactColliderSet.worldTorsoCapsule(model: a.model),
+                          let cb = SpringBoneContactColliderSet.worldTorsoCapsule(model: b.model) else { continue }
+                    let pts = CrowdContactClamp.closestPoints(ca.p0, ca.p1, cb.p0, cb.p1)
+                    let v = pts.onA - pts.onB
+                    let radius = ca.radius + cb.radius - margin
+                    guard radius > 0, simd_length(v) < radius - 1e-5 else { continue }
+                    let flat = SIMD3<Float>(v.x, 0, v.z)
+                    let axis = simd_length(flat) > 1e-6 ? simd_normalize(flat) : SIMD3<Float>(1, 0, 0)
+                    let move = axis * (sqrt(max(0, radius * radius - v.y * v.y)) - simd_length(flat)) * 0.5
+                    for root in a.model.nodes where root.parent == nil { root.translation += move }
+                    for root in b.model.nodes where root.parent == nil { root.translation -= move }
+                    a.model.updateNodeTransforms()
+                    b.model.updateNodeTransforms()
+                    changed = true
+                }
+            }
+            if !changed { break }
+        }
     }
 
     /// The nearest OTHER avatar's torso capsule to `avatarIndex`, by capsule-midpoint

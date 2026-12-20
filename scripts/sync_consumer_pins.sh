@@ -25,7 +25,8 @@
 #        and re-resolves each. Then release MuseCore with that pin.
 #   2. scripts/sync_consumer_pins.sh 1.2.0 --musecore 0.42.0
 #        Also pins GameOfMods.xcodeproj to VRMMetalKit 1.2.0 and MuseCore
-#        0.42.0, and re-resolves the project.
+#        0.42.0, and re-resolves the project. Add --muse to include AvatarMuse
+#        and migrate its legacy SpringBone iteration diagnostics.
 #
 # Every check runs before any file is edited: the VRMMetalKit tag must exist
 # on origin, every pin must be found, and in stage 2 the MuseCore tag must
@@ -34,7 +35,7 @@
 # (stage 2), because the check reads that tag's Package.swift.
 #
 # Usage:
-#   scripts/sync_consumer_pins.sh <version> [--musecore <version>]
+#   scripts/sync_consumer_pins.sh <version> [--musecore <version> [--muse]]
 #                                 [--projects-root <dir>] [--dry-run]
 
 set -euo pipefail
@@ -46,6 +47,7 @@ usage() {
 
 VERSION=""
 MUSECORE_VERSION=""
+INCLUDE_MUSE=0
 DRY_RUN=0
 VMK_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PROJECTS_ROOT="$(cd "${VMK_ROOT}/.." && pwd)"
@@ -54,6 +56,7 @@ while [[ $# -gt 0 ]]; do
     case "$1" in
         --musecore) MUSECORE_VERSION="${2:-}"; shift 2 ;;
         --projects-root) PROJECTS_ROOT="${2:-}"; shift 2 ;;
+        --muse) INCLUDE_MUSE=1; shift ;;
         --dry-run) DRY_RUN=1; shift ;;
         -h|--help) usage ;;
         -*) echo "error: unknown option $1" >&2; usage ;;
@@ -68,6 +71,10 @@ remote_has_tag() {
     git -C "$1" ls-remote --exit-code --tags origin "refs/tags/$2" >/dev/null 2>&1
 }
 
+if [[ "$INCLUDE_MUSE" == 1 && -z "$MUSECORE_VERSION" ]]; then
+    fail "--muse requires --musecore with a released MuseCore version."
+fi
+
 # --- Checks (nothing is edited until all of them pass) -----------------------
 
 remote_has_tag "$VMK_ROOT" "$VERSION" \
@@ -78,7 +85,10 @@ PACKAGES=(
     "${PROJECTS_ROOT}/GameOfMods/SynthNPCKit/Package.swift"
     "${PROJECTS_ROOT}/VRMAuthorKit/Package.swift"
 )
-PBXPROJ="${PROJECTS_ROOT}/GameOfMods/GameOfMods.xcodeproj/project.pbxproj"
+APPS=("${PROJECTS_ROOT}/GameOfMods/GameOfMods.xcodeproj")
+if [[ "$INCLUDE_MUSE" == 1 ]]; then
+    APPS+=("${PROJECTS_ROOT}/Muse/AvatarMuse.xcodeproj")
+fi
 
 PIN_TOOL="$(mktemp -t vmk_pins.XXXXXX)"
 trap 'rm -f "$PIN_TOOL"' EXIT
@@ -125,7 +135,6 @@ done
 
 if [[ -n "$MUSECORE_VERSION" ]]; then
     MUSECORE_ROOT="${PROJECTS_ROOT}/MuseCore"
-    [[ -f "$PBXPROJ" ]] || fail "missing ${PBXPROJ}"
     remote_has_tag "$MUSECORE_ROOT" "$MUSECORE_VERSION" \
         || fail "MuseCore tag '${MUSECORE_VERSION}' is not on origin. Release MuseCore first (stage 1)."
     git -C "$MUSECORE_ROOT" fetch --quiet origin "refs/tags/${MUSECORE_VERSION}:refs/tags/${MUSECORE_VERSION}"
@@ -133,7 +142,13 @@ if [[ -n "$MUSECORE_VERSION" ]]; then
         | sed -n 's#.*arkavo-org/VRMMetalKit", *exact: *"\([^"]*\)".*#\1#p')"
     [[ "$released_pin" == "$VERSION" ]] \
         || fail "MuseCore ${MUSECORE_VERSION} pins VRMMetalKit '${released_pin}', not '${VERSION}'."
-    python3 "$PIN_TOOL" check xcode "$PBXPROJ" "$VERSION" "$MUSECORE_VERSION"
+    for project in "${APPS[@]}"; do
+        [[ -f "$project/project.pbxproj" ]] || fail "missing $project/project.pbxproj"
+        python3 "$PIN_TOOL" check xcode "$project/project.pbxproj" "$VERSION" "$MUSECORE_VERSION"
+    done
+    if [[ "$INCLUDE_MUSE" == 1 ]]; then
+        python3 "$VMK_ROOT/scripts/muse_diagnostics.py" "${PROJECTS_ROOT}/Muse/Muse"
+    fi
 fi
 
 if [[ "$DRY_RUN" == 1 ]]; then
@@ -158,7 +173,12 @@ if [[ -z "$MUSECORE_VERSION" ]]; then
     exit 0
 fi
 
-python3 "$PIN_TOOL" apply xcode "$PBXPROJ" "$VERSION" "$MUSECORE_VERSION" >/dev/null
-echo "resolving ${PROJECTS_ROOT}/GameOfMods/GameOfMods.xcodeproj..."
-(cd "${PROJECTS_ROOT}/GameOfMods" && xcodebuild -resolvePackageDependencies -project GameOfMods.xcodeproj)
-echo "VRMMetalKit ${VERSION} and MuseCore ${MUSECORE_VERSION} are pinned across every consumer."
+if [[ "$INCLUDE_MUSE" == 1 ]]; then
+    python3 "$VMK_ROOT/scripts/muse_diagnostics.py" "${PROJECTS_ROOT}/Muse/Muse" --apply
+fi
+for project in "${APPS[@]}"; do
+    python3 "$PIN_TOOL" apply xcode "$project/project.pbxproj" "$VERSION" "$MUSECORE_VERSION" >/dev/null
+    echo "resolving $project..."
+    (cd "$(dirname "$project")" && xcodebuild -resolvePackageDependencies -project "$(basename "$project")")
+done
+echo "Pinned VRMMetalKit ${VERSION} and MuseCore ${MUSECORE_VERSION} in the selected consumers."

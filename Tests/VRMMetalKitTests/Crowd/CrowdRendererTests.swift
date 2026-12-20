@@ -261,6 +261,87 @@ final class CrowdRendererTests: XCTestCase {
         XCTAssertEqual(renderer.frameCounter, 3, "Updating settings must keep the renderer's frame state")
     }
 
+    func testDrawAdvancesAfterSubmissionsStopWithAndWithoutAnExplicitTick() async throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("No Metal device") }
+        let queue = try XCTUnwrap(device.makeCommandQueue())
+        let renderer = try await makeRenderer(device: device, sampleCount: 1)
+        let crowd = VRMCrowdRenderer(avatars: [.init(renderer: renderer, player: makeHeadTurnPlayer())],
+                                    policy: .full)
+        let t = try target(device: device, samples: 1)
+        let c = CrowdReactionController()
+        crowd.reactions = c
+        func draw(_ tick: UInt64?) async throws -> Int {
+            let cb = try XCTUnwrap(queue.makeCommandBuffer())
+            crowd.draw(deltaTime: 1.0 / 60, to: t.color, depth: t.depth,
+                       commandBuffer: cb, renderPassDescriptor: t.pass, simulationTick: tick)
+            cb.commit()
+            await cb.completed()
+            XCTAssertNil(cb.error)
+            return crowd.animationUpdates
+        }
+        c.submit(contacts: [], tick: 20)
+        let first = try await draw(nil)
+        let secondEye = try await draw(20)
+        let next = try await draw(21)
+        let nextEye = try await draw(21)
+        c.submit(contacts: [], tick: 22)
+        let scripted = try await draw(nil)
+        let automatic = try await draw(nil)
+        XCTAssertEqual([first, secondEye, next, nextEye, scripted, automatic], [1, 0, 1, 0, 1, 1])
+        XCTAssertEqual(c.time, 4.0 / 60, accuracy: 0.00001)
+    }
+
+    func testReactionRunsOncePerStereoTickIncludingPausedAndThrottledFrames() async throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("No Metal device") }
+        let queue = try XCTUnwrap(device.makeCommandQueue())
+        let a = try await makeRenderer(device: device, sampleCount: 1)
+        let b = try await makeRenderer(device: device, sampleCount: 1)
+        let model = try XCTUnwrap(a.model)
+        let source = try XCTUnwrap(model.humanoid?.getBoneNode(.leftUpperArm))
+        let targetArm = try XCTUnwrap(model.humanoid?.getBoneNode(.rightUpperArm))
+        model.nodeConstraints = [.init(targetNode: targetArm, constraint: .rotation(sourceNode: source, weight: 1))]
+        let player = makeHeadTurnPlayer()
+        let crowd = VRMCrowdRenderer(avatars: [.init(renderer: a, player: player), .init(renderer: b)],
+                                    policy: .init(maxFullQualityAvatars: 0, backgroundAnimationFPS: 15))
+        let t = try target(device: device, samples: 1)
+        let c = CrowdReactionController()
+        var events = 0, samples = 0
+        c.onContact = { _ in events += 1 }
+        c.reactionFor = { event in
+            guard event.avatarID == 0 else { return .suppressGesture }
+            var clip = AnimationClip(duration: 1)
+            clip.addEulerTrack(bone: .leftUpperArm, axis: .z) { elapsed in
+                samples += 1
+                return 0.4 + elapsed
+            }
+            return .clip(clip, blendIn: 0)
+        }
+        crowd.reactions = c
+        for tick in 0..<3 {
+            if tick == 1 { player.pause() }
+            c.submit(contacts: [.init(a: 0, b: 1, point: .zero, normalForA: .init(1, 0, 0),
+                                       depth: 0.02, closingSpeed: 0)], tick: UInt64(tick))
+            for eye in 0...1 {
+                let cb = try XCTUnwrap(queue.makeCommandBuffer())
+                crowd.draw(deltaTime: 1.0 / 60, to: t.color, depth: t.depth,
+                           commandBuffer: cb, renderPassDescriptor: t.pass, simulationTick: UInt64(tick))
+                cb.commit()
+                await cb.completed()
+                XCTAssertNil(cb.error)
+                if eye == 1 || tick == 1 { XCTAssertEqual(crowd.animationUpdates, 0) }
+                XCTAssertEqual(events, 2 * (tick + 1))
+                XCTAssertEqual(samples, tick + 1)
+                let arm = model.nodes[source]
+                XCTAssertEqual(arm.rotation.angle, 0.4 + Float(tick) / 60, accuracy: 0.001)
+                let expected = model.nodes[targetArm].initialRotation * arm.initialRotation.inverse * arm.rotation
+                XCTAssertLessThan(simd_angle(expected.inverse * model.nodes[targetArm].rotation), 0.001)
+            }
+        }
+        crowd.reactions = nil
+        XCTAssertEqual(events, 8)
+        XCTAssertEqual(model.nodes[source].rotation.vector, model.nodes[source].initialRotation.vector)
+    }
+
     // MARK: - Helpers
 
     private func makeHeadTurnPlayer() -> AnimationPlayer {

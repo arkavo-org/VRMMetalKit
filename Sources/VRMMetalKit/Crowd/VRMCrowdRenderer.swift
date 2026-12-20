@@ -80,6 +80,12 @@ public final class VRMCrowdRenderer {
     /// same order as the shared pass; it exists for comparison and testing.
     public enum Submission: Sendable { case sharedPass, individualPasses }
 
+    /// Real-time contact IDs use the avatar's array index. Submit contacts before drawing
+    /// or leave detection to the controller. Reset on a seek or a change of models.
+    public var reactions: CrowdReactionController? {
+        willSet { if reactions !== newValue { reactions?.reset() } }
+    }
+    private let constraintSolver = ConstraintSolver()
     public var policy: Policy
     public private(set) var avatars: [Avatar]
     /// Avatars inside the view in the last frame.
@@ -93,6 +99,7 @@ public final class VRMCrowdRenderer {
     private var sampled: [Bool]
     private var cadence: [Float]
     private var physicsElapsed: [Float]
+    private var physicsDue: [Bool]
 
     /// Offscreen avatars without root motion still sample at this rate, so a pose that
     /// moves back into view is noticed.
@@ -109,6 +116,7 @@ public final class VRMCrowdRenderer {
         sampled = Array(repeating: false, count: avatars.count)
         cadence = Array(repeating: 0, count: avatars.count)
         physicsElapsed = Array(repeating: 0, count: avatars.count)
+        physicsDue = Array(repeating: false, count: avatars.count)
     }
 
     /// Changes an avatar's scheduling settings from the next frame on without resetting
@@ -125,6 +133,9 @@ public final class VRMCrowdRenderer {
     /// whose attachments and load/store actions are used as given (`colorTexture` sizes
     /// the viewport). Set each renderer's camera and any root placement before calling.
     ///
+    /// With reactions enabled, pass the same simulationTick for both eyes. An explicit
+    /// tick only accepts contacts submitted for that tick. Without one, the next draw
+    /// consumes any pending submission, then subsequent unticked draws advance normally.
     /// Root-motion players and ``Avatar/alwaysUpdate`` avatars sample every frame.
     /// When no avatar is active the pass is still encoded, so the target is cleared.
     public func draw(deltaTime: Float,
@@ -132,8 +143,12 @@ public final class VRMCrowdRenderer {
                      depth depthTexture: MTLTexture,
                      commandBuffer: MTLCommandBuffer,
                      renderPassDescriptor: MTLRenderPassDescriptor,
-                     submission: Submission = .sharedPass) {
-        let dt = max(0, deltaTime)
+                     submission: Submission = .sharedPass,
+                     simulationTick: UInt64? = nil) {
+        let reactions = self.reactions
+        let advance = reactions?.beginTick(simulationTick) ?? true
+        if advance { reactions?.restore() }
+        let dt = advance ? max(0, deltaTime) : 0
         let visibility = avatars.map { avatar -> (visible: Bool, distance: Float) in
             if !avatar.renderer.skipPreDrawTransformUpdate {
                 avatar.renderer.model?.updateNodeTransforms()
@@ -167,9 +182,9 @@ public final class VRMCrowdRenderer {
                 : Self.offscreenSampleInterval
             let samplePose = !sampled[i] || avatar.alwaysUpdate || avatar.player?.applyRootMotion == true
                 || cadence[i] + 0.000001 >= interval
-            if samplePose {
+            if advance && samplePose {
                 if let player = avatar.player, let model = renderer.model {
-                    player.update(deltaTime: elapsed[i], model: model)
+                    player.update(deltaTime: elapsed[i], model: model, deferConstraints: reactions != nil)
                     if let expressions = renderer.expressionController, isFull || policy.updateBackgroundMorphs {
                         player.applyMorphWeights(to: expressions)
                     }
@@ -187,20 +202,44 @@ public final class VRMCrowdRenderer {
                 sampled[i] = true
             }
 
+            physicsDue[i] = advance && (isFull || samplePose)
+        }
+
+        if advance, let reactions {
+            var models: [Int: VRMModel] = [:]
+            for i in avatars.indices { models[i] = avatars[i].renderer.model }
+            reactions.advance(models: models, dt: dt)
+            for id in avatars.indices {
+                guard let model = models[id] else { continue }
+                reactions.compose(id: id, model: model, dt: dt, useImpactBrace: true)
+                if !model.nodeConstraints.isEmpty {
+                    model.withLock {
+                        constraintSolver.solve(constraints: model.nodeConstraints, nodes: model.nodes)
+                        model.updateNodeTransforms()
+                    }
+                    reactions.didConstrain(id: id)
+                }
+            }
+        }
+
+        for i in avatars.indices {
+            let avatar = avatars[i]
+            let renderer = avatar.renderer
+            let isFull = full.contains(i) || avatar.alwaysUpdate
             let visible = renderer.crowdVisibility().visible
             if visible { visibleAvatarCount += 1 }
             guard visible || avatar.alwaysUpdate else {
-                physicsElapsed[i] = 0
+                if advance { physicsElapsed[i] = 0 }
                 continue
             }
             if isFull { fullQualityAvatarCount += 1 }
             renderer.springBoneQuality = isFull ? avatar.springBoneQuality : policy.backgroundSpringBoneQuality
             physicsElapsed[i] += dt
-            let stepsPhysics = isFull || samplePose
+            let stepsPhysics = physicsDue[i]
             renderer.crowdSkipsPhysicsStep = !stepsPhysics
             renderer.simulationDeltaTime = TimeInterval(physicsElapsed[i])
             if stepsPhysics { physicsElapsed[i] = 0 }
-            renderer.crowdFreezesMorphs = !(isFull || policy.updateBackgroundMorphs)
+            renderer.crowdFreezesMorphs = !advance || !(isFull || policy.updateBackgroundMorphs)
             active.append(renderer)
         }
 

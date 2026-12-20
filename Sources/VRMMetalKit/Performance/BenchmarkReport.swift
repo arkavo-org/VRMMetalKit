@@ -204,6 +204,40 @@ public struct BenchmarkReport: Codable, Equatable, Sendable {
         self.crowd = crowd
     }
 
+    /// Median of three independent trials per statistic, including the sample count.
+    /// Validate before aggregation so an incomplete trial cannot disappear as an outlier.
+    package static func medianRenderReport(_ trials: [BenchmarkReport]) -> BenchmarkReport? {
+        guard trials.count == 3, let first = trials.first, first.config.mode == "render",
+              trials.allSatisfy({ trial in
+                  trial.crowd == nil && workloadsMatch(baseline: first, current: trial)
+                      && trial.stats.keys == first.stats.keys
+                      && BenchmarkComparison.compare(baseline: first, current: trial).invalidReason == nil
+              }) else { return nil }
+
+        // The render loop samples every frame. Tracker phases only record frames
+        // they ran on and keep a bounded history, even in longer trials.
+        let tracked = Set(PerformanceTracker.Phase.allCases.filter { $0 != .total }.map { "\($0)" })
+        let frames = first.input.frames
+        var summary: [String: FrameStatsSnapshot] = [:]
+        for key in first.stats.keys {
+            let samples = trials.compactMap { $0.stats[key] }
+            let minimumCount = tracked.contains(key) ? 1 : frames
+            guard samples.allSatisfy({
+                (minimumCount...frames).contains($0.count) && $0.medianMs.isFinite &&
+                    $0.medianMs >= 0 && $0.p95Ms.isFinite && $0.p95Ms >= $0.medianMs
+            }) else { return nil }
+            func median<T: Comparable>(_ field: KeyPath<FrameStatsSnapshot, T>) -> T {
+                samples.map { $0[keyPath: field] }.sorted()[1]
+            }
+            summary[key] = .init(count: median(\.count), minMs: median(\.minMs),
+                                 medianMs: median(\.medianMs), meanMs: median(\.meanMs),
+                                 p95Ms: median(\.p95Ms), p99Ms: median(\.p99Ms),
+                                 maxMs: median(\.maxMs), stddevMs: median(\.stddevMs))
+        }
+        return .init(timestamp: first.timestamp, label: "\(first.label) (median of 3)",
+                     input: first.input, config: first.config, system: first.system, stats: summary)
+    }
+
     /// Encodes the report as pretty JSON with sorted keys and ISO-8601 timestamps.
     public func encodeJSON() throws -> Data {
         let encoder = JSONEncoder()
@@ -281,6 +315,9 @@ public struct BenchmarkComparison: Equatable, Sendable {
     ) -> BenchmarkComparison {
         func invalid(_ reason: String) -> BenchmarkComparison {
             BenchmarkComparison(deltas: [], invalidReason: reason)
+        }
+        guard baseline.system == current.system else {
+            return invalid("Different host or OS. Record a reference on this machine from a known-good revision.")
         }
         guard BenchmarkReport.workloadsMatch(baseline: baseline, current: current) else {
             return invalid("Use the same mode, inputs, machine, sample counts and renderer settings.")
