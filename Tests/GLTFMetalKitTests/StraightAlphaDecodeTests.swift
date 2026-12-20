@@ -305,34 +305,82 @@ final class StraightAlphaDecodeTests: XCTestCase {
         return extractTightRGBA(buffer)
     }
 
+    private func independentReferenceRGBA8(fromEncoded data: Data) throws -> [UInt8] {
+        let source = try XCTUnwrap(CGImageSourceCreateWithData(data as CFData, nil))
+        let options = [
+            kCGImageSourceShouldCache: true,
+            kCGImageSourceShouldCacheImmediately: true,
+        ] as CFDictionary
+        let image = try XCTUnwrap(CGImageSourceCreateImageAtIndex(source, 0, options))
+        return try referenceRGBA8(image)
+    }
+
     func testMakeStraightRGBA8BufferPreservesStraightAlpha() throws {
         let authored: [UInt8] = [230, 17, 48, 0, 5, 201, 31, 3]
         let encoded = try pngData(from: authored, width: 2, height: 1)
-        let cgImage = try decodePNG(encoded)
+        let decoded = try XCTUnwrap(TextureUploader.decodeBitmap(from: encoded))
+        XCTAssertTrue(decoded.hasDirectBitmap)
 
-        let (buffer, status) = TextureUploader.makeStraightRGBA8Buffer(from: cgImage)
-        XCTAssertEqual(status, kvImageNoError, "Straight RGBA8 conversion failed with vImage status \(status)")
-        let data = try XCTUnwrap(buffer.data)
-        defer { free(data) }
+        for allowTiling in [false, true] {
+            let (buffer, status) = TextureUploader.makeStraightRGBA8Buffer(from: decoded, allowTiling: allowTiling)
+            XCTAssertEqual(status, kvImageNoError, "Straight RGBA8 conversion failed with vImage status \(status)")
+            let data = try XCTUnwrap(buffer.data)
+            defer { free(data) }
 
-        XCTAssertEqual(Int(buffer.width), 2)
-        XCTAssertEqual(Int(buffer.height), 1)
-        XCTAssertEqual(extractTightRGBA(buffer), authored)
+            XCTAssertEqual(Int(buffer.width), 2)
+            XCTAssertEqual(Int(buffer.height), 1)
+            XCTAssertEqual(extractTightRGBA(buffer), authored)
+        }
     }
 
     func testMakeStraightRGBA8BufferMatchesInitWithCGImageAcrossFormats() throws {
-        // 1. Display P3 RGBA8 (color space conversion)
+        // 1. Display P3 opaque PNG (color space conversion via materializePixels + non-tiled converter)
         let p3 = try XCTUnwrap(CGColorSpace(name: CGColorSpace.displayP3))
-        let p3Pixels: [UInt8] = [200, 100, 50, 255, 230, 17, 48, 0, 5, 201, 31, 3, 12, 34, 56, 128]
-        let p3Image = try XCTUnwrap(CGImage(
-            width: 2, height: 2, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: 8,
+        let p3RGB: [UInt8] = [200, 100, 50, 230, 17, 48, 5, 201, 31, 12, 34, 56]
+        let p3Source = try XCTUnwrap(CGImage(
+            width: 2, height: 2, bitsPerComponent: 8, bitsPerPixel: 24, bytesPerRow: 6,
             space: p3,
-            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.last.rawValue | CGBitmapInfo.byteOrder32Big.rawValue),
-            provider: try XCTUnwrap(CGDataProvider(data: Data(p3Pixels) as CFData)),
+            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.none.rawValue),
+            provider: try XCTUnwrap(CGDataProvider(data: Data(p3RGB) as CFData)),
             decode: nil, shouldInterpolate: false, intent: .defaultIntent
         ))
+        let p3PNG = NSMutableData()
+        let p3Dest = try XCTUnwrap(CGImageDestinationCreateWithData(
+            p3PNG, UTType.png.identifier as CFString, 1, nil))
+        CGImageDestinationAddImage(p3Dest, p3Source, nil)
+        XCTAssertTrue(CGImageDestinationFinalize(p3Dest))
 
-        // 2. Cropped CGImage (strided sub-rectangle)
+        // 2. Inverted CMYK JPEG (exercises materializePixels + non-nil CGImage.decode array)
+        let cmykRaw: [UInt8] = (0..<64).map { (i: Int) -> UInt8 in
+            UInt8((i * 73 + 29) & 0xFF)
+        }
+        let cmykSource = try XCTUnwrap(CGImage(
+            width: 4, height: 4, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: 16,
+            space: CGColorSpaceCreateDeviceCMYK(),
+            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.none.rawValue),
+            provider: try XCTUnwrap(CGDataProvider(data: Data(cmykRaw) as CFData)),
+            decode: nil, shouldInterpolate: false, intent: .defaultIntent
+        ))
+        let cmykJPEG = NSMutableData()
+        let cmykDest = try XCTUnwrap(CGImageDestinationCreateWithData(
+            cmykJPEG, UTType.jpeg.identifier as CFString, 1, nil))
+        CGImageDestinationAddImage(cmykDest, cmykSource, nil)
+        XCTAssertTrue(CGImageDestinationFinalize(cmykDest))
+
+        for (label, encoded) in [("displayP3PNG", p3PNG as Data), ("cmykJPEG", cmykJPEG as Data)] {
+            let expected = try independentReferenceRGBA8(fromEncoded: encoded)
+            let decoded = try XCTUnwrap(TextureUploader.decodeBitmap(from: encoded))
+            XCTAssertTrue(decoded.hasDirectBitmap, "\(label) should materialize directly")
+            for allowTiling in [false, true] {
+                let (buffer, status) = TextureUploader.makeStraightRGBA8Buffer(from: decoded, allowTiling: allowTiling)
+                XCTAssertEqual(status, kvImageNoError, "\(label) (tiling=\(allowTiling)) failed with status \(status)")
+                let data = try XCTUnwrap(buffer.data, "\(label) returned nil buffer")
+                defer { free(data) }
+                XCTAssertEqual(extractTightRGBA(buffer), expected, "\(label) (tiling=\(allowTiling)) diverged from independent reference")
+            }
+        }
+
+        // 3. Arbitrary caller-supplied cropped & color-key masked CGImages stay on vImageBuffer_InitWithCGImage
         var grid = [UInt8](repeating: 0, count: 4 * 4 * 4)
         for y in 0..<4 {
             for x in 0..<4 {
@@ -352,25 +400,17 @@ final class StraightAlphaDecodeTests: XCTestCase {
         ))
         let cropped = try XCTUnwrap(fullGrid.cropping(to: CGRect(x: 1, y: 1, width: 2, height: 2)))
 
-        // 3. Inverted CMYK JPEG (exercises non-nil CGImage.decode array)
-        let cmykRaw: [UInt8] = (0..<64).map { (i: Int) -> UInt8 in
-            UInt8((i * 73 + 29) & 0xFF)
-        }
-        let cmykSource = try XCTUnwrap(CGImage(
-            width: 4, height: 4, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: 16,
-            space: CGColorSpaceCreateDeviceCMYK(),
+        let rgbBytes: [UInt8] = [10, 20, 30, 100, 150, 200]
+        let rgbCG = try XCTUnwrap(CGImage(
+            width: 2, height: 1, bitsPerComponent: 8, bitsPerPixel: 24, bytesPerRow: 6,
+            space: CGColorSpaceCreateDeviceRGB(),
             bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.none.rawValue),
-            provider: try XCTUnwrap(CGDataProvider(data: Data(cmykRaw) as CFData)),
+            provider: try XCTUnwrap(CGDataProvider(data: Data(rgbBytes) as CFData)),
             decode: nil, shouldInterpolate: false, intent: .defaultIntent
         ))
-        let cmykJPEG = NSMutableData()
-        let dest = try XCTUnwrap(CGImageDestinationCreateWithData(
-            cmykJPEG, UTType.jpeg.identifier as CFString, 1, nil))
-        CGImageDestinationAddImage(dest, cmykSource, nil)
-        XCTAssertTrue(CGImageDestinationFinalize(dest))
-        let cmykDecoded = try decodePNG(cmykJPEG as Data)
+        let masked = try XCTUnwrap(rgbCG.copy(maskingColorComponents: [10, 10, 20, 20, 30, 30]))
 
-        for (label, image) in [("displayP3", p3Image), ("cropped", cropped), ("cmykJPEG", cmykDecoded)] {
+        for (label, image) in [("cropped", cropped), ("colorKeyMasked", masked)] {
             let expected = try referenceRGBA8(image)
             let (buffer, status) = TextureUploader.makeStraightRGBA8Buffer(from: image)
             XCTAssertEqual(status, kvImageNoError, "\(label) failed with status \(status)")

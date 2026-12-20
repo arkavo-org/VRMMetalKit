@@ -116,6 +116,19 @@ public enum TextureUploader {
         }
     }
 
+    /// An image produced by ``decodeBitmap(from:)`` together with whether its
+    /// `CGDataProvider` is guaranteed to hold a contiguous decoded bitmap
+    /// constructed by this module (rather than an arbitrary or lazy `CGImage`).
+    package struct DecodedImage: @unchecked Sendable {
+        package let cgImage: CGImage
+        package let hasDirectBitmap: Bool
+
+        fileprivate init(cgImage: CGImage, hasDirectBitmap: Bool) {
+            self.cgImage = cgImage
+            self.hasDirectBitmap = hasDirectBitmap
+        }
+    }
+
     /// Decodes the first image in `data`, eagerly.
     ///
     /// Without eager decoding, ImageIO returns a lazy image and defers the
@@ -124,7 +137,7 @@ public enum TextureUploader {
     /// the Thread Performance Checker). Materializing the decoded bitmap here
     /// keeps the work on the caller's thread at the caller's QoS and avoids a
     /// second ImageIO decode when reading straight-alpha pixels.
-    package static func decodeImage(from data: Data) -> CGImage? {
+    package static func decodeBitmap(from data: Data) -> DecodedImage? {
         guard let imageSource = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
         // Where ImageIO premultiplies, it discards RGB at zero alpha. The header alone says so.
         let deferred = [kCGImageSourceShouldCache: false] as CFDictionary
@@ -137,10 +150,10 @@ public enum TextureUploader {
                space: CGColorSpaceCreateDeviceRGB(),
                bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.last.rawValue | CGBitmapInfo.byteOrder32Big.rawValue),
                provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent) {
-            return straight
+            return DecodedImage(cgImage: straight, hasDirectBitmap: true)
         }
         if let materialized = materializePixels(header) {
-            return materialized
+            return DecodedImage(cgImage: materialized, hasDirectBitmap: true)
         }
         // Re-create the source: probing index 0 with kCGImageSourceShouldCache=false
         // causes ImageIO to hand back the same uncached CGImage on subsequent calls
@@ -150,7 +163,13 @@ public enum TextureUploader {
             kCGImageSourceShouldCache: true,
             kCGImageSourceShouldCacheImmediately: true,
         ] as CFDictionary
-        return CGImageSourceCreateImageAtIndex(eagerSource, 0, options)
+        guard let eager = CGImageSourceCreateImageAtIndex(eagerSource, 0, options) else { return nil }
+        return DecodedImage(cgImage: eager, hasDirectBitmap: false)
+    }
+
+    /// Convenience wrapper over ``decodeBitmap(from:)`` returning only the `CGImage`.
+    package static func decodeImage(from data: Data) -> CGImage? {
+        decodeBitmap(from: data)?.cgImage
     }
 
     /// Materializes an ImageIO-backed `CGImage` into a data-backed `CGImage`
@@ -185,62 +204,71 @@ public enum TextureUploader {
         )
     }
 
+    /// Decodes a ``DecodedImage`` from ``decodeBitmap(from:)`` and uploads it
+    /// as a straight-alpha texture, keeping pixel conversion on the caller's
+    /// thread when `decoded.hasDirectBitmap` holds.
+    package static func makeTexture(decoded: DecodedImage,
+                                    pixelFormat: MTLPixelFormat,
+                                    device: MTLDevice,
+                                    mipmapped: Bool = false,
+                                    alphaIsCoverage: Bool = false,
+                                    blockCompress: Bool = false) -> MTLTexture? {
+        switch makeTextureFromStraightDecode(decoded: decoded,
+                                             pixelFormat: pixelFormat,
+                                             device: device,
+                                             mipmapped: mipmapped,
+                                             alphaIsCoverage: alphaIsCoverage,
+                                             blockCompress: blockCompress) {
+        case .uploaded(let texture):
+            return texture
+        case .uploadFailed:
+            vrmLog("[TextureUploader] Straight decode succeeded but Metal texture upload failed")
+            return nil
+        case .conversionFailed(let status):
+            vrmLog("[TextureUploader] Straight decode unavailable (vImage status \(status)); falling back to premultiplied context")
+            let fallback = makeTextureFromPremultipliedContext(cgImage: decoded.cgImage,
+                                                               pixelFormat: pixelFormat,
+                                                               device: device,
+                                                               mipmapped: mipmapped,
+                                                               alphaIsCoverage: alphaIsCoverage)
+            return finalize(fallback, blockCompress: blockCompress, device: device)
+        }
+    }
+
     /// Decodes `cgImage` and uploads it as a straight-alpha texture.
     ///
-    /// - Parameters:
-    ///   - cgImage: Decoded image, typically from `CGImageSource`.
-    ///   - pixelFormat: `.rgba8Unorm` or `.rgba8Unorm_srgb`.
-    ///   - device: Device to allocate on.
-    ///   - mipmapped: Build a full mip chain (the glTF sampler's call — see
-    ///     ``TextureLoader/samplerRequestsMipmaps(_:)``). Level 0 stores the
-    ///     decoded bytes either way; see ``TextureMipUploader`` for how the
-    ///     chain keeps straight alpha without transparent-texel bleed.
-    ///   - alphaIsCoverage: When building a chain, weight RGB by alpha
-    ///     (base color of a MASK/BLEND material — see
-    ///     ``TextureLoader/textureAlphaIsCoverage(_:in:)``); otherwise
-    ///     every channel filters independently. Ignored without a chain.
-    ///   - blockCompress: When `true` and the device can sample BC,
-    ///     re-encode the uploaded RGBA8 as BC7 (issue #359). Linear
-    ///     callers should leave this off.
-    /// - Returns: A texture holding the straight-alpha image, or `nil` if
-    ///   both the straight decode and the premultiplied fallback fail.
+    /// Caller-supplied `CGImage` values may carry sub-image crops, color-key
+    /// masks, or custom providers, so this overload converts through
+    /// `vImageBuffer_InitWithCGImage`. Loaders that start from encoded bytes
+    /// should use ``decodeBitmap(from:)`` + ``makeTexture(decoded:pixelFormat:device:mipmapped:alphaIsCoverage:blockCompress:)``.
     package static func makeTexture(cgImage: CGImage,
                                     pixelFormat: MTLPixelFormat,
                                     device: MTLDevice,
                                     mipmapped: Bool = false,
                                     alphaIsCoverage: Bool = false,
                                     blockCompress: Bool = false) -> MTLTexture? {
-        let (decoded, status) = makeTextureFromStraightDecode(cgImage: cgImage,
-                                                              pixelFormat: pixelFormat,
-                                                              device: device,
-                                                              mipmapped: mipmapped,
-                                                              alphaIsCoverage: alphaIsCoverage,
-                                                              blockCompress: blockCompress)
-        if let decoded {
-            return decoded
-        }
-        vrmLog("[TextureUploader] Straight decode unavailable (vImage status \(status)); falling back to premultiplied context")
-        let fallback = makeTextureFromPremultipliedContext(cgImage: cgImage,
-                                                           pixelFormat: pixelFormat,
-                                                           device: device,
-                                                           mipmapped: mipmapped,
-                                                           alphaIsCoverage: alphaIsCoverage)
-        return finalize(fallback, blockCompress: blockCompress, device: device)
+        makeTexture(decoded: DecodedImage(cgImage: cgImage, hasDirectBitmap: false),
+                    pixelFormat: pixelFormat,
+                    device: device,
+                    mipmapped: mipmapped,
+                    alphaIsCoverage: alphaIsCoverage,
+                    blockCompress: blockCompress)
     }
 
-    /// Converts `cgImage` into a newly allocated straight-alpha RGBA8888
-    /// `vImage_Buffer` (DeviceRGB, unpremultiplied alpha last). The caller owns
-    /// `buffer.data` and must release it with `free(_:)`.
+    /// Converts a ``DecodedImage`` into a newly allocated straight-alpha
+    /// RGBA8888 `vImage_Buffer` (DeviceRGB, unpremultiplied alpha last). The
+    /// caller owns `buffer.data` and must release it with `free(_:)`.
     ///
-    /// Uses `vImageConverter_CreateWithCGImageFormat` and
-    /// `vImageConvert_AnyToAny` with `kvImageDoNotTile` so conversion runs on
-    /// the caller's thread without fanning out to vImage worker threads
-    /// (`vImageBuffer_InitWithCGImage` rejects `kvImageDoNotTile` with
-    /// `kvImageUnknownFlagsBit`). Falls back to `vImageBuffer_InitWithCGImage`
-    /// with `kvImageNoFlags` if the source image cannot be converted directly
-    /// through its data provider.
+    /// When `decoded.hasDirectBitmap` is `true`, uses
+    /// `vImageConverter_CreateWithCGImageFormat` and `vImageConvert_AnyToAny`
+    /// with `kvImageDoNotTile` (unless `allowTiling` is `true`), keeping
+    /// conversion on the caller's thread without fanning out to vImage worker
+    /// threads (`vImageBuffer_InitWithCGImage` rejects `kvImageDoNotTile` with
+    /// `kvImageUnknownFlagsBit`). Otherwise, or if the direct converter fails,
+    /// falls back to `vImageBuffer_InitWithCGImage` with `kvImageNoFlags`.
     package static func makeStraightRGBA8Buffer(
-        from cgImage: CGImage
+        from decoded: DecodedImage,
+        allowTiling: Bool = false
     ) -> (buffer: vImage_Buffer, status: vImage_Error) {
         let dstColorSpace = CGColorSpaceCreateDeviceRGB()
         var dstFormat = vImage_CGImageFormat(
@@ -254,17 +282,19 @@ public enum TextureUploader {
             renderingIntent: .defaultIntent
         )
 
-        if let direct = convertStraightRGBA8SingleThreaded(
-            cgImage: cgImage,
-            dstFormat: &dstFormat,
-            dstColorSpace: dstColorSpace
-        ) {
+        if decoded.hasDirectBitmap,
+           let direct = convertDirectBitmapToStraightRGBA8(
+               cgImage: decoded.cgImage,
+               dstFormat: &dstFormat,
+               dstColorSpace: dstColorSpace,
+               allowTiling: allowTiling
+           ) {
             return (direct, kvImageNoError)
         }
 
         var buffer = vImage_Buffer()
         let status: vImage_Error = withExtendedLifetime(dstColorSpace) {
-            vImageBuffer_InitWithCGImage(&buffer, &dstFormat, nil, cgImage,
+            vImageBuffer_InitWithCGImage(&buffer, &dstFormat, nil, decoded.cgImage,
                                          vImage_Flags(kvImageNoFlags))
         }
         if status != kvImageNoError, let ptr = buffer.data {
@@ -274,10 +304,22 @@ public enum TextureUploader {
         return (buffer, status)
     }
 
-    private static func convertStraightRGBA8SingleThreaded(
+    /// Converts an arbitrary caller-supplied `CGImage` into a straight-alpha
+    /// RGBA8888 `vImage_Buffer` via `vImageBuffer_InitWithCGImage`.
+    package static func makeStraightRGBA8Buffer(
+        from cgImage: CGImage
+    ) -> (buffer: vImage_Buffer, status: vImage_Error) {
+        makeStraightRGBA8Buffer(
+            from: DecodedImage(cgImage: cgImage, hasDirectBitmap: false),
+            allowTiling: true
+        )
+    }
+
+    private static func convertDirectBitmapToStraightRGBA8(
         cgImage: CGImage,
         dstFormat: inout vImage_CGImageFormat,
-        dstColorSpace: CGColorSpace
+        dstColorSpace: CGColorSpace,
+        allowTiling: Bool
     ) -> vImage_Buffer? {
         let width = cgImage.width
         let height = cgImage.height
@@ -312,13 +354,14 @@ public enum TextureUploader {
             renderingIntent: cgImage.renderingIntent
         )
 
+        let flags = vImage_Flags(allowTiling ? kvImageNoFlags : kvImageDoNotTile)
         var createError = kvImageNoError
         let converter: vImageConverter? = withExtendedLifetime((cgImage, srcColorSpace, dstColorSpace)) {
             vImageConverter_CreateWithCGImageFormat(
                 &srcFormat,
                 &dstFormat,
                 nil,
-                vImage_Flags(kvImageDoNotTile),
+                flags,
                 &createError
             )?.takeRetainedValue()
         }
@@ -346,7 +389,7 @@ public enum TextureUploader {
                 &src,
                 &dst,
                 nil,
-                vImage_Flags(kvImageDoNotTile)
+                flags
             )
         }
         guard convertStatus == kvImageNoError else {
@@ -356,16 +399,24 @@ public enum TextureUploader {
         return dst
     }
 
+    private enum StraightUploadResult {
+        case uploaded(MTLTexture)
+        case conversionFailed(vImage_Error)
+        case uploadFailed
+    }
+
     /// Decodes directly into unpremultiplied RGBA8888, so the stored bytes
     /// are the bytes the source image holds.
-    private static func makeTextureFromStraightDecode(cgImage: CGImage,
+    private static func makeTextureFromStraightDecode(decoded: DecodedImage,
                                                       pixelFormat: MTLPixelFormat,
                                                       device: MTLDevice,
                                                       mipmapped: Bool,
                                                       alphaIsCoverage: Bool,
-                                                      blockCompress: Bool) -> (MTLTexture?, vImage_Error) {
-        let (buffer, status) = makeStraightRGBA8Buffer(from: cgImage)
-        guard status == kvImageNoError, let data = buffer.data else { return (nil, status) }
+                                                      blockCompress: Bool) -> StraightUploadResult {
+        let (buffer, status) = makeStraightRGBA8Buffer(from: decoded, allowTiling: false)
+        guard status == kvImageNoError, let data = buffer.data else {
+            return .conversionFailed(status == kvImageNoError ? kvImageMemoryAllocationError : status)
+        }
         defer { free(data) }
 
         if blockCompress && !mipmapped,
@@ -377,7 +428,7 @@ public enum TextureUploader {
                pixelFormat: pixelFormat,
                device: device
            ) {
-            return (direct, kvImageNoError)
+            return .uploaded(direct)
         }
 
         let uploaded = upload(straightBytes: data,
@@ -388,7 +439,10 @@ public enum TextureUploader {
                               device: device,
                               mipmapped: mipmapped,
                               alphaIsCoverage: alphaIsCoverage)
-        return (finalize(uploaded, blockCompress: blockCompress, device: device), kvImageNoError)
+        guard let texture = finalize(uploaded, blockCompress: blockCompress, device: device) else {
+            return .uploadFailed
+        }
+        return .uploaded(texture)
     }
 
     /// Draws into a premultiplied bitmap context and unpremultiplies, for

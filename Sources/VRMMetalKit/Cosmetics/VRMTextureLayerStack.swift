@@ -337,18 +337,18 @@ public final class VRMTextureLayerStack: @unchecked Sendable {
         sRGB: Bool = true,
         label: String? = nil
     ) throws -> MTLTexture {
-        guard let cgImage = TextureUploader.decodeImage(from: imageData) else {
+        guard let decoded = TextureUploader.decodeBitmap(from: imageData) else {
             throw VRMCosmeticError.imageDecodingFailed(context: label ?? "in-memory image data (\(imageData.count) bytes)")
         }
 
-        let width = cgImage.width
-        let height = cgImage.height
+        let width = decoded.cgImage.width
+        let height = decoded.cgImage.height
         guard width > 0, height > 0 else {
             throw VRMCosmeticError.invalidCanvasSize(width: width, height: height)
         }
 
         let pixelFormat: MTLPixelFormat = sRGB ? .rgba8Unorm_srgb : .rgba8Unorm
-        guard let texture = TextureUploader.makeTexture(cgImage: cgImage, pixelFormat: pixelFormat, device: device) else {
+        guard let texture = TextureUploader.makeTexture(decoded: decoded, pixelFormat: pixelFormat, device: device) else {
             throw VRMCosmeticError.textureAllocationFailed(width: width, height: height, pixelFormat: pixelFormat)
         }
         texture.label = label ?? "Cosmetic Layer (\(width)x\(height))"

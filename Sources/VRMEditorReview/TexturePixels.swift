@@ -33,10 +33,10 @@ enum TexturePixels {
             }
             let start = binary.startIndex + offset
             let encoded = binary.subdata(in: start..<start + length)
-            guard let image = TextureUploader.decodeImage(from: encoded) else {
+            guard let decoded = TextureUploader.decodeBitmap(from: encoded) else {
                 throw ReviewError("Image \(source) could not be decoded.")
             }
-            let (buffer, status) = TextureUploader.makeStraightRGBA8Buffer(from: image)
+            let (buffer, status) = TextureUploader.makeStraightRGBA8Buffer(from: decoded, allowTiling: true)
             guard status == kvImageNoError, let data = buffer.data else {
                 throw ReviewError("Image \(source) could not be converted to RGBA8 (vImage status \(status)).")
             }
