@@ -20,11 +20,10 @@ Romero / Carmack rule: never optimise anything you haven't measured. Every
 optimisation below claims an impact; none of those claims are verifiable
 until #156 produces a baseline.
 
-The gate is now in place: `VRMBenchmark` plus `make bench-baseline` / `make
-bench-gate` run on a **fixed performance machine** (hosted-runner numbers vary
-too much to gate on). Set `BENCH_BASELINE=baselines/baseline.json` for the
-committed reference on that machine. Local runs use a per-host, per-OS reference. The CI `Bench` workflow runs the same benchmark but its comparison
-is **advisory only**.
+`make bench-baseline` and `make bench-gate` default to a local reference for
+the current Mac and OS build. On the dedicated performance machine, pass
+`BENCH_BASELINE=baselines/baseline.json` to both commands to select the
+committed reference. Hosted-runner timings are advisory only.
 
 ## Optimisations (priority order)
 
@@ -83,29 +82,21 @@ key for the code you touched is the signal, not the total.
 | `renderItemBuild` | Render-item build, culling and sort. |
 | `depthPrepass` / `outlinePass` | The optional depth prepass and the inverted-hull outline pass. |
 
-Each phase is one sample per frame: a phase the renderer begins several times
-in a frame (`morphActiveSet` runs once per primitive) is summed, so the
-percentiles compare frames, not calls.
+The tracker sums repeated calls within a frame and retains up to 600 samples
+per phase. Only frames that enter a phase contribute to its percentiles.
 
-`make bench-hotspots` amplifies each stage by combining animation with ultra
-spring physics on a single avatar (the tracker is attached to one renderer, so
-extra avatars would not reach the per-phase samples). The spring phases only
-do real work with `--fixed-step`: the benchmark loop is unpaced, so without it
-the renderer's wall-clock delta is near zero, the XPBD loop runs no substeps
-and `springReadback` samples on a handful of frames (probe rows in the table
-below); `BENCH_HOTSPOT_ARGS` does not yet pass the flag. `bench-gate` intersects
-common phase keys against `baselines/baseline.json`, so re-recording the
-baseline gates the phases its `BENCH_ARGS` exercise — `transformUpdate`,
-`skinPalette`, `morphSetup`, `renderItemBuild`, `outlinePass` and
-`commandEncode`. The spring phases (`springBone`, `springTargetCapture`,
-`springSubsteps`, `springReadback`) and `depthPrepass` emit no samples without
-`--spring-bone` / `--depth-prepass`, so they stay out of the baseline until
-those flags are added to `BENCH_ARGS` in the Makefile and the baseline is
-re-recorded on the perf machine. `morphActiveSet` only runs when expression
-weights change between frames (the morph gate reuses the previous output
-otherwise), and `VRMBenchmark` drives no expressions, so gating it needs a new
-benchmark option first. `PerformanceTrackerTests` pins the phase→metric
-mapping so a new phase cannot silently miss the report.
+`make bench-hotspots` renders one animated avatar with ultra SpringBone
+quality and `--fixed-step`. It writes a diagnostic report to
+`perf-review-output/bench-hotspots.json` and leaves the gate reference alone.
+The fixed time step keeps physics advancing in an unpaced render loop.
+
+`make bench-gate` compares shared phase keys with the selected `BENCH_BASELINE`.
+To gate a specific workload, use the same `BENCH_ARGS` and reference path for
+`make bench-baseline` on a known-good revision and `make bench-gate` on the
+candidate. Use a separate reference for each workload. SpringBone phases
+need `--spring-bone`, the depth prepass needs `--depth-prepass`, and
+`morphActiveSet` needs changing expression weights. Check the recorded phase
+keys before relying on the comparison.
 
 ## Measured: PR #437 hotspot commits
 

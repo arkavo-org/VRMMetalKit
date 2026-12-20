@@ -307,9 +307,9 @@ bench-gate:
 # the work each hotspot scales with — animation (skinning, transforms, morphs)
 # and ultra spring physics (target capture, substeps, readback). The tracker is
 # attached to a single renderer, so extra avatars would not reach the per-phase
-# samples. Run before/after a change and diff the `--json` reports;
-# `bench-gate` intersects common phase keys, so a committed hotspot baseline
-# gates them automatically. Not a replacement for bench-gate.
+# samples. Compare the hotspot JSON reports before and after a change.
+# bench-gate uses BENCH_BASELINE (local by default) and requires matching
+# workloads. To gate hotspots, use the same BENCH_ARGS for both baseline and gate.
 BENCH_HOTSPOT_FRAMES  ?= 300
 BENCH_HOTSPOT_ARGS     = --mode render --frames $(BENCH_HOTSPOT_FRAMES) --warmup $(BENCH_WARMUP) \
                          --vrma $(BENCH_VRMA) --spring-bone --spring-bone-quality ultra --fixed-step
