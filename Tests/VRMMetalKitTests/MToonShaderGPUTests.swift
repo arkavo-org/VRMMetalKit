@@ -53,7 +53,7 @@ final class MToonShaderGPUTests: XCTestCase {
     /// changing either file.
     ///
     /// To get the current hash, run: `swift test --filter testPrintCurrentShaderHash`
-    static let knownGoodShaderHash = "d9de5dde9fb223e31c6f73cd1d5fe9ccdd29306d4d4d110bc54cb35d8ff8b07d"
+    static let knownGoodShaderHash = "da6bc340859f04c00f66422b1dcda179f59912b9a39a7a3ae0184132c63f05a2"
 
     /// Test that the MToonShader.metal source file hash matches expected.
     /// This catches accidental shader modifications.
@@ -218,12 +218,21 @@ final class MToonShaderGPUTests: XCTestCase {
         "editor_segment_vertex",
         "editor_selection_fragment",
         "editor_triangle_vertex",
+        // HairStrandShader.metal
+        "hair_strand_fragment",
+        "hair_strand_mesh",
+        "hair_strand_object",
+        "hair_strand_shadow_mesh",
+        "hair_strand_shadow_object",
+        "hair_strand_skin_guides",
         // MorphAccumulate.metal
         "morph_accumulate_combined",
         "morph_accumulate_normals",
         "morph_accumulate_positions",
         "morph_accumulate_positions_block_sparse",
         // MToonShader.metal
+        "hair_shadow_alpha_fragment",
+        "hair_shadow_vertex",
         "mtoon_debug_matcap_uv",
         "mtoon_debug_nl",
         "mtoon_debug_outline_width",
@@ -237,6 +246,7 @@ final class MToonShaderGPUTests: XCTestCase {
         "mtoon_vertex",
         // SkinnedShader.metal
         "skinned_deform_stream",
+        "skinned_hair_shadow_vertex",
         "skinned_mtoon_depth_vertex",
         "skinned_mtoon_outline_vertex",
         "skinned_mtoon_vertex",

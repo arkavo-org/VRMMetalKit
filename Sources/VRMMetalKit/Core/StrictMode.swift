@@ -272,6 +272,29 @@ public struct RendererConfig: Sendable {
     /// surface-extension shader code into this renderer's pipelines.
     public var hairHighlight: HairHighlightConfig = .disabled
 
+    /// Unified hair rendering, shadow, GPU strand, and physics quality tier.
+    /// Defaults to `.off` for strict VRM 1.0 conformance.
+    public var hairQuality: VRMHairQuality = .off
+
+    /// Optional custom hair quality profile overriding `hairQuality.profile`.
+    public var hairProfile: VRMHairQualityProfile? = nil
+
+    /// Effective hair profile resolved from `hairProfile` or `hairQuality`.
+    public var resolvedHairProfile: VRMHairQualityProfile {
+        hairProfile ?? hairQuality.profile
+    }
+
+    /// Configures hair shading, shadows, GPU strands, alpha-to-coverage, and physics
+    /// from a single quality preset.
+    public mutating func applyHairQuality(_ quality: VRMHairQuality) {
+        self.hairQuality = quality
+        let profile = quality.profile
+        self.hairProfile = profile
+        if profile.enableAlphaToCoverage && sampleCount > 1 {
+            self.alphaToCoverageForMASK = true
+        }
+    }
+
     /// Opt-in soft contact shadow under the model's footprint. Default `false`
     /// so model sheets keep a clean background.
     public var enableContactShadows: Bool = false
@@ -307,7 +330,16 @@ public struct RendererConfig: Sendable {
     /// Whether any opt-in surface extension is enabled, which compiles the
     /// extension code into this renderer's MToon pipelines.
     var surfaceExtensionsEnabled: Bool {
-        enableMaterialFinish || hairHighlight.isEnabled || enableSSAO
+        enableMaterialFinish
+            || hairHighlight.isEnabled
+            || enableSSAO
+            || resolvedHairProfile.shadingTier != .none
+            || resolvedHairProfile.enableHairShadow
+    }
+
+    /// Whether advanced dual-lobe hair or hair-shadow-receiving shaders are compiled in.
+    var advancedHairShadersEnabled: Bool {
+        resolvedHairProfile.shadingTier != .none || resolvedHairProfile.enableHairShadow
     }
 
     /// Creates a renderer configuration. Defaults match the production baseline.
@@ -335,6 +367,8 @@ public struct RendererConfig: Sendable {
         enableMaterialization: Bool = false,
         enableMaterialFinish: Bool = false,
         hairHighlight: HairHighlightConfig = .disabled,
+        hairQuality: VRMHairQuality = .off,
+        hairProfile: VRMHairQualityProfile? = nil,
         enableContactShadows: Bool = false,
         contactShadowOpacity: Float = 0.45,
         contactShadowScale: Float = 1.15,
@@ -365,6 +399,8 @@ public struct RendererConfig: Sendable {
         self.enableMaterialization = enableMaterialization
         self.enableMaterialFinish = enableMaterialFinish
         self.hairHighlight = hairHighlight
+        self.hairQuality = hairQuality
+        self.hairProfile = hairProfile
         self.enableContactShadows = enableContactShadows
         self.contactShadowOpacity = contactShadowOpacity
         self.contactShadowScale = contactShadowScale

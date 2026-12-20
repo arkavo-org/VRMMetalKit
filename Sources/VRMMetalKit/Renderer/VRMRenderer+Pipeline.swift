@@ -36,11 +36,11 @@ extension VRMRenderer {
     /// expected, because the cache returned a `.bgra8Unorm` pipeline for a
     /// `.rgba8Unorm_srgb` render target).
     static func pipelineKey(_ name: String, config: RendererConfig) -> String {
-        // enableMaterialization and the surface extensions change the
-        // compiled fragment (function constants 14 and 15) — without them in
-        // the key, a flag-on pipeline compiled by one renderer would be served
-        // from the shared cache to a flag-off renderer and vice versa.
-        return "\(name)|fmt=\(config.colorPixelFormat.rawValue)|samples=\(config.sampleCount)|mat=\(config.enableMaterialization ? 1 : 0)|ext=\(config.surfaceExtensionsEnabled ? 1 : 0)"
+        // enableMaterialization, surface extensions, and advanced hair change the
+        // compiled fragment (function constants 14, 15, 18, 19) — include them in
+        // the shared cache key so variants never collide across renderers.
+        let hairFlag = (config.advancedHairShadersEnabled ? 1 : 0) | (config.resolvedHairProfile.enableHairShadow ? 2 : 0)
+        return "\(name)|fmt=\(config.colorPixelFormat.rawValue)|samples=\(config.sampleCount)|mat=\(config.enableMaterialization ? 1 : 0)|ext=\(config.surfaceExtensionsEnabled ? 1 : 0)|hair=\(hairFlag)"
     }
 
     func pipelineKey(_ name: String) -> String {
@@ -51,6 +51,8 @@ extension VRMRenderer {
         var key = MToonFunctionConstantKey.fallback
         key.enableMaterialization = config.enableMaterialization
         key.enableSurfaceExtensions = config.surfaceExtensionsEnabled
+        key.enableAdvancedHair = config.advancedHairShadersEnabled
+        key.enableHairShadowReceive = config.resolvedHairProfile.enableHairShadow
         return key
     }
 

@@ -186,6 +186,36 @@ struct MToonMaterial {
  float4 finishMapUvRow1;
 };
 
+// Opt-in advanced hair shading and head-local hair-on-face shadow uniforms.
+// Bound at fragment buffer(10) only when fc_hasAdvancedHair or fc_hasHairShadowReceive is active.
+// 11 x 16-byte blocks = 176 bytes; matches Swift `HairExtensionUniforms`.
+struct HairExtensionUniforms {
+ float4x4 shadowViewProjection;
+ float4 primaryParams;          // x=strength, y=sharpness, z=shift, w=shadingTier (0/1/2)
+ float4 secondaryParams;        // x=strength, y=sharpness, z=shift, w=strandJitter
+ float4 lightingParams;         // x=backlitStrength, y=rootAOStrength, z=faceShadowStrength, w=selfShadowStrength
+ float4 rootColorAndExtent;     // xyz=rootRGB (linear), w=rootExtent
+ float4 midColorAndStrength;    // xyz=midRGB (linear), w=tintStrength (0=authored)
+ float4 tipColorAndStart;       // xyz=tipRGB (linear), w=tipStart
+ float4 highlightTintAndTexel;  // xyz=highlightTint, w=shadowTexelSize (0=shadow inactive)
+};
+
+// Uniform block for the head-local hair shadow depth pass.
+// 9 x 16-byte blocks = 144 bytes; matches Swift `HairShadowPassUniforms`.
+struct HairShadowPassUniforms {
+ float4x4 shadowViewProjection;
+ float4x4 modelMatrix;
+ float alphaCutoff;
+ uint useDualQuaternionSkinning;
+ uint cameraMode;
+ uint hasBaseColorTexture;
+};
+
+struct HairShadowVertexOut {
+ float4 position [[position]];
+ float2 texCoord;
+};
+
 static inline float2 applyUvRows(float2 uv, float4 row0, float4 row1) {
  float3 h = float3(uv, 1.0);
  return float2(dot(row0.xyz, h), dot(row1.xyz, h));

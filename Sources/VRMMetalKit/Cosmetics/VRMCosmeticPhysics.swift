@@ -309,9 +309,11 @@ internal struct ComposedSpringBoneLayout {
         var chains: [ComposedSpringChain] = []
 
         if let hostSB {
+            let mutedHostChains = model.mutedHostSpringChainIndices
             let hasCosmeticColliders = nextGroupSlot > hostEffectiveGroupCount
-            for spring in hostSB.springs {
+            for (springIndex, spring) in hostSB.springs.enumerated() {
                 guard !spring.joints.isEmpty else { continue }
+                if mutedHostChains.contains(springIndex) { continue }
                 let jointNodes: [VRMNode?] = spring.joints.map { model.nodes[safe: $0.node] }
                 let jointSettings = spring.joints
 
@@ -433,6 +435,42 @@ internal struct ComposedSpringBoneLayout {
                     orderedColliderIndices: orderedColliderIndices,
                     chainKey: jointNodes.compactMap { $0.map(ObjectIdentifier.init) }
                 ))
+            }
+        }
+
+        if let hairCap = model.maxActiveHairSpringChains {
+            let clampedCap = max(0, hairCap)
+            let headNode: VRMNode? = model.humanoid?.getBoneNode(.head).flatMap { model.nodes[safe: $0] }
+            func isHairChain(_ chain: ComposedSpringChain) -> Bool {
+                if let name = chain.name?.lowercased(),
+                   name.contains("hair") || name.contains("bang") || name.contains("fringe")
+                   || name.contains("pony") || name.contains("twin") || name.contains("braid")
+                   || name.contains("ahoge") {
+                    return true
+                }
+                if let headNode, let root = chain.jointNodes.first ?? nil {
+                    var cursor = root.parent
+                    var depth = 0
+                    while let current = cursor, depth < 32 {
+                        if current === headNode { return true }
+                        cursor = current.parent
+                        depth += 1
+                    }
+                }
+                return false
+            }
+            var hairIndices: [(index: Int, length: Int)] = []
+            for (idx, chain) in chains.enumerated() where isHairChain(chain) {
+                hairIndices.append((idx, chain.jointNodes.count))
+            }
+            if hairIndices.count > clampedCap {
+                // Keep the longest (primary) hair chains while preserving original order.
+                let ranked = hairIndices.sorted { a, b in
+                    a.length != b.length ? a.length > b.length : a.index < b.index
+                }
+                let keepIndices = Set(ranked.prefix(clampedCap).map(\.index))
+                let dropIndices = Set(hairIndices.map(\.index)).subtracting(keepIndices)
+                chains = chains.enumerated().compactMap { dropIndices.contains($0.offset) ? nil : $0.element }
             }
         }
 

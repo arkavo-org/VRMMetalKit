@@ -246,6 +246,7 @@ extension VRMModel {
             let normalizedNameToNode: [String: VRMNode]
             let hostBindWorldByNode: [ObjectIdentifier: float4x4]
             let anchorRootNode: VRMNode?
+            let hostHeadRadiusM: Float?
             let device: MTLDevice?
         }
 
@@ -275,11 +276,13 @@ extension VRMModel {
             if let hipsNode, bindWorlds[ObjectIdentifier(hipsNode)] == nil {
                 bindWorlds[ObjectIdentifier(hipsNode)] = VRMSkeletonRemapper.bindWorldMatrix(of: hipsNode)
             }
+            let hostHeadRadiusM = estimateHostHeadRadiusLocked(boneToNode: boneToNode, bindWorlds: bindWorlds)
             return HostBoneSnapshot(
                 boneToNode: boneToNode,
                 normalizedNameToNode: normalizedNameToNode,
                 hostBindWorldByNode: bindWorlds,
                 anchorRootNode: hipsNode,
+                hostHeadRadiusM: hostHeadRadiusM,
                 device: device
             )
         }
@@ -418,6 +421,32 @@ extension VRMModel {
             if !ratios.isEmpty {
                 let meanRatio = ratios.reduce(0, +) / Float(ratios.count)
                 fitScale = max(0.5, min(2.0, meanRatio))
+            } else if matchedBonePositions[.head] != nil {
+                // Head-only cosmetics (e.g. standalone hair) have no torso/limb bone pairs;
+                // fall back to head-region bone spans or authored hairFit skull radius.
+                let headPairs: [(VRMHumanoidBone, VRMHumanoidBone)] = [
+                    (.neck, .head),
+                    (.head, .leftEye),
+                    (.head, .rightEye),
+                    (.leftEye, .rightEye),
+                ]
+                var headRatios: [Float] = []
+                for (a, b) in headPairs {
+                    guard let pa = matchedBonePositions[a], let pb = matchedBonePositions[b] else { continue }
+                    let assetDist = simd_distance(pa.asset, pb.asset)
+                    let hostDist = simd_distance(pa.host, pb.host)
+                    if assetDist > 0.01 && hostDist > 0.01 {
+                        headRatios.append(hostDist / assetDist)
+                    }
+                }
+                if !headRatios.isEmpty {
+                    let meanRatio = headRatios.reduce(0, +) / Float(headRatios.count)
+                    fitScale = max(0.45, min(2.0, meanRatio))
+                } else if let hairFit = asset.hairFit,
+                          let hostHeadRadius = hostSnapshot.hostHeadRadiusM,
+                          hairFit.headRadiusM > 0.02 {
+                    fitScale = max(0.45, min(2.0, hostHeadRadius / hairFit.headRadiusM))
+                }
             }
 
             let anchorPriority: [VRMHumanoidBone] = [.hips, .chest, .spine, .neck, .head]

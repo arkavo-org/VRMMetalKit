@@ -113,6 +113,18 @@ constant bool fc_preserveTriangleQuadDerivatives [[function_constant(17)]];
 constant bool fc_hasPreserveTriangleQuadDerivatives = is_function_constant_defined(fc_preserveTriangleQuadDerivatives)
     ? fc_preserveTriangleQuadDerivatives : false;
 
+// Opt-in dual-lobe Marschner/Kajiya-Kay hair shading + live root-mid-tip dye gradient.
+// Dead-stripped to zero cost when false.
+constant bool fc_advancedHairEnabled [[function_constant(18)]];
+constant bool fc_hasAdvancedHair = is_function_constant_defined(fc_advancedHairEnabled)
+    ? fc_advancedHairEnabled : false;
+
+// Opt-in head-local soft PCF hair-on-face and hair self-shadowing (texture(10)).
+// Dead-stripped to zero cost when false.
+constant bool fc_hairShadowReceiveEnabled [[function_constant(19)]];
+constant bool fc_hasHairShadowReceive = is_function_constant_defined(fc_hairShadowReceiveEnabled)
+    ? fc_hairShadowReceiveEnabled : false;
+
 static inline uint mtoonEffectiveLightCount() {
     return fc_useMaterialFlags ? 3u : max(1u, min(fc_lightCount, 3u));
 }
@@ -298,6 +310,182 @@ static inline float3 mtoonHairHighlight(
         * lightColor * uniforms.lightNormalizationFactor;
 }
 
+// Applies a live 3-stop root -> mid -> tip hair gradient while preserving
+// authored texture luminance variation (lock grooves and painted strands).
+static inline float3 mtoonHairDyeColor(
+    float3 authoredRGB,
+    float2 uv,
+    constant HairExtensionUniforms& hairExt
+) {
+    float strength = saturate(hairExt.midColorAndStrength.w);
+    if (strength <= 0.0f) { return authoredRGB; }
+    float v = saturate(uv.y);
+    float rootExtent = clamp(hairExt.rootColorAndExtent.w, 0.05f, 0.60f);
+    float tipStart = clamp(hairExt.tipColorAndStart.w, max(rootExtent + 0.05f, 0.40f), 0.95f);
+    float rootMix = 1.0f - smoothstep(0.0f, rootExtent, v);
+    float tipMix = smoothstep(tipStart, 1.0f, v);
+    float3 grad = mix(hairExt.midColorAndStrength.xyz, hairExt.rootColorAndExtent.xyz, rootMix);
+    grad = mix(grad, hairExt.tipColorAndStart.xyz, tipMix);
+    float luma = dot(max(authoredRGB, float3(0.0f)), float3(0.2126f, 0.7152f, 0.0722f));
+    float detail = clamp(luma / max(luma + 0.25f, 0.25f) * 1.45f, 0.45f, 1.40f);
+    return mix(authoredRGB, grad * detail, strength);
+}
+
+// Evaluates dual-lobe Kajiya-Kay / stylized Marschner specular (primary R silk band +
+// shifted colored TRT internal scatter + TT backlit rim translucency) with procedural
+// multi-frequency strand shift jitter across all active scene lights.
+static inline float3 mtoonAdvancedHairLighting(
+    float3 N,
+    float3 V,
+    float3 strand,
+    float2 uv,
+    constant Uniforms& uniforms,
+    constant HairExtensionUniforms& hairExt,
+    float3 baseColor,
+    float i0,
+    float i1,
+    float i2,
+    float totalIntensity,
+    uint nLights
+) {
+    float tier = hairExt.primaryParams.w;
+    if (tier < 0.5f) { return float3(0.0f); }
+
+    float3 T = strand;
+    if (dot(T, T) < 0.5f) {
+        T = cross(N, V);
+        float lenT = length(T);
+        if (lenT < 1e-4f) { return float3(0.0f); }
+        T /= lenT;
+    }
+
+    float jitterAmt = clamp(hairExt.secondaryParams.w, 0.0f, 1.0f);
+    float jitter = (sin(uv.x * 113.0f + uv.y * 5.0f) * 0.55f
+                  + sin(uv.x * 271.0f - uv.y * 9.0f) * 0.30f
+                  + sin(uv.x * 521.0f + uv.y * 13.0f) * 0.15f) * (0.14f * jitterAmt);
+
+    float3 T1 = normalize(T + N * (clamp(hairExt.primaryParams.z, -0.5f, 0.5f) + jitter));
+    float3 T2 = normalize(T + N * (clamp(hairExt.secondaryParams.z, -0.5f, 0.5f) + jitter * 1.35f));
+
+    float pStrength = clamp(hairExt.primaryParams.x, 0.0f, 2.0f);
+    float pSharpness = clamp(hairExt.primaryParams.y, 1.0f, 128.0f);
+    float sStrength = (tier >= 1.5f) ? clamp(hairExt.secondaryParams.x, 0.0f, 2.0f) : 0.0f;
+    float sSharpness = clamp(hairExt.secondaryParams.y, 1.0f, 128.0f);
+    float backlitStrength = clamp(hairExt.lightingParams.x, 0.0f, 2.0f);
+
+    float NdotV = saturate(dot(N, V));
+    float grazing = smoothstep(0.0f, 0.25f, NdotV);
+    float luma = dot(max(baseColor, float3(0.0f)), float3(0.2126f, 0.7152f, 0.0722f));
+    float follow = mix(0.82f, 0.24f, smoothstep(0.04f, 0.50f, luma));
+    float3 primaryTint = mix(float3(1.0f), baseColor, follow) * hairExt.highlightTintAndTexel.xyz;
+    float3 pigmentWarm = saturate(pow(max(baseColor, float3(0.002f)), float3(0.82f)) * float3(1.18f, 0.97f, 0.86f));
+    float3 secondaryTint = pigmentWarm;
+    float3 backlitTint = saturate(pow(max(baseColor, float3(0.002f)), float3(0.76f)) * float3(1.26f, 1.02f, 0.84f));
+    float tipTrans = mix(0.25f, 1.0f, smoothstep(0.25f, 0.92f, saturate(uv.y)));
+
+    float3 dirs[3] = { uniforms.lightDirection.xyz, uniforms.light1Direction.xyz, uniforms.light2Direction.xyz };
+    float3 cols[3] = { uniforms.lightColor.xyz, uniforms.light1Color.xyz, uniforms.light2Color.xyz };
+    float ints[3] = { i0, i1, i2 };
+
+    float3 result = float3(0.0f);
+    for (uint k = 0; k < nLights; ++k) {
+        if (ints[k] <= 0.0f) { continue; }
+        float3 L = normalize(-dirs[k]);
+        float3 lightCol = clamp(cols[k], 0.0f, 65500.0f);
+        float weight = ints[k] / max(totalIntensity, 0.001f);
+
+        float NdotL = saturate(dot(N, L));
+        if (NdotL > 0.0f) {
+            float3 halfSum = L + V;
+            float halfLen = length(halfSum);
+            if (halfLen > 1e-4f) {
+                float3 H = halfSum / halfLen;
+                float T1dotH = dot(T1, H);
+                float sinTH1 = sqrt(saturate(1.0f - T1dotH * T1dotH));
+                float lobeR = smoothstep(0.16f, 0.96f, pow(sinTH1, pSharpness)) * pStrength;
+
+                float3 spec = primaryTint * lobeR;
+                if (sStrength > 0.0f) {
+                    float T2dotH = dot(T2, H);
+                    float sinTH2 = sqrt(saturate(1.0f - T2dotH * T2dotH));
+                    float lobeTRT = pow(sinTH2, sSharpness) * sStrength;
+                    spec += secondaryTint * lobeTRT;
+                }
+                result += spec * (NdotL * grazing * weight) * lightCol;
+            }
+        }
+
+        if (backlitStrength > 0.0f) {
+            float rimFresnel = pow(saturate(1.0f - NdotV), 2.8f);
+            float forwardScatter = pow(saturate(dot(V, -L)), 3.2f);
+            float wrapBack = saturate(dot(-N, L) * 0.5f + 0.5f);
+            float tt = rimFresnel * (0.20f * wrapBack + 0.85f * forwardScatter) * tipTrans * backlitStrength;
+            result += backlitTint * (tt * weight) * lightCol;
+        }
+    }
+
+    return result * (uniforms.lightNormalizationFactor * BRDF_LAMBERT_NORM);
+}
+
+// 9-tap rotated Vogel-disk hardware PCF against the head-local orthographic hair shadow map.
+// Returns shadow occlusion in [0, 1] (0 = lit, 1 = fully shadowed by hair).
+static inline float mtoonSampleHairShadow(
+    float3 worldPos,
+    float3 worldNormal,
+    constant HairExtensionUniforms& hairExt,
+    depth2d<float> shadowMap
+) {
+    float texel = hairExt.highlightTintAndTexel.w;
+    if (texel <= 0.0f) { return 0.0f; }
+
+    float3 biasedPos = worldPos + worldNormal * 0.0035f;
+    float4 clip = hairExt.shadowViewProjection * float4(biasedPos, 1.0f);
+    if (clip.w <= 1e-5f) { return 0.0f; }
+    float3 ndc = clip.xyz / clip.w;
+    float2 uv = float2(ndc.x * 0.5f + 0.5f, 0.5f - ndc.y * 0.5f);
+    if (uv.x <= 0.0f || uv.x >= 1.0f || uv.y <= 0.0f || uv.y >= 1.0f || ndc.z <= 0.0f || ndc.z >= 1.0f) {
+        return 0.0f;
+    }
+
+    // Smoothly fade near shadow-frustum borders so no hard rectangle ever appears on shoulders.
+    float2 edgeDist = min(uv, float2(1.0f) - uv);
+    float borderFade = smoothstep(0.0f, 0.08f, min(edgeDist.x, edgeDist.y));
+
+    constexpr sampler shadowSampler(
+        coord::normalized,
+        address::clamp_to_edge,
+        filter::linear,
+        compare_func::less_equal
+    );
+
+    float refDepth = ndc.z - 0.0025f;
+    float radius = texel * 2.2f;
+    float angle = fract(sin(dot(worldPos.xy, float2(12.9898f, 78.233f))) * 43758.5453f) * 6.2831853f;
+    float ca = cos(angle);
+    float sa = sin(angle);
+    float2x2 rot = float2x2(float2(ca, -sa), float2(sa, ca));
+
+    const float2 disk[9] = {
+        float2( 0.000f,  0.000f),
+        float2( 0.354f,  0.000f),
+        float2(-0.265f,  0.459f),
+        float2(-0.112f, -0.640f),
+        float2( 0.654f, -0.378f),
+        float2(-0.775f, -0.208f),
+        float2( 0.258f,  0.830f),
+        float2( 0.720f,  0.580f),
+        float2(-0.620f,  0.710f)
+    };
+
+    float litSum = 0.0f;
+    for (int i = 0; i < 9; ++i) {
+        float2 offset = (rot * disk[i]) * radius;
+        litSum += shadowMap.sample_compare(shadowSampler, uv + offset, refDepth);
+    }
+    float shadow = 1.0f - (litSum / 9.0f);
+    return saturate(smoothstep(0.10f, 0.95f, shadow) * borderFade);
+}
+
 // Depth-free crease occlusion: clothing and hair creases change the geometric
 // normal quickly between neighbouring fragments, so the screen-space normal
 // gradient is a cheap occlusion proxy. Applied to the indirect term only, like
@@ -372,6 +560,31 @@ vertex float4 mtoon_depth_vertex(DepthVertexIn in [[stage_in]],
  float3 morphedPosition = (hasMorphed > 0) ? float3(morphedPositions[vertexID]) : in.position;
  float4 worldPosition = uniforms.modelMatrix * float4(morphedPosition, 1.0);
  return uniforms.projectionMatrix * uniforms.viewMatrix * worldPosition;
+}
+
+vertex HairShadowVertexOut hair_shadow_vertex(VertexIn in [[stage_in]],
+                       constant HairShadowPassUniforms& shadowUniforms [[buffer(1)]],
+                       device const float3* morphedPositions [[buffer(20)]],
+                       constant uint& hasMorphed [[buffer(22)]],
+                       uint vertexID [[vertex_id]]) {
+ HairShadowVertexOut out;
+ float3 morphedPosition = (hasMorphed > 0) ? float3(morphedPositions[vertexID]) : in.position;
+ float4 worldPosition = shadowUniforms.modelMatrix * float4(morphedPosition, 1.0);
+ out.position = shadowUniforms.shadowViewProjection * worldPosition;
+ out.texCoord = in.texCoord;
+ return out;
+}
+
+fragment void hair_shadow_alpha_fragment(HairShadowVertexOut in [[stage_in]],
+                       constant HairShadowPassUniforms& shadowUniforms [[buffer(1)]],
+                       texture2d<half> baseColorTexture [[texture(0)]],
+                       sampler textureSampler [[sampler(0)]]) {
+ if (shadowUniforms.hasBaseColorTexture != 0u) {
+     float alpha = float(baseColorTexture.sample(textureSampler, in.texCoord).a);
+     if (alpha < shadowUniforms.alphaCutoff) {
+         discard_fragment();
+     }
+ }
 }
 
 vertex VertexOut mtoon_vertex(VertexIn in [[stage_in]],
@@ -1220,6 +1433,8 @@ fragment float4 mtoon_fragment_v2(VertexOut in [[stage_in]],
                         texture2d<half> uvAnimationMaskTexture [[texture(7)]],
                         texture2d<half> occlusionTexture [[texture(8)]],
                         texture2d<half> finishMapTexture [[texture(9)]],
+                        constant HairExtensionUniforms& hairExt [[buffer(10)]],
+                        depth2d<float> hairShadowMap [[texture(10)]],
                         sampler textureSampler [[sampler(0)]]) {
 
  // Materialization runs first so not-yet-materialized pixels (including the
@@ -1350,6 +1565,15 @@ fragment float4 mtoon_fragment_v2(VertexOut in [[stage_in]],
      shadeColor *= shadeTexColor;
  }
 
+ // Live non-destructive cosmetic hair dye / 3-stop root-to-tip gradient.
+ if (fc_hasAdvancedHair && hairExt.midColorAndStrength.w > 0.0f) {
+     float3 originalBase = max(float3(baseColor.rgb), float3(1e-4f));
+     float3 dyedBase = mtoonHairDyeColor(float3(baseColor.rgb), uv, hairExt);
+     float3 shadeRatio = clamp(float3(shadeColor) / originalBase, float3(0.25f), float3(1.0f));
+     baseColor.rgb = mtoon_float3(dyedBase);
+     shadeColor = mtoon_float3(dyedBase * shadeRatio);
+ }
+
  mtoon_float3 normal = mtoon_float3(normalize(in.worldNormal));
  mtoon_float3 viewNormal = mtoon_float3(in.viewNormal);
 
@@ -1438,6 +1662,26 @@ fragment float4 mtoon_fragment_v2(VertexOut in [[stage_in]],
  // visible hemisphere and collapsing the soft Lambert gradient at low
  // `shadingToonyFactor` (vrm-conformance #205). `setLightNormalizationMode(.manual(f))`
  // multiplies on top — `.manual(1.0)` is now ~1/π × the pre-#205 brightness.
+ float hairShadowOcclusion = 0.0f;
+ if (fc_hasHairShadowReceive && hairExt.highlightTintAndTexel.w > 0.0f) {
+     float3 geomNormal = normalize(in.worldNormal);
+     if (!isFrontFace) { geomNormal = -geomNormal; }
+     hairShadowOcclusion = mtoonSampleHairShadow(in.worldPosition, geomNormal, hairExt, hairShadowMap);
+     if (hairShadowOcclusion > 0.0f) {
+         if (hairExt.primaryParams.w < 0.5f) {
+             // Face/skin receiver: shift direct lighting smoothly toward a warm MToon skin shade.
+             float faceShadow = saturate(hairShadowOcclusion * hairExt.lightingParams.z);
+             mtoon_float3 warmShade = shadeColor * mtoon_float3(1.04, 0.96, 0.92);
+             mtoon_float3 shadedDirect = warmShade * lightingAcc;
+             litAcc = mix(litAcc, shadedDirect, mtoon_float(faceShadow));
+         } else {
+             // Hair self-shadowing: soften direct light on inner strands beneath bangs/outer locks.
+             float selfShadow = saturate(hairShadowOcclusion * hairExt.lightingParams.w);
+             litAcc *= mtoon_float(1.0f - selfShadow);
+         }
+     }
+ }
+
  mtoon_float3 litColor = litAcc * mtoon_float(uniforms.lightNormalizationFactor) * mtoon_float(BRDF_LAMBERT_NORM);
 
  // Aggregate pre-albedo radiance for the rim modulator. No /π — UniVRM's
@@ -1449,21 +1693,22 @@ fragment float4 mtoon_fragment_v2(VertexOut in [[stage_in]],
  // normal (the half-precision `normal` quantizes NdotH more coarsely than the
  // tight metal band) and a world-space V from the camera position, which is
  // valid on every vertex path regardless of needsViewDirection.
- if (fc_hasSurfaceExtensions) {
+ if (fc_hasSurfaceExtensions || fc_hasAdvancedHair) {
      bool effectiveHasFinishMapTexture = fc_useMaterialFlags
          ? (material.hasFinishMapTexture > 0)
          : fc_hasFinishMapTexture;
      float finishMetallic = saturate(material.metallicFactor);
      float finishRoughness = saturate(material.roughnessFactor);
-     if (effectiveHasFinishMapTexture) {
+     if (fc_hasSurfaceExtensions && effectiveHasFinishMapTexture) {
          float2 finishUV = applyUvRows(uv, material.finishMapUvRow0, material.finishMapUvRow1);
          float4 mrSample = float4(finishMapTexture.sample(textureSampler, finishUV));
          finishMetallic = saturate(material.metallicFactor * mrSample.b);
          finishRoughness = saturate(material.roughnessFactor * mrSample.g);
      }
-     bool finishOn = mtoonFinishActive(finishMetallic);
-     bool hairOn = material.hairHighlightStrength > 0.0;
-     if (finishOn || hairOn) {
+     bool finishOn = fc_hasSurfaceExtensions && mtoonFinishActive(finishMetallic);
+     bool advHairOn = fc_hasAdvancedHair && (hairExt.primaryParams.w >= 0.5f);
+     bool legacyHairOn = !advHairOn && fc_hasSurfaceExtensions && (material.hairHighlightStrength > 0.0);
+     if (finishOn || advHairOn || legacyHairOn) {
          float3 extNormal = normalize(in.worldNormal);
          if (!isFrontFace) { extNormal = -extNormal; }
          if (effectiveHasNormalTexture) {
@@ -1479,7 +1724,15 @@ fragment float4 mtoon_fragment_v2(VertexOut in [[stage_in]],
                  float(intensity0), float(intensity1), float(intensity2),
                  float(totalIntensity), nLights));
          }
-         if (hairOn) {
+         if (advHairOn) {
+             float3 strand = mtoonStrandDirection(extNormal, in.worldPosition, uv);
+             float3 hairSpec = mtoonAdvancedHairLighting(
+                 extNormal, extView, strand, uv, uniforms, hairExt, float3(baseColor.rgb),
+                 float(intensity0), float(intensity1), float(intensity2),
+                 float(totalIntensity), nLights);
+             float specAtten = 1.0f - saturate(hairShadowOcclusion * hairExt.lightingParams.w * 0.75f);
+             litColor += mtoon_float3(hairSpec * specAtten);
+         } else if (legacyHairOn) {
              float3 strand = mtoonStrandDirection(extNormal, in.worldPosition, uv);
              litColor += mtoon_float3(mtoonHairHighlight(
                  extNormal, extView, strand, uniforms, material, float3(baseColor.rgb),
@@ -1516,6 +1769,11 @@ fragment float4 mtoon_fragment_v2(VertexOut in [[stage_in]],
  // detail from turning into per-pixel noise.
  if (fc_hasSurfaceExtensions && material.ssaoStrength > 0.0) {
      occlusionFactor *= mtoon_float(mtoonCreaseAO(normalize(in.worldNormal), material.ssaoStrength));
+ }
+ // Root-to-tip scalp depth occlusion for advanced hair materials.
+ if (fc_hasAdvancedHair && hairExt.lightingParams.y > 0.0f) {
+     float rootAO = 1.0f - clamp(hairExt.lightingParams.y, 0.0f, 1.0f) * (1.0f - smoothstep(0.0f, 0.34f, saturate(uv.y)));
+     occlusionFactor *= mtoon_float(rootAO);
  }
 
  float3 skyAmbient = clamp(uniforms.ambientColor.xyz, 0.0f, 65500.0f);

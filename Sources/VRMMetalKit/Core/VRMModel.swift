@@ -377,7 +377,28 @@ public final class VRMModel: VRMSceneContent, @unchecked Sendable {
     /// and ``attachSkinned(_:options:)``.
     public internal(set) var attachments: [VRMAttachmentInstance] = []
 
+    /// Live mounted Ultra-tier GPU strand hairstyles managed by ``attachHairStrands(_:options:)``.
+    public internal(set) var hairStrandInstances: [VRMHairStrandInstance] = []
+
     internal var attachmentMorphRevision: UInt64 = 0
+
+    internal struct HiddenHostHairRecord {
+        var hiddenPrimitives: [(meshIndex: Int, primitiveIndex: Int)]
+        var mutedSpringChainIndices: Set<Int>
+    }
+
+    internal var hiddenHostHairRecords: [VRMAttachmentHandle: HiddenHostHairRecord] = [:]
+    internal var explicitMutedHostSpringChainIndices: Set<Int> = []
+    internal var hostHairStyle: VRMHairStyle?
+    internal var maxActiveHairSpringChains: Int?
+
+    internal var mutedHostSpringChainIndices: Set<Int> {
+        var result = explicitMutedHostSpringChainIndices
+        for record in hiddenHostHairRecords.values {
+            result.formUnion(record.mutedSpringChainIndices)
+        }
+        return result
+    }
 
     /// Composable named vertex body-mask layers applied to bit 1 of skinned primitives'
     /// per-vertex hidden-flag buffers.

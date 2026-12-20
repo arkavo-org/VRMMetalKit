@@ -153,6 +153,8 @@ public final class VRMAttachmentInstance: VRMSceneContent, @unchecked Sendable {
     public let skins: [VRMSkin]
     public internal(set) var firstPersonFlag: VRMFirstPersonFlag
     public internal(set) var isHidden: Bool = false
+    /// Optional live dye/gradient/sheen override for hair cosmetic attachments.
+    public internal(set) var hairStyle: VRMHairStyle?
     public let colliderBinding: VRMCosmeticColliderBinding
     public let springBone: VRMSpringBone?
 
@@ -503,6 +505,8 @@ extension VRMModel {
             var removedList: [VRMAttachmentHandle] = []
             var hadSkins = false
             var hadPhysics = false
+            var restoredHairVisibility = false
+            var restoredHairPhysics = false
 
             attachments.removeAll { inst in
                 guard toRemove.contains(inst.handle) else { return false }
@@ -511,6 +515,14 @@ extension VRMModel {
                 if inst.springBone != nil { hadPhysics = true }
                 if let maskID = inst.bodyMaskID {
                     removeBodyMaskLocked(id: maskID)
+                }
+                if let hairRecord = hiddenHostHairRecords.removeValue(forKey: inst.handle) {
+                    if restoreHostHairRecordLocked(hairRecord) {
+                        restoredHairVisibility = true
+                    }
+                    if !hairRecord.mutedSpringChainIndices.isEmpty {
+                        restoredHairPhysics = true
+                    }
                 }
                 inst.pivotNode.setParentOffline(nil)
                 for secRoot in inst.secondaryRoots {
@@ -521,8 +533,9 @@ extension VRMModel {
 
             if !removedList.isEmpty {
                 bumpTopologyRevisionLocked()
+                if restoredHairVisibility { bumpVisibilityRevisionLocked() }
                 if hadSkins { bumpSkinLayoutRevisionLocked() }
-                if hadPhysics { bumpPhysicsRevisionLocked() }
+                if hadPhysics || restoredHairPhysics { bumpPhysicsRevisionLocked() }
             }
             return removedList
         }
@@ -541,9 +554,19 @@ extension VRMModel {
             let handles = attachments.map(\.handle)
             let hadSkins = attachments.contains { !$0.skins.isEmpty }
             let hadPhysics = attachments.contains { $0.springBone != nil }
+            var restoredHairVisibility = false
+            var restoredHairPhysics = false
             for inst in attachments {
                 if let maskID = inst.bodyMaskID {
                     removeBodyMaskLocked(id: maskID)
+                }
+                if let hairRecord = hiddenHostHairRecords.removeValue(forKey: inst.handle) {
+                    if restoreHostHairRecordLocked(hairRecord) {
+                        restoredHairVisibility = true
+                    }
+                    if !hairRecord.mutedSpringChainIndices.isEmpty {
+                        restoredHairPhysics = true
+                    }
                 }
                 inst.pivotNode.setParentOffline(nil)
                 for secRoot in inst.secondaryRoots {
@@ -552,8 +575,9 @@ extension VRMModel {
             }
             attachments.removeAll()
             bumpTopologyRevisionLocked()
+            if restoredHairVisibility { bumpVisibilityRevisionLocked() }
             if hadSkins { bumpSkinLayoutRevisionLocked() }
-            if hadPhysics { bumpPhysicsRevisionLocked() }
+            if hadPhysics || restoredHairPhysics { bumpPhysicsRevisionLocked() }
             return handles
         }
 
@@ -603,7 +627,10 @@ extension VRMModel {
             )
         }
 
-        let hostSpringJoints = springBone?.springs.reduce(0) { $0 + $1.joints.count } ?? 0
+        let mutedHostChains = mutedHostSpringChainIndices
+        let hostSpringJoints = springBone?.springs.enumerated().reduce(0) { sum, pair in
+            mutedHostChains.contains(pair.offset) ? sum : (sum + pair.element.joints.count)
+        } ?? 0
         let existingAttachedJoints = attachments.reduce(0) { $0 + $1.springBoneJointCount }
         let totalSpringJoints = hostSpringJoints + existingAttachedJoints + asset.springBoneJointCount
         if totalSpringJoints > limits.maxSpringBones {
@@ -613,5 +640,292 @@ extension VRMModel {
                 observed: totalSpringJoints
             )
         }
+    }
+
+    // MARK: - Cosmetic Hair APIs
+
+    /// Equips a standalone hairstyle `.glb` as a cosmetic on this avatar.
+    ///
+    /// Automatically chooses skinned vs. head-anchored rigid attachment, applies
+    /// head-only skull/landmark fitting when available, hides the host's base hair
+    /// primitives, mutes hidden host hair SpringBone chains to preserve GPU solver
+    /// budget, and restores host hair cleanly when `detach(_:)` is called.
+    @discardableResult
+    public func attachHairCosmetic(
+        _ asset: VRMCosmeticAsset,
+        options: VRMHairCosmeticOptions = VRMHairCosmeticOptions()
+    ) throws -> VRMAttachmentHandle {
+        let matcher = options.hostHairMaterialMatcher ?? VRMHairCosmeticOptions.defaultMatchesHostHairMaterial
+        var opts = options.attachmentOptions
+        if opts.firstPersonFlag == nil {
+            opts.firstPersonFlag = .thirdPersonOnly
+        }
+
+        // Pre-mute host hair chains before attaching so cumulative springBone limits
+        // count the equipped cosmetic hair in place of the replaced base hair.
+        let candidateMutedChains: Set<Int> = options.muteHostHairSpringBones
+            ? withLock { hostHairSpringChainIndicesLocked(materialMatcher: matcher) }
+            : []
+        let provisionalKey = VRMAttachmentHandle()
+        if !candidateMutedChains.isEmpty {
+            withLock {
+                hiddenHostHairRecords[provisionalKey] = HiddenHostHairRecord(
+                    hiddenPrimitives: [],
+                    mutedSpringChainIndices: candidateMutedChains
+                )
+            }
+        }
+
+        let handle: VRMAttachmentHandle
+        do {
+            if asset.isSkinned {
+                handle = try attachSkinned(asset, options: opts)
+            } else {
+                handle = try attach(asset, to: .head, options: opts)
+            }
+        } catch {
+            withLock {
+                _ = hiddenHostHairRecords.removeValue(forKey: provisionalKey)
+            }
+            throw error
+        }
+
+        var changedVisibility = false
+        var changedPhysics = false
+        withLock {
+            _ = hiddenHostHairRecords.removeValue(forKey: provisionalKey)
+            var hiddenPrims: [(meshIndex: Int, primitiveIndex: Int)] = []
+            if options.hideHostHair {
+                for (meshIndex, mesh) in meshes.enumerated() {
+                    for (primIndex, prim) in mesh.primitives.enumerated() {
+                        guard !prim.isHidden,
+                              let matIdx = prim.materialIndex,
+                              let mat = materials[safe: matIdx],
+                              matcher(mat.name) else { continue }
+                        prim.isHidden = true
+                        hiddenPrims.append((meshIndex, primIndex))
+                        changedVisibility = true
+                    }
+                }
+            }
+            if !hiddenPrims.isEmpty || !candidateMutedChains.isEmpty {
+                hiddenHostHairRecords[handle] = HiddenHostHairRecord(
+                    hiddenPrimitives: hiddenPrims,
+                    mutedSpringChainIndices: candidateMutedChains
+                )
+                if !candidateMutedChains.isEmpty {
+                    changedPhysics = true
+                }
+            }
+            if let style = options.style,
+               let instance = attachments.first(where: { $0.handle == handle }) {
+                instance.hairStyle = style
+                bumpMaterialRevisionLocked()
+            }
+            if changedVisibility { bumpVisibilityRevisionLocked() }
+            if changedPhysics { bumpPhysicsRevisionLocked() }
+        }
+
+        if changedVisibility {
+            finalizeModelLocalBounds()
+        }
+        return handle
+    }
+
+    /// Updates the live dye/gradient/sheen style on an equipped hair cosmetic without rebuilding geometry.
+    @discardableResult
+    public func setHairStyle(_ style: VRMHairStyle?, for handle: VRMAttachmentHandle) -> Bool {
+        withLock {
+            guard let instance = attachments.first(where: { $0.handle == handle }) else {
+                return false
+            }
+            instance.hairStyle = style
+            bumpMaterialRevisionLocked()
+            return true
+        }
+    }
+
+    /// Updates the live dye/gradient/sheen style on the host avatar's base hair materials.
+    public func setHostHairStyle(_ style: VRMHairStyle?) {
+        withLock {
+            hostHairStyle = style
+            bumpMaterialRevisionLocked()
+        }
+    }
+
+    /// Returns the active live hair style override for the host avatar, if any.
+    public var currentHostHairStyle: VRMHairStyle? {
+        withLock { hostHairStyle }
+    }
+
+    /// Updates the optional cap on active hair SpringBone chains for LOD scaling.
+    public func setMaxActiveHairSpringChains(_ limit: Int?) {
+        withLock {
+            setMaxActiveHairSpringChainsLocked(limit)
+        }
+    }
+
+    internal func setMaxActiveHairSpringChainsLocked(_ limit: Int?) {
+        if maxActiveHairSpringChains != limit {
+            maxActiveHairSpringChains = limit
+            bumpPhysicsRevisionLocked()
+        }
+    }
+
+    internal func restoreHostHairRecordLocked(_ record: HiddenHostHairRecord) -> Bool {
+        // Only unhide primitives that are no longer hidden by another active hair cosmetic.
+        var stillHiddenByOther = Set<String>()
+        for other in hiddenHostHairRecords.values {
+            for entry in other.hiddenPrimitives {
+                stillHiddenByOther.insert("\(entry.meshIndex):\(entry.primitiveIndex)")
+            }
+        }
+        var changed = false
+        for entry in record.hiddenPrimitives {
+            let key = "\(entry.meshIndex):\(entry.primitiveIndex)"
+            guard !stillHiddenByOther.contains(key),
+                  let prim = meshes[safe: entry.meshIndex]?.primitives[safe: entry.primitiveIndex],
+                  prim.isHidden else { continue }
+            prim.isHidden = false
+            changed = true
+        }
+        return changed
+    }
+
+    internal func hostHairSpringChainIndicesLocked(
+        materialMatcher: (String?) -> Bool
+    ) -> Set<Int> {
+        guard let hostSB = springBone, !hostSB.springs.isEmpty else { return [] }
+        let headNodeIndex = humanoid?.getBoneNode(.head)
+
+        // Collect every node descending from the host's head humanoid bone.
+        var headSubtreeNodeIndices = Set<Int>()
+        if let headIdx = headNodeIndex, let headNode = nodes[safe: headIdx] {
+            var stack: [VRMNode] = [headNode]
+            while let current = stack.popLast() {
+                if current.index >= 0 && headSubtreeNodeIndices.insert(current.index).inserted {
+                    stack.append(contentsOf: current.children)
+                }
+            }
+        }
+
+        // Also identify joints referenced exclusively by hair-material primitives.
+        var hairOnlyJointIndices = Set<Int>()
+        var nonHairJointIndices = Set<Int>()
+        for node in nodes {
+            guard let meshIdx = node.mesh, let mesh = meshes[safe: meshIdx],
+                  let skinIdx = node.skin, let skin = skins[safe: skinIdx] else { continue }
+            let prims = mesh.primitives
+            guard !prims.isEmpty else { continue }
+            let hasHairPrim = prims.contains { p in
+                p.materialIndex.flatMap { materials[safe: $0] }.map { materialMatcher($0.name) } ?? false
+            }
+            let hasNonHairPrim = prims.contains { p in
+                !(p.materialIndex.flatMap { materials[safe: $0] }.map { materialMatcher($0.name) } ?? false)
+            }
+            for joint in skin.joints where joint.index >= 0 {
+                if hasHairPrim && !hasNonHairPrim {
+                    hairOnlyJointIndices.insert(joint.index)
+                } else if hasNonHairPrim {
+                    nonHairJointIndices.insert(joint.index)
+                }
+            }
+        }
+        hairOnlyJointIndices.subtract(nonHairJointIndices)
+
+        var result = Set<Int>()
+        for (idx, spring) in hostSB.springs.enumerated() {
+            guard !spring.joints.isEmpty else { continue }
+            let nameLower = (spring.name ?? "").lowercased()
+            let explicitlyHairNamed = nameLower.contains("hair")
+                || nameLower.contains("bang")
+                || nameLower.contains("fringe")
+                || nameLower.contains("ponytail")
+                || nameLower.contains("twintail")
+                || nameLower.contains("braid")
+                || nameLower.contains("ahoge")
+            let allInHeadSubtree = !headSubtreeNodeIndices.isEmpty
+                && spring.joints.allSatisfy { headSubtreeNodeIndices.contains($0.node) }
+            let allHairOnly = !hairOnlyJointIndices.isEmpty
+                && spring.joints.allSatisfy { hairOnlyJointIndices.contains($0.node) }
+            let rootNodeName = nodes[safe: spring.joints[0].node]?.name?.lowercased() ?? ""
+            let rootLooksLikeHair = rootNodeName.contains("hair")
+                || rootNodeName.contains("bang")
+                || rootNodeName.contains("pony")
+                || rootNodeName.contains("twin")
+                || rootNodeName.contains("braid")
+                || rootNodeName.contains("ahoge")
+
+            if explicitlyHairNamed || allHairOnly || (allInHeadSubtree && (rootLooksLikeHair || !rootNodeName.contains("ear"))) {
+                result.insert(idx)
+            }
+        }
+        return result
+    }
+
+    internal func estimateHostHeadFitLocked(
+        boneToNode: [VRMHumanoidBone: VRMNode],
+        bindWorlds: [ObjectIdentifier: float4x4]
+    ) -> (center: SIMD3<Float>, radius: Float)? {
+        if let headNode = boneToNode[.head], let sb = springBone {
+            var best: (center: SIMD3<Float>, radius: Float)?
+            for collider in sb.colliders where collider.node == headNode.index {
+                switch collider.shape {
+                case .sphere(let offset, let r), .insideSphere(let offset, let r):
+                    if r >= 0.04 && r <= 0.25 {
+                        if best == nil || r > best!.radius {
+                            best = (offset, r)
+                        }
+                    }
+                case .capsule(let offset, let r, let tail), .insideCapsule(let offset, let r, let tail):
+                    if r >= 0.04 && r <= 0.25 {
+                        let mid = (offset + tail) * 0.5
+                        if best == nil || r > best!.radius {
+                            best = (mid, r)
+                        }
+                    }
+                case .plane:
+                    break
+                }
+            }
+            if let best {
+                return best
+            }
+        }
+        if let leftEye = boneToNode[.leftEye], let rightEye = boneToNode[.rightEye],
+           let lMat = bindWorlds[ObjectIdentifier(leftEye)],
+           let rMat = bindWorlds[ObjectIdentifier(rightEye)] {
+            let lPos = SIMD3<Float>(lMat.columns.3.x, lMat.columns.3.y, lMat.columns.3.z)
+            let rPos = SIMD3<Float>(rMat.columns.3.x, rMat.columns.3.y, rMat.columns.3.z)
+            let ipd = simd_distance(lPos, rPos)
+            if ipd > 0.02 && ipd < 0.20 {
+                let radius = max(0.055, min(0.18, ipd * 1.55))
+                if let headNode = boneToNode[.head], let hMat = bindWorlds[ObjectIdentifier(headNode)] {
+                    let invH = simd_inverse(hMat)
+                    let midWorld = (lPos + rPos) * 0.5
+                    let midLocal4 = invH * SIMD4<Float>(midWorld, 1)
+                    let center = SIMD3<Float>(0, midLocal4.y + radius * 0.40, midLocal4.z - radius * 0.36)
+                    return (center, radius)
+                }
+                return (SIMD3<Float>(0, radius, -radius * 0.14), radius)
+            }
+        }
+        if let hips = boneToNode[.hips], let head = boneToNode[.head],
+           let hipsMat = bindWorlds[ObjectIdentifier(hips)],
+           let headMat = bindWorlds[ObjectIdentifier(head)] {
+            let span = abs(headMat.columns.3.y - hipsMat.columns.3.y)
+            if span > 0.15 {
+                let radius = max(0.055, min(0.18, 0.095 * (span / 0.62)))
+                return (SIMD3<Float>(0, radius, -radius * 0.14), radius)
+            }
+        }
+        return nil
+    }
+
+    internal func estimateHostHeadRadiusLocked(
+        boneToNode: [VRMHumanoidBone: VRMNode],
+        bindWorlds: [ObjectIdentifier: float4x4]
+    ) -> Float? {
+        estimateHostHeadFitLocked(boneToNode: boneToNode, bindWorlds: bindWorlds)?.radius
     }
 }

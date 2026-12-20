@@ -390,6 +390,19 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
 
     var quality: VRMConstants.SpringBoneQuality = .ultra
 
+    /// Frame update divisor for LOD physics rate decimation (`1` = every frame / 60 Hz,
+    /// `2` = every 2nd frame / 30 Hz, `3` = every 3rd frame / 20 Hz). Clamped to `>= 1`.
+    var updateDivisor: Int = 1 {
+        didSet {
+            if updateDivisor < 1 { updateDivisor = 1 }
+            if updateDivisor != oldValue {
+                decimatedDeltaTimeAccumulator = 0
+            }
+        }
+    }
+    private var decimatedFrameCounter: UInt64 = 0
+    private var decimatedDeltaTimeAccumulator: TimeInterval = 0
+
     /// Sets this frame's foreign colliders. Replace-or-clear: pass an empty
     /// snapshot to clear (a departed partner leaves no ghost). Clamps to the
     /// per-source capacity and logs any drop — never silently truncates
@@ -507,6 +520,20 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
         }
 
         guard quality != .off else { return }
+
+        var effectiveDeltaTime = deltaTime
+        if updateDivisor > 1 && !requestPhysicsReset {
+            decimatedFrameCounter &+= 1
+            decimatedDeltaTimeAccumulator += deltaTime
+            if decimatedFrameCounter % UInt64(updateDivisor) != 0 {
+                return
+            }
+            effectiveDeltaTime = min(decimatedDeltaTimeAccumulator, 1.0 / 15.0)
+            decimatedDeltaTimeAccumulator = 0
+        } else {
+            decimatedDeltaTimeAccumulator = 0
+        }
+
         if integrationMode != lastExecutedIntegrationMode {
             referenceState.fixed60TimeAccumulator = 0
             captureFixed60BaselineTransforms()
@@ -518,7 +545,7 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
             model: model,
             buffers: buffers,
             globalParams: globalParams,
-            deltaTime: deltaTime,
+            deltaTime: effectiveDeltaTime,
             commandBuffer: commandBuffer,
             externalEncoder: &externalEncoder,
             ownsEncoderLifecycle: ownsEncoderLifecycle
