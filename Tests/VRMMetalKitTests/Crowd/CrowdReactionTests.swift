@@ -39,6 +39,30 @@ final class CrowdReactionTests: XCTestCase {
               depth: depth, closingSpeed: speed)
     }
 
+    func testDiscardStaleContactsAndPreserveSubmissionOnSeek() {
+        let c = Controller(), models = [0: model(), 1: model()]
+        var phases: [Controller.Phase] = []
+        c.onContact = { if $0.avatarID == 0 { phases.append($0.phase) } }
+        c.submit(contacts: [hit()], tick: 9)
+        XCTAssertTrue(c.beginTick(10))
+        c.advance(models: models, dt: 0.1)
+        XCTAssertTrue(phases.isEmpty)
+        c.submit(contacts: [hit()], tick: 9)
+        XCTAssertFalse(c.beginTick(10))
+        XCTAssertNil(c.submittedTick)
+
+        c.submit(contacts: [hit()], tick: 0)
+        XCTAssertTrue(c.beginTick())
+        c.advance(models: models, dt: 0.1)
+        XCTAssertEqual(c.time, 0.1)
+        XCTAssertEqual(phases, [.began])
+        c.submit(contacts: [], tick: 0)
+        XCTAssertFalse(c.beginTick())
+        XCTAssertTrue(c.beginTick())
+        c.advance(models: models, dt: 0.1)
+        XCTAssertEqual(phases, [.began, .ended])
+    }
+
     func testMirroredHysteresisAndReentryAtFourRates() {
         for rate: Float in [30, 60, 90, 120] {
             let c = Controller()

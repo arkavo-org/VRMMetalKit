@@ -120,23 +120,28 @@ public final class CrowdReactionController {
     private var lastTick: UInt64?
 
     /// Identical ticks render the already composed pose, including the other eye.
-    func beginTick(_ tick: UInt64? = nil) -> Bool {
-        guard let tick = submittedTick ?? tick else { lastTick = nil; return true }
-        if tick == lastTick { return false }
-        if let lastTick, tick < lastTick { reset() }
+    func beginTick(_ simulationTick: UInt64? = nil) -> Bool {
+        guard let tick = simulationTick ?? submittedTick else { lastTick = nil; return true }
+        if tick == lastTick {
+            if let submittedTick, submittedTick <= tick { submitted = nil }
+            return false
+        }
+        if submittedTick != tick { submitted = nil }
+        if let lastTick, tick < lastTick {
+            let pending = submitted
+            reset()
+            submitted = pending
+        }
         lastTick = tick
         return true
     }
 
     public init() {}
 
-    /// Submit the complete set before each tick, including an empty array on separation.
-    /// A repeated tick reuses the first submission. Call reset() to resume automatic detection.
+    /// Override automatic detection for one tick. An empty set ends all contacts.
+    /// The first submission for a tick wins. Omit the next submission to resume detection.
     public func submit(contacts: [Contact], tick: UInt64) {
-        if let last = submitted?.tick {
-            if last == tick { return }
-            if tick < last { reset() }
-        }
+        guard submittedTick != tick else { return }
         submitted = (tick, contacts)
     }
 
@@ -174,7 +179,15 @@ public final class CrowdReactionController {
     }
 
     func advance(models: [Int: VRMModel], dt: Float) {
-        let samples = submitted?.contacts ?? detect(models: models, dt: dt)
+        let samples: [Contact]
+        if let submitted {
+            samples = submitted.contacts
+            self.submitted = nil
+            // A later automatic sample cannot infer speed across a gap in torso observations.
+            previousCenters.removeAll(keepingCapacity: true)
+        } else {
+            samples = detect(models: models, dt: dt)
+        }
         var active: [Pair: Contact] = [:]
         for c in samples {
             let pair = c.pair

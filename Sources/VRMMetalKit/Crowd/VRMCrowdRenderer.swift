@@ -133,8 +133,9 @@ public final class VRMCrowdRenderer {
     /// whose attachments and load/store actions are used as given (`colorTexture` sizes
     /// the viewport). Set each renderer's camera and any root placement before calling.
     ///
-    /// With reactions enabled, pass the same simulationTick for both eyes. A submitted
-    /// contact tick takes precedence. Without a tick each call advances the simulation.
+    /// With reactions enabled, pass the same simulationTick for both eyes. An explicit
+    /// tick only accepts contacts submitted for that tick. Without one, the next draw
+    /// consumes any pending submission, then subsequent unticked draws advance normally.
     /// Root-motion players and ``Avatar/alwaysUpdate`` avatars sample every frame.
     /// When no avatar is active the pass is still encoded, so the target is cleared.
     public func draw(deltaTime: Float,

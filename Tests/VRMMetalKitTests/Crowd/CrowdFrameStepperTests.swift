@@ -78,6 +78,35 @@ final class CrowdFrameStepperTests: XCTestCase {
         XCTAssertNil(stepper.lastAppliedHalfSeparation)
     }
 
+    @MainActor func testStepperResumesPlacementAndDetectionAfterOneSubmittedTick() async throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("No Metal device") }
+        let a = try await avatar(device, index: 0)
+        let b = try await avatar(device, index: 1)
+        let driver = CrowdMotionDriver(startSep: 2, holdSep: 2, approachStart: 0, approachEnd: 0.2,
+                                       holdEnd: 0.4, partEnd: 0.7)
+        let stepper = CrowdFrameStepper(avatars: [a, b], driver: driver, group: nil, fps: 60)
+        let c = CrowdReactionController()
+        var events: [CrowdReactionController.Event] = []
+        c.onContact = { if $0.avatarID == 0 { events.append($0) } }
+        stepper.reactions = c
+        var placements = 0
+        stepper.placement = { id, time in
+            placements += 1
+            let x: Float = time < 0.5 || time > 0.75 ? 1 : 0.01
+            return .init(translation: SIMD3(id == 0 ? -x : x, 0, 0))
+        }
+        stepper.step(frameTime: 0)
+        c.submit(contacts: [.init(a: 0, b: 1, point: .zero, normalForA: .init(1, 0, 0),
+                                  depth: 0.02, closingSpeed: 0)], tick: 20)
+        stepper.step(frameTime: 0.25)
+        stepper.step(frameTime: 0.5)
+        stepper.step(frameTime: 1)
+        XCTAssertEqual(placements, 8)
+        XCTAssertEqual(events.map(\.phase), [.began, .changed, .ended])
+        XCTAssertEqual(events.first { $0.phase == .changed }?.closingSpeed, 0)
+        XCTAssertEqual(c.time, 4.0 / 60, accuracy: 0.00001)
+    }
+
     /// After step() at the hold window, each avatar's spring system has the
     /// partner's contact colliders injected (union-minus-self through the group).
     @MainActor func testStepPosesAndExchangesInjectingPartner() async throws {
