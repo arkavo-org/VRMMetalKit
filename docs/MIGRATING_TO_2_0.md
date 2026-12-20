@@ -176,6 +176,29 @@ All new in 2.0: `VRMCosmeticAsset`, attachments (`VRMModel.attach`, `attachSkinn
 
 ## GLTFCore
 
+Both renderers still expose the glTF types through their Swift imports. When
+hosted tests use both renderers, Xcode can move `GLTFCore` into a separate
+framework and reuse a client object from the app build. That object may
+lack the link to the framework that defines `GLTFDocument` and `GLTFImage`.
+
+Add the `GLTFCore` product to each SwiftPM target that uses its types directly.
+For example, a preview library that also uses `VRMMetalKit` can declare
+
+```swift
+.target(name: "PreviewClient", dependencies: [
+    .product(name: "VRMMetalKit", package: "VRMMetalKit"),
+    .product(name: "GLTFCore", package: "VRMMetalKit")
+])
+```
+
+Use `import GLTFCore` in the client source. If you cannot update the client
+package, add the `GLTFCore` package product to the app target's **Link Binary
+With Libraries** build phase. Xcode then selects the correct linkage for
+both app builds and hosted tests. Avoid hardcoding `-framework GLTFCore`
+because regular builds can link the module statically.
+
+### API changes
+
 - `GLTFParser`, `BufferLoader`, `GLTFDocumentBuilder` and `TextureLoader` are `final`.
 - `BufferLoader.init` gained `maxAccessorElements:` and `maxTotalBufferBytes:` (defaulted), and `clearAccessorCaches()`.
 - `GLTFDocument` and its model structs have public memberwise initializers and are `Sendable`; `encode(to:)` now writes `extensions`, `extras` and `KHR_texture_transform`. `GLTFDocumentBuilder` builds directly and preserves morph targets, materials, extensions and extras.
