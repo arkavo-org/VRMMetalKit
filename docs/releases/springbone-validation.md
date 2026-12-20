@@ -102,4 +102,41 @@ clearance of every skinned triangle.
   ultra. All 840 trace samples matched the selected tier with finite tip
   displacements. Each run exercised 0.3 m/s root motion and character velocity,
   wind amplitude and phase, eight frames of 3× drag with reset, and recovery.
-  Full Muse adoption and playback in the shipping app still need verification.
+- **AvatarMuse playback** on iPhone 16 Pro Max used a Release build of the
+  Muse working tree with its locked MuseCore 0.48.0, a local VRMMetalKit and
+  an isolated [test scene](../../Examples/MusePlayback/PlaybackScene.swift).
+  Muse loaded AvatarSample A and its VRMA clips and completed its standard
+  walk-in. The test then drove the real renderer and adaptive quality callback.
+  Nominal, fair, serious, critical, low power and restored nominal inputs
+  produced ultra, high, medium, low, low and ultra. Each stage returned 90
+  GPU samples with matching quality and finite tip offsets. Character velocity,
+  wind, braking and drag recovery passed. The thermal and power inputs were
+  injected. This validates the playback path with a local dependency. Shipping
+  adoption still requires compatible VRMMetalKit and MuseCore tags.
+
+### Reproduce the Muse playback check
+
+Use a resolved Muse checkout, an Apple9-or-newer iPhone and its development
+signing setup. Set `MUSE_PACKAGES` to the Muse build's Xcode `SourcePackages`
+directory and `DEVICE` to the connected iPhone identifier. The preparation
+script copies the project and pinned MuseCore, points both at the local SDK,
+and removes obsolete iteration diagnostics in the copy. The separate app ID
+keeps the installed Muse app and its data intact. The test scene replaces
+the interactive UI and excludes the asset pack extension.
+
+```sh
+stage=$(python3 Examples/MusePlayback/prepare.py ../Muse "$MUSE_PACKAGES")
+xcodebuild -project "$stage/AvatarMuse.xcodeproj" -scheme AvatarMuse \
+  -configuration Release -destination 'generic/platform=iOS' \
+  -derivedDataPath "$stage/Derived" build
+xcrun devicectl device install app --device "$DEVICE" \
+  "$stage/Derived/Build/Products/Release-iphoneos/AvatarMuse.app"
+xcrun devicectl device process launch --device "$DEVICE" --console \
+  --timeout 75 com.arkavo.VMKMusePlayback
+```
+
+Require six `MUSE_PLAYBACK_STAGE` lines and `MUSE_PLAYBACK_PASS`. The scene
+fails on missing GPU steps, empty chains, invalid tips or incorrect quality.
+After release, include `--muse` with `--musecore` in stage two of
+[`sync_consumer_pins.sh`](../../scripts/sync_consumer_pins.sh). Use
+`--dry-run` to check the tags, exact pins and diagnostics first.
