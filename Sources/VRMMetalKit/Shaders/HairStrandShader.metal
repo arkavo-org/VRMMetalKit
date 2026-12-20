@@ -370,7 +370,7 @@ void hair_strand_mesh(
 }
 
 // Ultra Strand Fragment Shader: cylindrical strand normal + dual-lobe Marschner/Kajiya-Kay +
-// backlit TT glow + 9-tap soft PCF volumetric self-shadowing + smooth antialiased coverage.
+// backlit TT glow + 5-tap cross PCF volumetric self-shadowing + smooth antialiased coverage.
 fragment float4 hair_strand_fragment(
     HairStrandVertexOut in [[stage_in]],
     constant HairStrandFrameUniforms& u [[buffer(0)]],

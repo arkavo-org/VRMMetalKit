@@ -228,7 +228,12 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
     public var hairHighlight: HairHighlightConfig
 
     /// Unified hair quality tier scaling shading, shadows, GPU strands, and SpringBone physics.
-    /// Changing this property updates ``hairProfile`` and physics decimation immediately.
+    /// Changing this property updates ``hairProfile``, shadows, strand density, hair SpringBone caps,
+    /// and physics decimation immediately.
+    ///
+    /// - Note: Advanced hair shaders and hardware MASK alpha-to-coverage require configuring
+    ///   ``RendererConfig/hairQuality`` (or calling ``RendererConfig/applyHairQuality(_:)``)
+    ///   before initializing the renderer so the corresponding Metal pipelines are compiled.
     public var hairQuality: VRMHairQuality {
         didSet {
             if hairQuality != oldValue {
@@ -2552,6 +2557,14 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
         sharedComputeEncoder?.endEncoding()
         testHookBetweenCompositePhases?(ordered)
 
+        for r in ordered {
+            if let model = r.model, r.hairProfile.enableHairShadow {
+                r.encodeHairShadowPassLocked(commandBuffer: commandBuffer, model: model)
+            } else {
+                r.hairShadowPass?.resetFrame()
+            }
+        }
+
         guard let sharedRenderEncoder = commandBuffer.makeRenderCommandEncoder(descriptor: renderPassDescriptor) else {
             // The compute pass is already encoded and will run when the caller
             // commits, so release each held in-flight slot only after the GPU is done.
@@ -3195,7 +3208,9 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
                 switch mode {
                 case .full:
                     encodeHairShadowPassLocked(commandBuffer: commandBuffer, model: model)
-                case .computeOnly, .renderIntoShared:
+                case .computeOnly:
+                    hairShadowPass?.resetFrame()
+                case .renderIntoShared:
                     break
                 }
             } else {

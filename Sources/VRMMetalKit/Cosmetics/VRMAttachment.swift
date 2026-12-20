@@ -661,10 +661,18 @@ extension VRMModel {
             opts.firstPersonFlag = .thirdPersonOnly
         }
 
-        // Pre-mute host hair chains before attaching so cumulative springBone limits
-        // count the equipped cosmetic hair in place of the replaced base hair.
+        // Pre-mute host hair chains before attaching only when matching host hair primitives
+        // will actually be hidden, so cumulative springBone limits count cosmetic hair in place
+        // of replaced base hair without freezing visible hair if the matcher finds nothing.
         let candidateMutedChains: Set<Int> = (options.muteHostHairSpringBones && options.hideHostHair)
-            ? withLock { hostHairSpringChainIndicesLocked(materialMatcher: matcher) }
+            ? withLock {
+                let hasMatchingVisibleHair = meshes.contains { mesh in
+                    mesh.primitives.contains { prim in
+                        !prim.isHidden && (prim.materialIndex.flatMap { materials[safe: $0] }.map { matcher($0.name) } ?? false)
+                    }
+                }
+                return hasMatchingVisibleHair ? hostHairSpringChainIndicesLocked(materialMatcher: matcher) : []
+            }
             : []
         let provisionalKey = VRMAttachmentHandle()
         if !candidateMutedChains.isEmpty {
@@ -708,12 +716,13 @@ extension VRMModel {
                     }
                 }
             }
-            if !hiddenPrims.isEmpty || !candidateMutedChains.isEmpty {
+            let committedMutedChains: Set<Int> = hiddenPrims.isEmpty ? [] : candidateMutedChains
+            if !hiddenPrims.isEmpty {
                 hiddenHostHairRecords[handle] = HiddenHostHairRecord(
                     hiddenPrimitives: hiddenPrims,
-                    mutedSpringChainIndices: candidateMutedChains
+                    mutedSpringChainIndices: committedMutedChains
                 )
-                if !candidateMutedChains.isEmpty {
+                if !committedMutedChains.isEmpty {
                     changedPhysics = true
                 }
             }
@@ -856,7 +865,7 @@ extension VRMModel {
                 || rootNodeName.contains("braid")
                 || rootNodeName.contains("ahoge")
 
-            if explicitlyHairNamed || allHairOnly || (allInHeadSubtree && (rootLooksLikeHair || !rootNodeName.contains("ear"))) {
+            if explicitlyHairNamed || allHairOnly || (allInHeadSubtree && rootLooksLikeHair) {
                 result.insert(idx)
             }
         }

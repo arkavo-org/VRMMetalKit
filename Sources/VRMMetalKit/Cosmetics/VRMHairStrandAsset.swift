@@ -302,10 +302,10 @@ extension VRMModel {
                 }
             }
             var mutedChains: Set<Int> = []
-            if options.muteHostHairSpringBones && options.hideHostHair {
+            if options.muteHostHairSpringBones && !hiddenPrims.isEmpty {
                 mutedChains = hostHairSpringChainIndicesLocked(materialMatcher: matcher)
             }
-            if !hiddenPrims.isEmpty || !mutedChains.isEmpty {
+            if !hiddenPrims.isEmpty {
                 let recordKey = VRMAttachmentHandle(id: handle.id)
                 hiddenHostHairRecords[recordKey] = HiddenHostHairRecord(
                     hiddenPrimitives: hiddenPrims,

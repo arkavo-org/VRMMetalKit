@@ -439,6 +439,58 @@ final class AdvancedHairTests: XCTestCase {
         _ = host.detach(handle)
     }
 
+    func testAttachHairCosmeticPreservesNonHairHeadAccessorySpringsAndUnmatchedMatcher() async throws {
+        let host = try makeSyntheticHostModel(headColliderRadius: 0.10, hairChainCount: 1)
+        // Add a non-hair head accessory SpringBone chain (e.g. a hat ribbon under Head).
+        let headNode = try XCTUnwrap(host.humanoid?.getBoneNode(.head).flatMap { host.nodes[safe: $0] })
+        let ribbonRootIdx = host.nodes.count
+        let ribbonRoot = VRMNode(
+            index: ribbonRootIdx,
+            gltfNode: GLTFNode(name: "RibbonRoot", translation: [0.06, 0.14, 0.0])
+        )
+        let ribbonTipIdx = ribbonRootIdx + 1
+        let ribbonTip = VRMNode(
+            index: ribbonTipIdx,
+            gltfNode: GLTFNode(name: "RibbonTip", translation: [0.0, -0.08, 0.0])
+        )
+        ribbonRoot.parent = headNode
+        headNode.children.append(ribbonRoot)
+        ribbonTip.parent = ribbonRoot
+        ribbonRoot.children.append(ribbonTip)
+        host.nodes.append(contentsOf: [ribbonRoot, ribbonTip])
+        var ribbonSpring = VRMSpring(name: "HeadRibbon")
+        ribbonSpring.joints = [
+            VRMSpringJoint(node: ribbonRootIdx),
+            VRMSpringJoint(node: ribbonTipIdx),
+        ]
+        host.springBone?.springs.append(ribbonSpring)
+        host.nodes[0].updateWorldTransform()
+
+        let glb = try makeCosmeticHairGLB(authoredHeadRadiusM: 0.10)
+        let hairAsset = try await VRMCosmeticAsset.load(from: glb, device: device)
+
+        // 1. Default matcher hides Base_Hair_00 and mutes HairBack_0, while preserving SkirtFront AND HeadRibbon.
+        let handle = try host.attachHairCosmetic(hairAsset)
+        let equippedNames = try host.withLock { try ComposedSpringBoneLayout.build(model: host) }.chains.map(\.name)
+        XCTAssertEqual(equippedNames, ["SkirtFront", "HeadRibbon", "CosmeticPonytail"])
+        _ = host.detach(handle)
+
+        // 2. When hostHairMaterialMatcher hides zero primitives, host hair SpringBone chains must NOT be muted.
+        let unmatchedHandle = try host.attachHairCosmetic(
+            hairAsset,
+            options: VRMHairCosmeticOptions(
+                hideHostHair: true,
+                muteHostHairSpringBones: true,
+                hostHairMaterialMatcher: { _ in false }
+            )
+        )
+        XCTAssertFalse(host.meshes[0].primitives[1].isHidden)
+        let unmatchedNames = try host.withLock { try ComposedSpringBoneLayout.build(model: host) }.chains.map(\.name)
+        XCTAssertTrue(unmatchedNames.contains("HostHair_0"))
+        XCTAssertTrue(unmatchedNames.contains("HeadRibbon"))
+        _ = host.detach(unmatchedHandle)
+    }
+
     func testHeadOnlyHairCosmeticScalesForChibiAndLargeHeadsViaHairFitMetadata() async throws {
         let chibiHost = try makeSyntheticHostModel(headColliderRadius: 0.06, hairChainCount: 0)
         let largeHost = try makeSyntheticHostModel(headColliderRadius: 0.15, hairChainCount: 0)
@@ -840,6 +892,97 @@ final class AdvancedHairTests: XCTestCase {
         cb.commit()
         cb.waitUntilCompleted()
         XCTAssertNil(cb.error, "advanceSimulation failed with Metal encoder conflict: \(String(describing: cb.error))")
+    }
+
+    func testDrawCompositeEncodesHairShadowPassForMultiAvatarHighAndUltraRenderers() async throws {
+        let glb = try makeSyntheticRenderableHeadVRM()
+        let modelA = try await VRMModel.load(from: glb, device: device)
+        let modelB = try await VRMModel.load(from: glb, device: device)
+        let waves = VRMHairStrandGenerator.layeredWaves(headRadiusM: 0.10, lengthM: 0.28, strandsPerGuide: 16)
+        let strandHandle = modelB.attachHairStrands(waves, options: VRMHairStrandOptions(hideHostHair: true))
+        defer { _ = modelB.detachHairStrands(strandHandle) }
+
+        let size = 128
+        let effectiveSampleCount = device.supportsTextureSampleCount(4) ? 4 : 1
+        var configA = RendererConfig(strict: .off, colorPixelFormat: .bgra8Unorm_srgb)
+        configA.sampleCount = effectiveSampleCount
+        configA.applyHairQuality(.high)
+        var configB = RendererConfig(strict: .off, colorPixelFormat: .bgra8Unorm_srgb)
+        configB.sampleCount = effectiveSampleCount
+        configB.applyHairQuality(.ultra)
+
+        let rendererA = VRMRenderer(device: device, config: configA)
+        let rendererB = VRMRenderer(device: device, config: configB)
+        rendererA.loadModelWithoutWarmup(modelA)
+        rendererB.loadModelWithoutWarmup(modelB)
+
+        let headPos = SIMD3<Float>(0, 1.52, 0)
+        let view = makeLookAt(eye: headPos + SIMD3<Float>(0, 0.02, 0.85), target: headPos, up: SIMD3<Float>(0, 1, 0))
+        let proj = makePerspective(fovYRadians: 42 * .pi / 180, aspect: 1.0, near: 0.05, far: 10.0)
+        rendererA.viewMatrix = view
+        rendererA.projectionMatrix = proj
+        rendererB.viewMatrix = view
+        rendererB.projectionMatrix = proj
+
+        try runCompositeDraw(renderers: [rendererA, rendererB], sampleCount: effectiveSampleCount, size: size)
+    }
+
+    private func runCompositeDraw(renderers: [VRMRenderer], sampleCount: Int, size: Int) throws {
+        let colorDesc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .bgra8Unorm_srgb, width: size, height: size, mipmapped: false
+        )
+        colorDesc.usage = [.renderTarget, .shaderRead]
+        colorDesc.storageMode = .shared
+        let resolveTex = try XCTUnwrap(device.makeTexture(descriptor: colorDesc))
+
+        var msaaTex: MTLTexture?
+        if sampleCount > 1 {
+            let msaaDesc = MTLTextureDescriptor.texture2DDescriptor(
+                pixelFormat: .bgra8Unorm_srgb, width: size, height: size, mipmapped: false
+            )
+            msaaDesc.textureType = .type2DMultisample
+            msaaDesc.sampleCount = sampleCount
+            msaaDesc.usage = .renderTarget
+            msaaDesc.storageMode = .private
+            msaaTex = device.makeTexture(descriptor: msaaDesc)
+        }
+        let depthDesc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .depth32Float, width: size, height: size, mipmapped: false
+        )
+        depthDesc.textureType = sampleCount > 1 ? .type2DMultisample : .type2D
+        depthDesc.sampleCount = sampleCount
+        depthDesc.usage = .renderTarget
+        depthDesc.storageMode = .private
+        let depthTex = try XCTUnwrap(device.makeTexture(descriptor: depthDesc))
+
+        let rpd = MTLRenderPassDescriptor()
+        if let msaaTex {
+            rpd.colorAttachments[0].texture = msaaTex
+            rpd.colorAttachments[0].resolveTexture = resolveTex
+            rpd.colorAttachments[0].storeAction = .multisampleResolve
+        } else {
+            rpd.colorAttachments[0].texture = resolveTex
+            rpd.colorAttachments[0].storeAction = .store
+        }
+        rpd.colorAttachments[0].loadAction = .clear
+        rpd.colorAttachments[0].clearColor = MTLClearColor(red: 0.1, green: 0.1, blue: 0.1, alpha: 1.0)
+        rpd.depthAttachment.texture = depthTex
+        rpd.depthAttachment.loadAction = .clear
+        rpd.depthAttachment.storeAction = .dontCare
+        rpd.depthAttachment.clearDepth = 1.0
+
+        let queue = try XCTUnwrap(MetalQueueFactory.makeCommandQueue(device: device))
+        let cb = try XCTUnwrap(queue.makeCommandBuffer())
+        VRMRenderer.drawComposite(
+            renderers: renderers,
+            to: resolveTex,
+            depth: depthTex,
+            commandBuffer: cb,
+            renderPassDescriptor: rpd
+        )
+        cb.commit()
+        cb.waitUntilCompleted()
+        XCTAssertNil(cb.error, "drawComposite failed: \(String(describing: cb.error))")
     }
 
     private func renderHeadPortrait(

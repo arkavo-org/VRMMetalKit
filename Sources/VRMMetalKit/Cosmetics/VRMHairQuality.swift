@@ -110,14 +110,15 @@ public struct VRMHairQualityProfile: Equatable, Hashable, Codable, Sendable {
     /// Soft transmittance self-shadowing intensity inside hair layers (`0...1`).
     public var hairSelfShadowStrength: Float
 
-    /// Opts MASK hair materials into hardware alpha-to-coverage when `sampleCount > 1`.
+    /// Opts MASK hair materials into hardware alpha-to-coverage when `sampleCount > 1`
+    /// (resolved at renderer initialization via ``RendererConfig``).
     public var enableAlphaToCoverage: Bool
 
     /// Enables Metal `object` + `mesh` shader GPU strand rendering when strand guide assets are attached.
     public var enableMeshShaderStrands: Bool
     /// Strand count multiplier relative to each guide's authored density (`0...2`).
     public var strandDensityScale: Float
-    /// Maximum Catmull-Rom subdivisions emitted per GPU strand (`4...16`).
+    /// Maximum Catmull-Rom subdivisions emitted per GPU strand (`4...14`).
     public var maxStrandSegments: Int
 
     /// Whether SpringBone physics simulates for this tier.
