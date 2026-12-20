@@ -33,15 +33,13 @@ enum TexturePixels {
             }
             let start = binary.startIndex + offset
             let encoded = binary.subdata(in: start..<start + length)
-            guard let image = TextureUploader.decodeImage(from: encoded),
-                  var format = vImage_CGImageFormat(
-                    bitsPerComponent: 8, bitsPerPixel: 32, colorSpace: CGColorSpaceCreateDeviceRGB(),
-                    bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.last.rawValue | CGBitmapInfo.byteOrder32Big.rawValue)) else {
+            guard let image = TextureUploader.decodeImage(from: encoded) else {
                 throw ReviewError("Image \(source) could not be decoded.")
             }
-            var buffer = vImage_Buffer()
-            guard vImageBuffer_InitWithCGImage(&buffer, &format, nil, image, vImage_Flags(kvImageDoNotTile)) == kvImageNoError,
-                  let data = buffer.data else { throw ReviewError("Image \(source) could not be converted to RGBA8.") }
+            let (buffer, status) = TextureUploader.makeStraightRGBA8Buffer(from: image)
+            guard status == kvImageNoError, let data = buffer.data else {
+                throw ReviewError("Image \(source) could not be converted to RGBA8 (vImage status \(status)).")
+            }
             defer { free(data) }
             result[index] = .rgba8(
                 data: Data(bytes: data, count: buffer.rowBytes * Int(buffer.height)),
