@@ -39,6 +39,24 @@ final class AccessorDecodingTests: XCTestCase {
         return BufferLoader(document: document, binaryData: Data(bytes))
     }
 
+    func testPackedUnsignedJointsAndIndicesRespectSliceAndOffsets() throws {
+        let bytes = Data([0xff, 0xff, 0xff, 0xff, 0, 1, 0, 128, 255, 255, 0, 0]).dropFirst()
+        let document = GLTFDocument(
+            asset: GLTFAsset(),
+            buffers: [.init(byteLength: bytes.count)],
+            bufferViews: [.init(buffer: 0, byteOffset: 1, byteLength: 10)],
+            accessors: [
+                .init(bufferView: 0, byteOffset: 2, componentType: 5123, count: 1, type: "VEC4"),
+                .init(bufferView: 0, byteOffset: 2, componentType: 5121, count: 5, type: "SCALAR"),
+                .init(bufferView: 0, byteOffset: 3, componentType: 5123, count: 4, type: "SCALAR"),
+            ]
+        )
+        let loader = BufferLoader(document: document, binaryData: bytes)
+        XCTAssertEqual(try loader.loadAccessorAsUInt32(0), [256, 32768, 65535, 0])
+        XCTAssertEqual(try loader.loadAccessorAsUInt32(1), [0, 1, 0, 128, 255])
+        XCTAssertThrowsError(try loader.loadAccessorAsUInt32(2))
+    }
+
     func testUnnormalizedIntegersKeepTheirMagnitude() throws {
         for normalized in [nil, false] as [Bool?] {
             let bytes = try loader(bytes: [0, 128, 255], normalized: normalized)
@@ -47,6 +65,29 @@ final class AccessorDecodingTests: XCTestCase {
                                     normalized: normalized, count: 2)
             XCTAssertEqual(try shorts.loadAccessorAsFloat(0), [-32768, 32767])
         }
+    }
+
+    func testUnsignedShortWideningPreservesSparseOverridesAndStride() throws {
+        let bytes = Data([7, 0, 1, 0, 42, 0, 255, 255])
+        let document = GLTFDocument(
+            asset: GLTFAsset(),
+            buffers: [.init(byteLength: bytes.count)],
+            bufferViews: [
+                .init(buffer: 0, byteLength: 6),
+                .init(buffer: 0, byteLength: 8, byteStride: 4),
+                .init(buffer: 0, byteOffset: 2, byteLength: 1),
+                .init(buffer: 0, byteOffset: 6, byteLength: 2),
+            ],
+            accessors: [
+                .init(bufferView: 0, componentType: 5123, count: 3, type: "SCALAR",
+                      sparse: .init(count: 1, indices: .init(bufferView: 2, componentType: 5121),
+                                    values: .init(bufferView: 3))),
+                .init(bufferView: 1, componentType: 5123, count: 2, type: "SCALAR"),
+            ]
+        )
+        let loader = BufferLoader(document: document, binaryData: bytes)
+        XCTAssertEqual(try loader.loadAccessorAsUInt32(0), [7, 65535, 42])
+        XCTAssertEqual(try loader.loadAccessorAsUInt32(1), [7, 42])
     }
 
     func testSignedNormalizedMinimumClampsToMinusOne() throws {
