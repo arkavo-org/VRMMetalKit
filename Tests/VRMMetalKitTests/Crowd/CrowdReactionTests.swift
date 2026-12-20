@@ -173,6 +173,36 @@ final class CrowdReactionTests: XCTestCase {
         XCTAssertEqual(ends, 2)
     }
 
+    func testStrongerSuppressedContactReleasesActiveBraceSmoothly() {
+        for rate: Float in [30, 60, 90, 120] {
+            let c = Controller(), a = model()
+            let models = [0: a, 1: model(), 2: model()]
+            c.reactionFor = { $0.contactID.second == 2 ? .suppressGesture : .procedural }
+            let brace = hit(1, speed: 1)
+            let suppress = hit(2, speed: 2)
+            func step(_ tick: Int, _ contacts: [Controller.Contact]) -> Float {
+                c.restore()
+                c.submit(contacts: contacts, tick: UInt64(tick))
+                c.advance(models: models, dt: 1 / rate)
+                c.compose(id: 0, model: a, dt: 1 / rate, useImpactBrace: true)
+                return a.nodes[1].rotation.angle
+            }
+            var angle: Float = 0
+            for tick in 0..<10 { angle = step(tick, [brace]) }
+            XCTAssertGreaterThan(angle, 0.1)
+            let first = step(10, [brace, suppress])
+            XCTAssertGreaterThan(first, 0)
+            XCTAssertLessThan(first, angle)
+            angle = first
+            for tick in 11...40 {
+                let next = step(tick, [brace, suppress])
+                XCTAssertLessThanOrEqual(next, angle + 0.0001)
+                angle = next
+            }
+            XCTAssertEqual(angle, 0, accuracy: 0.0001)
+        }
+    }
+
     func testEmptyClipFallsBackToBraceWhileSuppressionLeavesArmsAlone() {
         let c = Controller(), a = model(), b = model()
         c.reactionFor = { $0.avatarID == 0 ? .clip(AnimationClip(duration: 0)) : .suppressGesture }

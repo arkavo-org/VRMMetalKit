@@ -111,8 +111,11 @@ final class CrowdArmGesture {
     func apply(model: VRMModel, winner: CrowdReactionController.Selection?, dt: Float,
                brace: ArmCounterbalanceLayer?, useImpactBrace: Bool) {
         if selected !== winner {
-            switch selected?.reaction {
-            case .clip(_, _, _, let duration), .layer(_, _, _, let duration): fadeDuration = duration
+            switch (selected?.reaction, winner?.reaction) {
+            case (.clip(_, _, _, let duration), _), (.layer(_, _, _, let duration), _):
+                fadeDuration = duration
+            case (.procedural, .suppressGesture), (nil, .suppressGesture):
+                fadeDuration = 0.16
             default: fadeDuration = 0
             }
             outgoing = last
@@ -136,6 +139,11 @@ final class CrowdArmGesture {
             base[bone] = unit(node.rotation)
         }
         let (targets, blend) = winner.map { sample($0, base: base, dt: dt) } ?? ([:], 0)
+        let recordBrace: Bool
+        switch winner?.reaction {
+        case .procedural, nil: recordBrace = true
+        default: recordBrace = false
+        }
         for (bone, q) in base {
             guard let node = nodes[bone] else { continue }
             let delta = procedural[bone].flatMap { unit($0.rotation) }
@@ -147,7 +155,7 @@ final class CrowdArmGesture {
             }
             if let prior = outgoing[bone] { result = simd_slerp(prior, result, fade) }
             guard let rotation = unit(result) else { continue }
-            if targets[bone] != nil || outgoing[bone] != nil { last[bone] = rotation }
+            if recordBrace || targets[bone] != nil || outgoing[bone] != nil { last[bone] = rotation }
             writes.append(Write(node: node, base: node.rotation, result: rotation))
             node.rotation = rotation
         }
