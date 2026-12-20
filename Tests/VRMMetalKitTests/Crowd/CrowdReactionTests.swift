@@ -203,6 +203,64 @@ final class CrowdReactionTests: XCTestCase {
         }
     }
 
+    func testSuppressionFadesBraceOnBonesOutsideClipAndLayerTracks() {
+        var clip = AnimationClip(duration: 2)
+        clip.addEulerTrack(bone: .leftUpperArm, axis: .z) { _ in 0.6 }
+        let reactions: [Controller.Reaction] = [
+            .clip(clip, blendIn: 0, blendOut: 0.2),
+            .layer(TestLayer(), mask: .init([.leftUpperArm]), blendIn: 0, blendOut: 0.2)
+        ]
+        for reaction in reactions {
+            let c = Controller(), a = model()
+            let models = [0: a, 1: model(), 2: model()]
+            c.reactionFor = { $0.contactID.second == 2 ? .suppressGesture : reaction }
+            var angles: [Float] = []
+            for tick in 0...2 {
+                c.restore()
+                var contacts = [hit(1, speed: 1)]
+                if tick > 0 { contacts.append(hit(2, speed: 2)) }
+                c.submit(contacts: contacts, tick: UInt64(tick))
+                c.advance(models: models, dt: 0.1)
+                c.compose(id: 0, model: a, dt: 0.1, useImpactBrace: true)
+                let current = a.nodes[1...3].map { $0.rotation.angle }
+                if tick == 0 {
+                    angles = current
+                    XCTAssertTrue(angles.allSatisfy { $0 > 0.05 })
+                } else {
+                    for (start, angle) in zip(angles, current) {
+                        XCTAssertEqual(angle, tick == 1 ? start / 2 : 0, accuracy: 0.001)
+                    }
+                }
+            }
+        }
+    }
+
+    func testSuppressionReleaseBlendsLiveBalanceBraceOverMovingBase() throws {
+        for promote in [false, true] {
+            let c = Controller(), a = model()
+            let models = [0: a, 1: model(), 2: model()]
+            let brace = ArmCounterbalanceLayer()
+            brace.initialize(with: a)
+            brace.intensity = 1
+            c.reactionFor = { $0.contactID.second == 1 ? .suppressGesture : .procedural }
+            let arm = a.nodes[3]
+            for tick in 0...2 {
+                c.restore()
+                let base = simd_quatf(angle: Float(tick) * 0.3, axis: SIMD3<Float>(1, 0, 0))
+                arm.rotation = base
+                brace.update(deltaTime: 0.08, context: AnimationContext())
+                let delta = try XCTUnwrap(brace.evaluate().bones[.leftLowerArm]?.rotation)
+                XCTAssertGreaterThan(delta.angle, 0.1)
+                let contacts = tick == 0 ? [hit(1)] : (promote ? [hit(2)] : [])
+                c.submit(contacts: contacts, tick: UInt64(tick))
+                c.advance(models: models, dt: 0.08)
+                c.compose(id: 0, model: a, dt: 0.08, brace: brace)
+                let expected = base * simd_slerp(simd_quatf(real: 1, imag: .zero), delta, Float(tick) / 2)
+                XCTAssertLessThan(simd_angle(expected.inverse * arm.rotation), 0.001)
+            }
+        }
+    }
+
     func testEmptyClipFallsBackToBraceWhileSuppressionLeavesArmsAlone() {
         let c = Controller(), a = model(), b = model()
         c.reactionFor = { $0.avatarID == 0 ? .clip(AnimationClip(duration: 0)) : .suppressGesture }

@@ -22,6 +22,18 @@ final class CrowdArmGesture {
     private typealias Bone = VRMHumanoidBone
     private typealias Pose = [Bone: simd_quatf]
     private typealias Selection = CrowdReactionController.Selection
+    private enum FadeSource {
+        case local(simd_quatf)
+        case offset(simd_quatf)
+
+        func rotation(over base: simd_quatf) -> simd_quatf {
+            switch self {
+            case .local(let rotation): return rotation
+            case .offset(let delta): return base * delta
+            }
+        }
+    }
+
     private struct Write {
         let node: VRMNode
         let base: simd_quatf
@@ -32,8 +44,8 @@ final class CrowdArmGesture {
     private var writes: [Write] = []
     private var selected: Selection?
     private var age: Float = 0
-    private var last: Pose = [:]
-    private var outgoing: Pose = [:]
+    private var last: [Bone: FadeSource] = [:]
+    private var outgoing: [Bone: FadeSource] = [:]
     private var fadeDuration: Float = 0
     private var impactBrace: ArmCounterbalanceLayer?
 
@@ -114,7 +126,7 @@ final class CrowdArmGesture {
             switch (selected?.reaction, winner?.reaction) {
             case (.clip(_, _, _, let duration), _), (.layer(_, _, _, let duration), _):
                 fadeDuration = duration
-            case (.procedural, .suppressGesture), (nil, .suppressGesture):
+            case (.suppressGesture, _), (_, .suppressGesture):
                 fadeDuration = 0.16
             default: fadeDuration = 0
             }
@@ -139,11 +151,6 @@ final class CrowdArmGesture {
             base[bone] = unit(node.rotation)
         }
         let (targets, blend) = winner.map { sample($0, base: base, dt: dt) } ?? ([:], 0)
-        let recordBrace: Bool
-        switch winner?.reaction {
-        case .procedural, nil: recordBrace = true
-        default: recordBrace = false
-        }
         for (bone, q) in base {
             guard let node = nodes[bone] else { continue }
             let delta = procedural[bone].flatMap { unit($0.rotation) }
@@ -153,9 +160,15 @@ final class CrowdArmGesture {
             if let target = targets[bone] {
                 result = simd_slerp(fallback, target, blend)
             }
-            if let prior = outgoing[bone] { result = simd_slerp(prior, result, fade) }
+            if let prior = outgoing[bone] { result = simd_slerp(prior.rotation(over: q), result, fade) }
             guard let rotation = unit(result) else { continue }
-            if recordBrace || targets[bone] != nil || outgoing[bone] != nil { last[bone] = rotation }
+            // Suppression follows the live animation. Carry only the residual offset
+            // when releasing it, including interruptions partway through a fade.
+            if case .suppressGesture = winner?.reaction {
+                last[bone] = .offset(q.inverse * rotation)
+            } else {
+                last[bone] = .local(rotation)
+            }
             writes.append(Write(node: node, base: node.rotation, result: rotation))
             node.rotation = rotation
         }
