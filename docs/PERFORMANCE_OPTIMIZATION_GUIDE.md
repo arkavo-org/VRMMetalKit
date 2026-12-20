@@ -504,8 +504,14 @@ let metrics = renderer.getPerformanceMetrics()  // fps, p50/p95/p99 frame time,
 // sub-phases (morphSetup, springBone, renderItemBuild, commandEncode),
 // drawCalls, culledDraws, sleepingBones, state changes, memory
 ```
-- `make bench-gate` gates the build against `baselines/baseline.json`;
-  `make bench-visionos` runs the stereo reverse-Z compositor bench
+- Run `make bench-baseline` on a known-good revision, then `make bench-gate`
+  on the candidate with the same workload. Each Mac and OS build gets its own
+  ignored file in `baselines/local/`. A missing or incompatible reference fails
+  the gate. After an OS update, rebuild the known-good revision first.
+  On the dedicated performance machine set `BENCH_BASELINE=baselines/baseline.json`
+  for both commands to use the tracked reference. Only that machine publishes
+  release measurements.
+- `make bench-visionos` runs the stereo reverse-Z compositor bench
   (preferred vs host submit).
 
 ## Crowds

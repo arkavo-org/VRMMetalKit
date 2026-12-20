@@ -22,8 +22,8 @@ until #156 produces a baseline.
 
 The gate is now in place: `VRMBenchmark` plus `make bench-baseline` / `make
 bench-gate` run on a **fixed performance machine** (hosted-runner numbers vary
-too much to gate on), comparing against `baselines/baseline.json` committed from
-that machine. The CI `Bench` workflow runs the same benchmark but its comparison
+too much to gate on). Set `BENCH_BASELINE=baselines/baseline.json` for the
+committed reference on that machine. Local runs use a per-host, per-OS reference. The CI `Bench` workflow runs the same benchmark but its comparison
 is **advisory only**.
 
 ## Optimisations (priority order)

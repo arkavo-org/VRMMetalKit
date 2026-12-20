@@ -95,6 +95,19 @@ final class BenchmarkReportTests: XCTestCase {
 
     // MARK: - Comparator: pass cases
 
+    func testDifferentMachineRequiresItsOwnReference() throws {
+        let base = makeReport(label: "base", render: (1, 2), encode: (1, 2))
+        for system in [BenchmarkReport.System(os: "macOS", host: "other"),
+                       BenchmarkReport.System(os: "iOS", host: "ci-host")] {
+            let current = BenchmarkReport(timestamp: base.timestamp, label: "current", input: base.input,
+                                          config: base.config, system: system, stats: base.stats)
+            let comparison = BenchmarkComparison.compare(baseline: base, current: current)
+            XCTAssertFalse(comparison.passed)
+            XCTAssertTrue(comparison.deltas.isEmpty)
+            XCTAssertTrue(try XCTUnwrap(comparison.invalidReason).contains("host or OS"))
+        }
+    }
+
     func testComparisonPassesWhenWithinThreshold() {
         // Baseline: render median 1.5 / p95 3.0. Current: 1.6 (+6.7 %) / 3.2 (+6.7 %).
         // Thresholds (default): median 10 %, p95 15 %. Both pass.

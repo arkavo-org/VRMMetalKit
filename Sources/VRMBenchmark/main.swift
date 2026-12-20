@@ -542,7 +542,7 @@ func finalizeReport(opts: BenchmarkOptions, report: BenchmarkReport) -> Int32 {
                 FileHandle.standardOutput.write(data)
                 FileHandle.standardOutput.write(Data("\n".utf8))
             } else {
-                try data.write(to: URL(fileURLWithPath: dest))
+                try data.write(to: URL(fileURLWithPath: dest), options: .atomic)
             }
         } catch {
             FileHandle.standardError.write(Data("ERROR: failed to write JSON report: \(error)\n".utf8))

@@ -18,8 +18,8 @@ help:
 	@echo "  make cosmetics-qa  - Render 6-panel VRMMetalKit 2.0 cosmetics visual QA contact sheet on a real VRM avatar"
 	@echo "  make gputrace      - Capture a .gputrace of the bundled avatar render (inspect with gpudebug)"
 	@echo "  make gputrace-baseline - Capture a .gputrace matching the VRMBenchmark baseline (animated + spring, 1024px)"
-	@echo "  make bench-baseline - Record the authoritative perf baseline (run on the dedicated perf machine)"
-	@echo "  make bench-gate    - Gate the current build against baselines/baseline.json (perf machine only)"
+	@echo "  make bench-baseline - Record a reference on this Mac from a known-good revision"
+	@echo "  make bench-gate    - Compare against this Mac’s reference or BENCH_BASELINE"
 	@echo "  make bench-hotspots - Per-phase CPU bench (animated + ultra spring) → perf-review-output/bench-hotspots.json"
 	@echo "  make bench-visionos - Stereo reverse-Z compositor-shaped bench (preferred vs host submit)"
 	@echo "  make bench-visionos-sim - Same bench on the visionOS Simulator GPU (Apple Vision Pro 26.5)"
@@ -261,18 +261,16 @@ gputrace-baseline:
 		swift test --filter GPUTraceCaptureTests --disable-sandbox
 	@echo "✅ Inspect with: gpudebug -t $(GPUTRACE_BASELINE_OUT)"
 
-# Performance baseline + regression gate — the AUTHORITATIVE perf check.
-# Run these only on the dedicated performance machine (a fixed Apple-silicon Mac);
-# CI's hosted-runner numbers vary too much to gate on. `bench-baseline` records the
-# reference into baselines/baseline.json (commit it from the perf machine);
-# `bench-gate` re-runs and fails on a regression past the benchmark's thresholds.
-# Keep the two in lockstep — they share the same inputs and frame counts.
+# The dedicated perf machine publishes baselines/baseline.json explicitly.
+# Local references are untracked and scoped to the host and OS build. A gate
+# never creates its own reference or substitutes one from a different machine.
 BENCH_VRM      ?= AvatarSample_A_1.0.vrm.glb
 BENCH_VRMA     ?= VRMA_01.vrma
 BENCH_FRAMES   ?= 500
 BENCH_WARMUP   ?= 30
-BENCH_BASELINE ?= baselines/baseline.json
-BENCH_ARGS      = --mode render --frames $(BENCH_FRAMES) --warmup $(BENCH_WARMUP) --vrma $(BENCH_VRMA)
+BENCH_HOST_KEY  = $(shell (hostname && sw_vers -buildVersion) | shasum -a 256 | cut -c1-16)
+BENCH_BASELINE ?= baselines/local/$(BENCH_HOST_KEY).json
+BENCH_ARGS      = --mode render --frames $(BENCH_FRAMES) --warmup $(BENCH_WARMUP) --vrma "$(BENCH_VRMA)"
 
 BENCH_CROWD_COUNT  ?= 64
 BENCH_CROWD_POLICY ?= full
@@ -284,16 +282,15 @@ bench-crowd:
 	@.build/release/VRMBenchmark $(BENCH_VRM) --mode crowd --avatar-count $(BENCH_CROWD_COUNT) --vrma $(BENCH_VRMA) --spring-bone --fps 60 --frames $(BENCH_FRAMES) --warmup $(BENCH_WARMUP) --crowd-policy $(BENCH_CROWD_POLICY) --json $(BENCH_CROWD_OUT)
 
 bench-baseline:
-	@echo "📊  Recording performance baseline to $(BENCH_BASELINE) (this machine is the reference)..."
 	@swift build -c release --product VRMBenchmark
-	@mkdir -p $(dir $(BENCH_BASELINE))
-	@.build/release/VRMBenchmark $(BENCH_VRM) $(BENCH_ARGS) --label baseline-$$(hostname -s) --json $(BENCH_BASELINE)
-	@echo "✅ Baseline written. Commit $(BENCH_BASELINE) from this machine."
+	@mkdir -p "$$(dirname "$(BENCH_BASELINE)")"
+	@.build/release/VRMBenchmark "$(BENCH_VRM)" $(BENCH_ARGS) --label "baseline-$$(git rev-parse --short HEAD)" --json "$(BENCH_BASELINE)"
+	@echo "Recorded $(BENCH_BASELINE)"
 
 bench-gate:
-	@echo "🚦  Gating current build against $(BENCH_BASELINE)..."
+	@test -s "$(BENCH_BASELINE)" || { echo "Missing $(BENCH_BASELINE). Run make bench-baseline on a known-good revision on this Mac, or set BENCH_BASELINE." >&2; exit 1; }
 	@swift build -c release --product VRMBenchmark
-	@.build/release/VRMBenchmark $(BENCH_VRM) $(BENCH_ARGS) --label gate-$$(hostname -s) --baseline $(BENCH_BASELINE)
+	@.build/release/VRMBenchmark "$(BENCH_VRM)" $(BENCH_ARGS) --label "gate-$$(git rev-parse --short HEAD)" --baseline "$(BENCH_BASELINE)"
 
 # Hotspot-shaped bench: a static avatar's per-frame CPU is too small to move
 # any single phase measurably, so amplify the code under review by piling on
