@@ -109,15 +109,14 @@ public struct BenchmarkReport: Codable, Equatable, Sendable {
         }
     }
 
-    /// Whether two reports measured the same workload. Reports without crowd data
-    /// match each other; a crowd report matches only the same crowd workload, model,
-    /// animation and renderer configuration.
+    /// Whether both runs used the same inputs, sample schedule and recorded settings.
     public static func workloadsMatch(baseline: BenchmarkReport, current: BenchmarkReport) -> Bool {
-        guard baseline.crowd != nil || current.crowd != nil else { return true }
-        return baseline.crowd?.workload == current.crowd?.workload
+        baseline.input == current.input
             && baseline.config == current.config
-            && baseline.input.vrm == current.input.vrm
-            && baseline.input.vrma == current.input.vrma
+            && baseline.system == current.system
+            && baseline.crowd?.workload == current.crowd?.workload
+            && baseline.crowd?.device == current.crowd?.device
+            && baseline.crowd?.osVersion == current.crowd?.osVersion
     }
 
     public struct Input: Codable, Equatable, Sendable {
@@ -269,31 +268,58 @@ public struct BenchmarkComparison: Equatable, Sendable {
 
     public let deltas: [StatDelta]
 
-    public var passed: Bool { deltas.allSatisfy(\.passed) }
+    /// Why no meaningful comparison was possible, distinct from a timing regression.
+    public let invalidReason: String?
 
-    /// Compares the median and p95 of every phase present in BOTH reports.
-    /// Phases present in only one report are skipped.
+    public var passed: Bool { invalidReason == nil && !deltas.isEmpty && deltas.allSatisfy(\.passed) }
+
+    /// Require complete primary samples, then compare shared optional phases.
     public static func compare(
         baseline: BenchmarkReport,
         current: BenchmarkReport,
         threshold: Threshold = .default
     ) -> BenchmarkComparison {
+        func invalid(_ reason: String) -> BenchmarkComparison {
+            BenchmarkComparison(deltas: [], invalidReason: reason)
+        }
+        guard BenchmarkReport.workloadsMatch(baseline: baseline, current: current) else {
+            return invalid("Use the same mode, inputs, machine, sample counts and renderer settings.")
+        }
+        let mode = baseline.config.mode
+        let required = ["crowd", "visionos"].contains(mode) ? ["render", "cpuBudget", "gpu"] : [mode]
+        for (name, report) in [("baseline", baseline), ("current", current)] {
+            if mode == "crowd" && report.crowd == nil {
+                return invalid("Missing crowd workload in the \(name) report.")
+            }
+            for phase in required {
+                guard let stat = report.stats[phase], stat.count > 0, stat.count == report.input.frames else {
+                    return invalid("Missing or incomplete \(phase) samples in the \(name) report.")
+                }
+                guard stat.medianMs.isFinite, stat.medianMs > 0,
+                      stat.p95Ms.isFinite, stat.p95Ms >= stat.medianMs else {
+                    return invalid("Invalid \(phase) median or p95 in the \(name) report.")
+                }
+            }
+        }
         var deltas: [StatDelta] = []
         let commonPhases = Set(baseline.stats.keys).intersection(current.stats.keys).sorted()
         for phase in commonPhases {
             guard let base = baseline.stats[phase], let cur = current.stats[phase] else { continue }
-            deltas.append(makeDelta(metric: "\(phase).median",
-                                    base: base.medianMs, current: cur.medianMs,
-                                    limit: threshold.medianPercent))
-            deltas.append(makeDelta(metric: "\(phase).p95",
-                                    base: base.p95Ms, current: cur.p95Ms,
-                                    limit: threshold.p95Percent))
+            // Inactive optional phases have no meaningful percentage change.
+            if base.medianMs > 0 {
+                deltas.append(makeDelta(metric: "\(phase).median", base: base.medianMs,
+                                        current: cur.medianMs, limit: threshold.medianPercent))
+            }
+            if base.p95Ms > 0 {
+                deltas.append(makeDelta(metric: "\(phase).p95", base: base.p95Ms,
+                                        current: cur.p95Ms, limit: threshold.p95Percent))
+            }
         }
-        return BenchmarkComparison(deltas: deltas)
+        return BenchmarkComparison(deltas: deltas, invalidReason: nil)
     }
 
     private static func makeDelta(metric: String, base: Double, current: Double, limit: Double) -> StatDelta {
-        let delta = base > 0 ? ((current - base) / base) * 100.0 : 0.0
+        let delta = ((current - base) / base) * 100.0
         return StatDelta(metricName: metric, baselineMs: base, currentMs: current,
                          deltaPercent: delta, limitPercent: limit, passed: delta <= limit)
     }
@@ -301,6 +327,7 @@ public struct BenchmarkComparison: Equatable, Sendable {
     /// Renders the comparison as a fixed-width table for human consumption.
     /// Each row is `metric  baseline  current  delta  gate`.
     public func renderTable() -> String {
+        if let invalidReason { return "Invalid comparison. \(invalidReason)" }
         func pad(_ s: String, to width: Int, align: PadAlign = .left) -> String {
             if s.count >= width { return s }
             let padding = String(repeating: " ", count: width - s.count)

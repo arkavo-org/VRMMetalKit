@@ -140,21 +140,8 @@ func runVisionOSBenchmark(
     let inflightCount = VRMConstants.Rendering.maxBufferedFrames
     var inflight: [MTLCommandBuffer?] = Array(repeating: nil, count: inflightCount)
     var inflightSlot = 0
-    final class GPUTimeBox: @unchecked Sendable {
-        private let lock = NSLock()
-        private var times: [Double] = []
-        func append(_ t: Double) {
-            lock.lock(); times.append(t); lock.unlock()
-        }
-        func snapshot() -> [Double] {
-            lock.lock(); defer { lock.unlock() }
-            return times
-        }
-        func reset() {
-            lock.lock(); times.removeAll(keepingCapacity: true); lock.unlock()
-        }
-    }
-    let gpuBox = GPUTimeBox()
+    var gpuTimes: [Double] = []
+    gpuTimes.reserveCapacity(opts.frames)
 
     struct Sample {
         var animationMs: Double
@@ -171,19 +158,18 @@ func runVisionOSBenchmark(
         let slot = inflightSlot
         inflightSlot = (inflightSlot + 1) % inflightCount
         var stallMs = 0.0
-        if let previous = inflight[slot], previous.status != .completed {
-            let stallStart = CACurrentMediaTime()
-            previous.waitUntilCompleted()
-            stallMs = (CACurrentMediaTime() - stallStart) * 1000.0
+        if let previous = inflight[slot] {
+            if previous.status != .completed {
+                let stallStart = CACurrentMediaTime()
+                previous.waitUntilCompleted()
+                stallMs = (CACurrentMediaTime() - stallStart) * 1000.0
+            }
+            gpuTimes.append(measuredGPUTime(previous))
         }
 
         guard let cb = commandQueue.makeCommandBuffer() else {
-            return Sample(animationMs: animationMs, encodeMs: 0, stallMs: stallMs,
-                          cpuMs: animationMs + stallMs)
-        }
-        cb.addCompletedHandler { buffer in
-            let gpu = (buffer.gpuEndTime - buffer.gpuStartTime) * 1000.0
-            gpuBox.append(gpu)
+            print("ERROR: could not allocate the stereo command buffer.")
+            exit(1)
         }
 
         let encodeStart = CACurrentMediaTime()
@@ -223,11 +209,12 @@ func runVisionOSBenchmark(
     for _ in 0..<opts.warmup {
         _ = encodeFrame()
     }
-    for slot in inflight {
-        slot?.waitUntilCompleted()
+    for case let buffer? in inflight {
+        buffer.waitUntilCompleted()
+        _ = measuredGPUTime(buffer)
     }
     inflight = Array(repeating: nil, count: inflightCount)
-    gpuBox.reset()
+    gpuTimes.removeAll(keepingCapacity: true)
     renderer.resetPerformanceMetrics()
 
     var samples: [Sample] = []
@@ -236,18 +223,17 @@ func runVisionOSBenchmark(
     for _ in 0..<opts.frames {
         samples.append(encodeFrame())
     }
-    for slot in inflight {
-        slot?.waitUntilCompleted()
+    for case let buffer? in inflight {
+        buffer.waitUntilCompleted()
+        gpuTimes.append(measuredGPUTime(buffer))
     }
     let wallMs = (CACurrentMediaTime() - benchStart) * 1000.0
-
-    let gpuCopy = gpuBox.snapshot()
 
     let cpuStats = FrameStats.compute(samples.map(\.cpuMs))
     let encodeStats = FrameStats.compute(samples.map(\.encodeMs))
     let stallStats = FrameStats.compute(samples.map(\.stallMs))
     let animStats = FrameStats.compute(samples.map(\.animationMs))
-    let gpuStats = FrameStats.compute(gpuCopy)
+    let gpuStats = FrameStats.compute(gpuTimes)
     let budget = VisionOSStereoLayout.frameBudgetMs
     let cpuPct = cpuStats.medianMs / budget * 100.0
     let missCount = samples.filter { $0.cpuMs > budget }.count
@@ -278,7 +264,7 @@ func runVisionOSBenchmark(
     printCompactStats(label: "animation", samples: samples.map(\.animationMs))
     printCompactStats(label: "encode", samples: samples.map(\.encodeMs))
     printCompactStats(label: "inflight stall", samples: samples.map(\.stallMs))
-    printCompactStats(label: "gpu", samples: gpuCopy)
+    printCompactStats(label: "gpu", samples: gpuTimes)
 
     if let m = renderer.getPerformanceMetrics() {
         print("""

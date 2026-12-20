@@ -24,9 +24,9 @@ final class BenchmarkReportTests: XCTestCase {
 
     // MARK: - Fixtures
 
-    private func makeStats(median: Double, p95: Double) -> BenchmarkReport.FrameStatsSnapshot {
+    private func makeStats(median: Double, p95: Double, count: Int = 500) -> BenchmarkReport.FrameStatsSnapshot {
         BenchmarkReport.FrameStatsSnapshot(
-            count: 500,
+            count: count,
             minMs: median * 0.5,
             medianMs: median,
             meanMs: median * 1.05,
@@ -162,10 +162,7 @@ final class BenchmarkReportTests: XCTestCase {
         let currentExtra = BenchmarkReport(
             timestamp: Date(),
             label: "current",
-            input: .init(vrm: nil, vrma: nil, frames: 100, warmup: 10),
-            config: .init(mode: "render", width: 1024, height: 1024, sampleCount: 1,
-                          loading: "default", springBoneQuality: nil, lighting: nil),
-            system: .init(os: "macOS", host: "x"),
+            input: base.input, config: base.config, system: base.system,
             stats: ["render": makeStats(median: 1.5, p95: 3.0)]) // no "encode"
         let comparison = BenchmarkComparison.compare(baseline: base, current: currentExtra)
         // Only the shared "render" phase compared → 2 deltas, not 4.
@@ -173,21 +170,41 @@ final class BenchmarkReportTests: XCTestCase {
         XCTAssertTrue(comparison.passed)
     }
 
-    func testZeroBaselineDoesNotDivideByZero() {
-        // A baseline median of 0 ms (degenerate) should not crash the comparator.
-        let base = BenchmarkReport(
-            timestamp: Date(),
-            label: "base",
-            input: .init(vrm: nil, vrma: nil, frames: 100, warmup: 10),
-            config: .init(mode: "render", width: 1024, height: 1024, sampleCount: 1,
-                          loading: "default", springBoneQuality: nil, lighting: nil),
-            system: .init(os: "macOS", host: "x"),
-            stats: ["render": makeStats(median: 0.0, p95: 0.0)])
-        let current = makeReport(label: "current", render: (0.0, 0.0), encode: (1.0, 2.0))
-        let comparison = BenchmarkComparison.compare(baseline: base, current: current)
-        XCTAssertTrue(comparison.passed) // 0 delta when baseline is 0
-        for delta in comparison.deltas {
-            XCTAssertEqual(delta.deltaPercent, 0.0)
+    func testRejectsInvalidPrimaryTimingsOnEitherSide() {
+        let valid = makeReport(label: "valid", render: (1, 2), encode: (0, 0))
+        XCTAssertTrue(BenchmarkComparison.compare(baseline: valid, current: valid).passed)
+        for pair: (Double, Double) in [(0, 0), (0, 1), (1, 0), (-1, 1), (.nan, 1), (1, .infinity)] {
+            let invalid = makeReport(label: "invalid", render: pair, encode: (0, 0))
+            XCTAssertFalse(BenchmarkComparison.compare(baseline: valid, current: invalid).passed)
+            XCTAssertFalse(BenchmarkComparison.compare(baseline: invalid, current: valid).passed)
+            XCTAssertFalse(BenchmarkComparison.compare(baseline: invalid, current: invalid).passed)
+        }
+    }
+
+    func testRejectsMissingOrIncompletePrimarySamplesEvenWithSharedOptionalStats() {
+        let base = makeReport(label: "base", render: (1, 2), encode: (1, 2))
+        for stats: [String: BenchmarkReport.FrameStatsSnapshot] in [
+            [:], ["load": makeStats(median: 1, p95: 2)], ["encode": makeStats(median: 1, p95: 2)],
+            ["render": makeStats(median: 1, p95: 2, count: 0)],
+            ["render": makeStats(median: 1, p95: 2, count: 499)]
+        ] {
+            let report = BenchmarkReport(timestamp: Date(), label: "missing", input: base.input,
+                                         config: base.config, system: base.system, stats: stats)
+            XCTAssertFalse(BenchmarkComparison.compare(baseline: base, current: report).passed)
+            XCTAssertFalse(BenchmarkComparison.compare(baseline: report, current: base).passed)
+        }
+    }
+
+    func testNonCrowdWorkloadMismatchFailsEvenWhenTimingsMatch() {
+        let base = makeReport(label: "base", render: (1, 2), encode: (1, 2))
+        let load = BenchmarkReport.Config(mode: "load", width: 1024, height: 1024, sampleCount: 1,
+                                          loading: "default", springBoneQuality: "ultra", lighting: "standard")
+        let other = BenchmarkReport.Input(vrm: "other.vrm", vrma: nil, frames: 500, warmup: 30)
+        for (input, config) in [(other, base.config), (base.input, load)] {
+            let report = BenchmarkReport(timestamp: Date(), label: "mismatch", input: input,
+                                         config: config, system: base.system, stats: base.stats)
+            XCTAssertFalse(BenchmarkReport.workloadsMatch(baseline: base, current: report))
+            XCTAssertFalse(BenchmarkComparison.compare(baseline: base, current: report).passed)
         }
     }
 
