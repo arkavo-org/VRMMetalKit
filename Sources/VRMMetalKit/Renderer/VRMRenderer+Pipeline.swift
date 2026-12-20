@@ -36,11 +36,11 @@ extension VRMRenderer {
     /// expected, because the cache returned a `.bgra8Unorm` pipeline for a
     /// `.rgba8Unorm_srgb` render target).
     static func pipelineKey(_ name: String, config: RendererConfig) -> String {
-        // enableMaterialization and the surface extensions change the
-        // compiled fragment (function constants 14 and 15) — without them in
-        // the key, a flag-on pipeline compiled by one renderer would be served
-        // from the shared cache to a flag-off renderer and vice versa.
-        return "\(name)|fmt=\(config.colorPixelFormat.rawValue)|samples=\(config.sampleCount)|mat=\(config.enableMaterialization ? 1 : 0)|ext=\(config.surfaceExtensionsEnabled ? 1 : 0)"
+        // enableMaterialization, surface extensions, and advanced hair change the
+        // compiled fragment (function constants 14, 15, 18, 19) — include them in
+        // the shared cache key so variants never collide across renderers.
+        let hairFlag = (config.advancedHairShadersEnabled ? 1 : 0) | (config.resolvedHairProfile.enableHairShadow ? 2 : 0)
+        return "\(name)|fmt=\(config.colorPixelFormat.rawValue)|samples=\(config.sampleCount)|mat=\(config.enableMaterialization ? 1 : 0)|ext=\(config.surfaceExtensionsEnabled ? 1 : 0)|hair=\(hairFlag)"
     }
 
     func pipelineKey(_ name: String) -> String {
@@ -51,6 +51,8 @@ extension VRMRenderer {
         var key = MToonFunctionConstantKey.fallback
         key.enableMaterialization = config.enableMaterialization
         key.enableSurfaceExtensions = config.surfaceExtensionsEnabled
+        key.enableAdvancedHair = config.advancedHairShadersEnabled
+        key.enableHairShadowReceive = config.resolvedHairProfile.enableHairShadow
         return key
     }
 
@@ -261,7 +263,7 @@ extension VRMRenderer {
                 blend.colorAttachments[0].alphaBlendOperation = .add
                 specs.append(WarmupRenderSpec(key: pipelineKey("\(prefix)_blend", config: config), descriptor: blend))
 
-                if config.sampleCount > 1 && config.alphaToCoverageForMASK {
+                if config.sampleCount > 1 && config.effectiveAlphaToCoverageForMASK {
                     let a2c = base.copy() as! MTLRenderPipelineDescriptor
                     a2c.label = "\(prefix)_mask_a2c"
                     a2c.isAlphaToCoverageEnabled = true
@@ -694,7 +696,7 @@ extension VRMRenderer {
 
             // Build MASK alpha-to-coverage eagerly only when MSAA + A2C are active;
             // otherwise it builds lazily on first demand.
-            if config.sampleCount > 1 && config.alphaToCoverageForMASK {
+            if config.sampleCount > 1 && config.effectiveAlphaToCoverageForMASK {
                 let maskA2CDescriptor = basePipelineDescriptor.copy() as! MTLRenderPipelineDescriptor
                 maskA2CDescriptor.label = "mtoon_mask_a2c"
                 maskA2CDescriptor.isAlphaToCoverageEnabled = true
@@ -897,7 +899,7 @@ extension VRMRenderer {
             vrmLog("[SKINNED PSO] Created skinned blend pipeline successfully")
             
             // Build skinned MASK alpha-to-coverage eagerly only when MSAA + A2C are active.
-            if config.sampleCount > 1 && config.alphaToCoverageForMASK {
+            if config.sampleCount > 1 && config.effectiveAlphaToCoverageForMASK {
                 let skinnedMaskA2CDescriptor = basePipelineDescriptor.copy() as! MTLRenderPipelineDescriptor
                 skinnedMaskA2CDescriptor.label = "mtoon_skinned_mask_a2c"
                 skinnedMaskA2CDescriptor.isAlphaToCoverageEnabled = true

@@ -138,6 +138,8 @@ public final class VRMCosmeticAsset: @unchecked Sendable {
     }
     /// Optional face landmarks parsed from `ARKAVO_vrm_cosmetics` or `extras.vrmFaceLandmarks`.
     public let faceLandmarks: VRMFaceLandmarks?
+    /// Optional skull/cranium fit metadata parsed from `ARKAVO_vrm_cosmetics.hairFit` or `extras.vrmHairFit`.
+    public let hairFit: VRMHairFitMetadata?
     /// Approximate buffer footprint in bytes used for cumulative `VRMLoaderLimits` checks.
     public let estimatedBufferBytes: Int
 
@@ -165,6 +167,7 @@ public final class VRMCosmeticAsset: @unchecked Sendable {
         humanoid: VRMHumanoid?,
         springBone: VRMSpringBone?,
         faceLandmarks: VRMFaceLandmarks?,
+        hairFit: VRMHairFitMetadata? = nil,
         pbrFallbackMaterialIndices: Set<Int>,
         estimatedBufferBytes: Int
     ) {
@@ -179,6 +182,7 @@ public final class VRMCosmeticAsset: @unchecked Sendable {
         self.humanoid = humanoid
         self.springBone = springBone
         self.faceLandmarks = faceLandmarks
+        self.hairFit = hairFit
         self.pbrFallbackMaterialIndices = pbrFallbackMaterialIndices
         self.estimatedBufferBytes = estimatedBufferBytes
         self.isSkinned = !skins.isEmpty || meshes.contains { mesh in
@@ -348,6 +352,7 @@ public final class VRMCosmeticAsset: @unchecked Sendable {
             humanoid: extData.humanoid,
             springBone: extData.springBone,
             faceLandmarks: VRMFaceLandmarks.parse(from: document),
+            hairFit: VRMHairFitMetadata.parse(from: document),
             pbrFallbackMaterialIndices: pbrFallbackIndices,
             estimatedBufferBytes: bufferBytes
         )

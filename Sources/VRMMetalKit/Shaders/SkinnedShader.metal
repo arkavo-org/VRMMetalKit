@@ -237,6 +237,36 @@ vertex float4 skinned_mtoon_depth_vertex(DepthVertexInSkinned in [[stage_in]],
     return clip;
 }
 
+vertex HairShadowVertexOut skinned_hair_shadow_vertex(VertexIn in [[stage_in]],
+                               constant HairShadowPassUniforms& shadowUniforms [[buffer(1)]],
+                               device const float4x4* jointMatrices [[buffer(25)]],
+                               device const float3* morphedPositions [[buffer(20)]],
+                               constant uint& hasMorphed [[buffer(22)]],
+                               device const uint8_t* firstPersonHiddenFlags [[buffer(26)]],
+                               uint vertexID [[vertex_id]]) {
+    HairShadowVertexOut out;
+    float4 skinnedPosition;
+    if (hasMorphed == 2u) {
+        PreSkinnedVertex pv = ((device const PreSkinnedVertex*)morphedPositions)[vertexID];
+        skinnedPosition = float4(float3(pv.position), 1.0);
+    } else {
+        float3 basePosition = (hasMorphed > 0u) ? float3(morphedPositions[vertexID]) : in.position;
+        float3 skinnedNormal;
+        vrm_skin(basePosition, float3(0.0, 0.0, 1.0), uint4(in.joints), in.weights,
+                 jointMatrices, shadowUniforms.useDualQuaternionSkinning != 0u,
+                 skinnedPosition, skinnedNormal);
+    }
+    float4 worldPos = shadowUniforms.modelMatrix * skinnedPosition;
+    float4 clip = shadowUniforms.shadowViewProjection * worldPos;
+    uint8_t hideMask = (shadowUniforms.cameraMode == 1u) ? 0x03u : 0x02u;
+    if ((firstPersonHiddenFlags[vertexID] & hideMask) != 0u) {
+        clip = float4(0.0, 0.0, -2.0, 0.0);
+    }
+    out.position = clip;
+    out.texCoord = in.texCoord;
+    return out;
+}
+
 vertex VertexOut skinned_mtoon_vertex(VertexIn in [[stage_in]],
                                constant Uniforms& uniforms [[buffer(1)]],
                                constant MToonMaterial& material [[buffer(8)]],

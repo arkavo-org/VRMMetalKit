@@ -227,6 +227,35 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
     ///   compiled into this renderer's MToon pipelines; otherwise runtime edits have no visual effect.
     public var hairHighlight: HairHighlightConfig
 
+    /// Unified hair quality tier scaling shading, shadows, GPU strands, and SpringBone physics.
+    /// Changing this property updates ``hairProfile``, shadows, strand density, hair SpringBone caps,
+    /// and physics decimation immediately.
+    ///
+    /// - Note: Advanced hair shaders and hardware MASK alpha-to-coverage require configuring
+    ///   ``RendererConfig/hairQuality`` (or calling ``RendererConfig/applyHairQuality(_:)``)
+    ///   before initializing the renderer so the corresponding Metal pipelines are compiled.
+    public var hairQuality: VRMHairQuality {
+        didSet {
+            if hairQuality != oldValue {
+                hairProfile = hairQuality.profile
+            }
+        }
+    }
+
+    /// Detailed active hair quality profile (seeded from ``RendererConfig/resolvedHairProfile``).
+    public var hairProfile: VRMHairQualityProfile {
+        didSet {
+            if hairProfile != oldValue {
+                applyHairProfileRuntimeSettings()
+            }
+        }
+    }
+
+    /// True when the active GPU supports Metal 4 object + mesh shaders for Ultra GPU strand hair.
+    public var supportsMeshShaderHairStrands: Bool {
+        ensureHairStrandSystemIfNeeded()?.isMeshShaderSupported ?? false
+    }
+
     /// Runtime opacity of the ground contact shadow, clamped to `0...1` when drawn
     /// (seeded from ``RendererConfig/contactShadowOpacity``). Takes effect when
     /// ``RendererConfig/enableContactShadows`` is `true`.
@@ -634,6 +663,11 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
     /// Per-material hair-band opt-in for the current model and config.
     private var hairHighlightMaterials: Set<ObjectIdentifier> = []
     private var hairHighlightMaterialsKey: (model: ObjectIdentifier, topologyRevision: UInt64, config: HairHighlightConfig)?
+    private var advancedHairMaterials: Set<ObjectIdentifier> = []
+    private var hairShadowReceiverMaterials: Set<ObjectIdentifier> = []
+    private var hairProfileMaterialsKey: (model: ObjectIdentifier, topologyRevision: UInt64, profile: VRMHairQualityProfile)?
+    private var hairShadowPass: VRMHairShadowPass?
+    private var hairStrandSystem: VRMHairStrandSystem?
 
     // Revision-driven model synchronization state
     private var syncedModelID: ObjectIdentifier?
@@ -1410,6 +1444,10 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
         cachedRenderItems = nil
         contactShadowMeshCache = nil
         hairHighlightMaterialsKey = nil
+        hairProfileMaterialsKey = nil
+        if hairQuality != .off || hairProfile != .off {
+            applyHairProfileRuntimeSettings(invalidateCache: false)
+        }
     }
 
     /// Refreshes expression controller base material colors for all materials on the loaded model.
@@ -1649,6 +1687,8 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
         self.testIdentityPalette = config.testIdentityPalette
         self.depthBiasScale = config.depthBiasScale
         self.hairHighlight = config.hairHighlight
+        self.hairQuality = config.hairQuality
+        self.hairProfile = config.resolvedHairProfile
         self.contactShadowOpacity = config.contactShadowOpacity
         self.contactShadowScale = config.contactShadowScale
         self.ssaoStrength = config.ssaoStrength
@@ -1733,6 +1773,114 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
         setup3PointLighting()
         setupCachedStates()
         setupTripleBuffering()
+        applyHairProfileRuntimeSettings(invalidateCache: false)
+    }
+
+    private func applyHairProfileRuntimeSettings(invalidateCache: Bool = true) {
+        let profile = hairProfile
+        if hairQuality != .off || profile != .off {
+            let effectiveDivisor = profile.physicsEnabled ? max(1, profile.physicsUpdateDivisor) : 1
+            let effectiveHairCap: Int? = profile.physicsEnabled ? profile.maxActiveHairSpringChains : 0
+            springBoneComputeSystem?.updateDivisor = effectiveDivisor
+            model?.setMaxActiveHairSpringChains(effectiveHairCap)
+        } else if invalidateCache {
+            springBoneComputeSystem?.updateDivisor = 1
+            model?.setMaxActiveHairSpringChains(nil)
+        }
+        if invalidateCache {
+            materialSlotEpoch &+= 1
+            hairProfileMaterialsKey = nil
+        }
+    }
+
+    private func applyHairProfileRuntimeSettingsLocked(model: VRMModel, invalidateCache: Bool = true) {
+        let profile = hairProfile
+        if hairQuality != .off || profile != .off {
+            let effectiveDivisor = profile.physicsEnabled ? max(1, profile.physicsUpdateDivisor) : 1
+            let effectiveHairCap: Int? = profile.physicsEnabled ? profile.maxActiveHairSpringChains : 0
+            springBoneComputeSystem?.updateDivisor = effectiveDivisor
+            model.setMaxActiveHairSpringChainsLocked(effectiveHairCap)
+        } else if invalidateCache {
+            springBoneComputeSystem?.updateDivisor = 1
+            model.setMaxActiveHairSpringChainsLocked(nil)
+        }
+        if invalidateCache {
+            materialSlotEpoch &+= 1
+            hairProfileMaterialsKey = nil
+        }
+    }
+
+    private func ensureHairShadowPassIfNeeded() -> VRMHairShadowPass? {
+        if let existing = hairShadowPass { return existing }
+        let library = try? VRMPipelineCache.shared.getLibrary(device: device)
+        let pass = VRMHairShadowPass(device: device, library: library)
+        hairShadowPass = pass
+        return pass
+    }
+
+    private func ensureHairStrandSystemIfNeeded() -> VRMHairStrandSystem? {
+        if let existing = hairStrandSystem { return existing }
+        let library = try? VRMPipelineCache.shared.getLibrary(device: device)
+        let system = VRMHairStrandSystem(
+            device: device,
+            library: library,
+            colorPixelFormat: config.colorPixelFormat,
+            sampleCount: config.sampleCount,
+            useAlphaToCoverage: config.alphaToCoverageForMASK || hairProfile.enableAlphaToCoverage
+        )
+        hairStrandSystem = system
+        return system
+    }
+
+    /// Encodes the head-local hair shadow pass into `commandBuffer` before a shared render pass.
+    /// Called automatically on single-renderer `draw` / `drawOffscreen` paths; multi-avatar
+    /// hosts using shared encoders can invoke this right after compute preparation.
+    public func encodeHairShadowPass(commandBuffer: MTLCommandBuffer) {
+        guard let model else {
+            hairShadowPass?.resetFrame()
+            return
+        }
+        model.withLock {
+            encodeHairShadowPassLocked(commandBuffer: commandBuffer, model: model)
+        }
+    }
+
+    private func encodeHairShadowPassLocked(commandBuffer: MTLCommandBuffer, model: VRMModel) {
+        guard hairProfile.enableHairShadow else {
+            hairShadowPass?.resetFrame()
+            return
+        }
+        guard let pass = ensureHairShadowPassIfNeeded() else { return }
+        if emptyFloat3Buffer == nil {
+            emptyFloat3Buffer = device.makeBuffer(length: MemoryLayout<SIMD3<Float>>.stride, options: .storageModeShared)
+        }
+        let strandSys = hairProfile.enableMeshShaderStrands ? ensureHairStrandSystemIfNeeded() : nil
+        pass.encodeLocked(
+            commandBuffer: commandBuffer,
+            model: model,
+            profile: hairProfile,
+            keyLightDirection: storedLightDirections.0,
+            useDQS: config.dualQuaternionSkinning,
+            cameraMode: cameraMode == .firstPerson ? 1 : 0,
+            skinningSystem: skinningSystem,
+            morphedBuffers: compositorMorphedBuffers,
+            preSkinnedBuffers: compositorPreSkinnedBuffers,
+            dummyMorphedBuffer: emptyFloat3Buffer,
+            dummyHiddenFlagsBuffer: nil,
+            defaultFallbackTexture: makeOutlineWidthFallbackTexture(),
+            strandSystem: strandSys,
+            renderStrandShadows: strandSys.map { sys in
+                let slot = currentUniformBufferIndex
+                return { shadowEncoder, shadowVP in
+                    sys.encodeShadowsLocked(
+                        encoder: shadowEncoder,
+                        model: model,
+                        shadowViewProjection: shadowVP,
+                        frameSlot: slot
+                    )
+                }
+            }
+        )
     }
 
     /// Loads a VRM model into the renderer and initializes all subsystems,
@@ -1786,6 +1934,10 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
         cachedRenderItems = nil
         contactShadowMeshCache = nil
         hairHighlightMaterialsKey = nil
+        hairProfileMaterialsKey = nil
+        if hairQuality != .off || hairProfile != .off {
+            applyHairProfileRuntimeSettings(invalidateCache: false)
+        }
         morphedBuffers.removeAll(keepingCapacity: true)
         compositorMorphedBuffers.removeAll(keepingCapacity: true)
         activePreSkinnedBuffers.removeAll(keepingCapacity: true)
@@ -2405,6 +2557,14 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
         sharedComputeEncoder?.endEncoding()
         testHookBetweenCompositePhases?(ordered)
 
+        for r in ordered {
+            if let model = r.model, r.hairProfile.enableHairShadow {
+                r.encodeHairShadowPassLocked(commandBuffer: commandBuffer, model: model)
+            } else {
+                r.hairShadowPass?.resetFrame()
+            }
+        }
+
         guard let sharedRenderEncoder = commandBuffer.makeRenderCommandEncoder(descriptor: renderPassDescriptor) else {
             // The compute pass is already encoded and will run when the caller
             // commits, so release each held in-flight slot only after the GPU is done.
@@ -2686,6 +2846,10 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
                 cachedRenderItems = nil
                 contactShadowMeshCache = nil
                 hairHighlightMaterialsKey = nil
+                hairProfileMaterialsKey = nil
+                if hairQuality != .off || hairProfile != .off {
+                    applyHairProfileRuntimeSettingsLocked(model: model, invalidateCache: false)
+                }
                 morphedBuffers.removeAll(keepingCapacity: true)
                 compositorMorphedBuffers.removeAll(keepingCapacity: true)
                 activePreSkinnedBuffers.removeAll(keepingCapacity: true)
@@ -2705,6 +2869,10 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
                     cachedRenderItems = nil
                     contactShadowMeshCache = nil
                     hairHighlightMaterialsKey = nil
+                    hairProfileMaterialsKey = nil
+                    if hairQuality != .off || hairProfile != .off {
+                        applyHairProfileRuntimeSettingsLocked(model: model, invalidateCache: false)
+                    }
                     morphedBuffers.removeAll(keepingCapacity: true)
                     compositorMorphedBuffers.removeAll(keepingCapacity: true)
                     activePreSkinnedBuffers.removeAll(keepingCapacity: true)
@@ -2985,6 +3153,48 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
             } else {
                 activePreSkinnedBuffers.removeAll(keepingCapacity: true)
             }
+
+            if hairProfile.enableMeshShaderStrands && !model.hairStrandInstances.isEmpty {
+                var strandUniforms = uniforms
+                strandUniforms.lightDirection = storedLightDirections.0
+                strandUniforms.light1Direction = storedLightDirections.1
+                strandUniforms.light2Direction = storedLightDirections.2
+                switch lightNormalizationMode {
+                case .automatic, .disabled: strandUniforms.lightNormalizationFactor = 1.0
+                case .manual(let factor): strandUniforms.lightNormalizationFactor = max(0.0, factor)
+                case .radiometric: strandUniforms.lightNormalizationFactor = .pi
+                }
+                switch viewport {
+                case .explicit(let size):
+                    strandUniforms.viewportSize = SIMD2<Float>(Float(size.width), Float(size.height))
+                case .view(let view):
+                    let size = MainActor.assumeIsolated { view.drawableSize }
+                    strandUniforms.viewportSize = SIMD2<Float>(Float(size.width), Float(size.height))
+                }
+                let shadowVP = hairProfile.enableHairShadow
+                    ? VRMHairShadowPass.computeHeadShadowViewProjectionLocked(model: model, keyLightDirection: storedLightDirections.0)
+                    : matrix_identity_float4x4
+                let shadowTexel: Float = hairProfile.enableHairShadow
+                    ? (1.0 / Float(max(128, min(hairProfile.hairShadowResolution, 1024))))
+                    : 0.0
+                if let strandSys = ensureHairStrandSystemIfNeeded() {
+                    withActiveComputeEncoder { sharedComputeEncoder in
+                        strandSys.encodeSkinningLocked(
+                            model: model,
+                            profile: hairProfile,
+                            rendererUniforms: strandUniforms,
+                            viewMatrix: viewMatrix,
+                            projectionMatrix: projectionMatrix,
+                            shadowViewProjection: shadowVP,
+                            shadowTexelSize: shadowTexel,
+                            frameSlot: currentUniformBufferIndex,
+                            commandBuffer: commandBuffer,
+                            sharedEncoder: &sharedComputeEncoder
+                        )
+                    }
+                }
+            }
+
             if !encodeIntoExternalCompute {
                 localComputeEncoder?.endEncoding()
             }
@@ -2993,6 +3203,19 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
             compositorPreSkinnedBuffers = computedPreSkinned
             morphedBuffers = computedMorphs
             preSkinnedBuffers = computedPreSkinned
+
+            if hairProfile.enableHairShadow {
+                switch mode {
+                case .full:
+                    encodeHairShadowPassLocked(commandBuffer: commandBuffer, model: model)
+                case .computeOnly:
+                    hairShadowPass?.resetFrame()
+                case .renderIntoShared:
+                    break
+                }
+            } else {
+                hairShadowPass?.resetFrame()
+            }
         } else {
             armPose = applyArmContacts(to: model)
             if !armPose.isEmpty { model.updateAttachmentWorldTransformsLocked() }
@@ -3566,8 +3789,17 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
         var lastHasMorphedFlag: UInt32? = nil
 
         refreshHairHighlightMaterials(model: model)
+        refreshHairProfileMaterials(model: model)
+        var encodedUltraHairStrands = false
+        let shouldDrawUltraHairStrands = hairProfile.enableMeshShaderStrands
+            && hairProfile.strandDensityScale > 0
+            && !model.hairStrandInstances.isEmpty
         for index in 0..<itemsToRender.count {
             let item = itemsToRender[index]
+            if shouldDrawUltraHairStrands && !encodedUltraHairStrands && item.renderOrder >= 3 {
+                encodeUltraHairStrandsIntoMainPass(encoder: encoder, model: model)
+                encodedUltraHairStrands = true
+            }
             if item.attachment?.isHidden == true || item.primitive.isHidden || item.node.isEffectivelyHidden {
                 continue
             }
@@ -4313,6 +4545,16 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
                 }
             }
 
+            let drawMaterialID = drawMaterial.map(ObjectIdentifier.init)
+            let itemHasLiveHairStyle = (item.attachment?.hairStyle?.gradientEnabled == true)
+                || (item.attachment == nil && model.hostHairStyle?.gradientEnabled == true
+                    && drawMaterialID.map { advancedHairMaterials.contains($0) } == true)
+            let isAdvancedHairDraw = (drawMaterialID.map { advancedHairMaterials.contains($0) } ?? false)
+                || itemHasLiveHairStyle
+            let hairShadowIsActive = hairShadowPass?.lastShadowActive == true
+            let isHairShadowReceiver = hairShadowIsActive
+                && (isAdvancedHairDraw || (drawMaterialID.map { hairShadowReceiverMaterials.contains($0) } ?? false))
+
             let resolveFreshMaterial = simulate || compositePopulateMaterialSlots
                 || item.frameMaterialEpoch != materialSlotEpoch
             if !resolveFreshMaterial, let cachedPSO = item.frameResolvedPSO {
@@ -4327,7 +4569,9 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
                 materialAlphaMode: materialAlphaMode,
                 mtoonUniforms: mtoonUniforms,
                 lightCount: frameLightCount,
-                usesDebugFragment: usesDebugFrag
+                usesDebugFragment: usesDebugFrag,
+                enableAdvancedHair: isAdvancedHairDraw,
+                enableHairShadowReceive: isHairShadowReceiver
             ) {
                 item.frameResolvedPSO = specializedPipeline
                 encoderStateCache.setRenderPipelineState(encoder, specializedPipeline)
@@ -4343,6 +4587,28 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
                         performanceTracker?.recordStateChange(type: .pipeline)
                         lastPipelineState = pipeline
                     }
+                }
+            }
+
+            if isAdvancedHairDraw || isHairShadowReceiver || config.advancedHairShadersEnabled {
+                let effectiveStyle = item.attachment?.hairStyle
+                    ?? (item.attachment == nil ? model.hostHairStyle : nil)
+                var hairExt = HairExtensionUniforms(
+                    profile: hairProfile,
+                    style: effectiveStyle,
+                    isHairMaterial: isAdvancedHairDraw,
+                    shadowViewProjection: hairShadowPass?.lastShadowViewProjection ?? matrix_identity_float4x4,
+                    shadowTexelSize: isHairShadowReceiver ? (hairShadowPass?.activeShadowTexelSize ?? 0) : 0
+                )
+                encoder.setFragmentBytes(
+                    &hairExt,
+                    length: MemoryLayout<HairExtensionUniforms>.stride,
+                    index: ResourceIndices.hairExtensionUniforms
+                )
+            }
+            if isHairShadowReceiver || config.resolvedHairProfile.enableHairShadow {
+                if let shadowTex = ensureHairShadowPassIfNeeded()?.effectiveShadowTexture {
+                    encoderStateCache.setFragmentTexture(encoder, shadowTex, index: ResourceIndices.hairShadowMapTexture)
                 }
             }
 
@@ -4766,6 +5032,11 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
                 totalTriangles += primitive.vertexCount / 3
                 performanceTracker?.recordDrawCall(triangles: primitive.vertexCount / 3, vertices: primitive.vertexCount)
             }
+        }
+
+        if shouldDrawUltraHairStrands && !encodedUltraHairStrands {
+            encodeUltraHairStrandsIntoMainPass(encoder: encoder, model: model)
+            encodedUltraHairStrands = true
         }
 
         if !compositorDeferCompletion {
@@ -5351,7 +5622,67 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
         uniforms.hairHighlightStrength = hairOn ? hair.resolvedStrength : 0
         uniforms.hairHighlightSharpness = hair.resolvedSharpness
         let crease = ssaoStrength.isFinite ? max(0, min(ssaoStrength, 2)) : 0
-        uniforms.ssaoStrength = config.enableSSAO ? crease : 0
+        var resolvedCrease = config.enableSSAO ? crease : 0
+        if advancedHairMaterials.contains(ObjectIdentifier(material)), hairProfile.creaseAOStrength > 0 {
+            resolvedCrease = max(resolvedCrease, min(hairProfile.creaseAOStrength, 2))
+        }
+        uniforms.ssaoStrength = resolvedCrease
+    }
+
+    private func encodeUltraHairStrandsIntoMainPass(
+        encoder: MTLRenderCommandEncoder,
+        model: VRMModel
+    ) {
+        guard let strandSys = ensureHairStrandSystemIfNeeded(),
+              let shadowTex = ensureHairShadowPassIfNeeded()?.effectiveShadowTexture else { return }
+        strandSys.encodeMainPassLocked(
+            encoder: encoder,
+            model: model,
+            profile: hairProfile,
+            viewMatrix: viewMatrix,
+            projectionMatrix: projectionMatrix,
+            shadowTexture: shadowTex,
+            shadowViewProjection: hairShadowPass?.lastShadowViewProjection ?? matrix_identity_float4x4,
+            shadowTexelSize: hairShadowPass?.activeShadowTexelSize ?? 0,
+            frameSlot: currentUniformBufferIndex
+        )
+        // Clear fragment texture slot 0 so subsequent textureless MToon draws (e.g. MASK A2C
+        // fallback pipelines where baseColorTexture stays live) never inherit the depth shadow map.
+        encoder.setFragmentTexture(nil, index: ResourceIndices.baseColorTexture)
+        encoderStateCache.reset()
+        lastPipelineState = nil
+    }
+
+    /// Recomputes which materials opt into advanced hair shading or receive head-local
+    /// hair-on-face shadows when the model, topology, or ``hairProfile`` changes.
+    private func refreshHairProfileMaterials(model: VRMModel) {
+        let key = ObjectIdentifier(model)
+        let topoRev = model.topologyRevision
+        let profile = hairProfile
+        if hairProfileMaterialsKey?.model == key,
+           hairProfileMaterialsKey?.topologyRevision == topoRev,
+           hairProfileMaterialsKey?.profile == profile {
+            return
+        }
+        var hairMats = Set<ObjectIdentifier>()
+        var faceMats = Set<ObjectIdentifier>()
+        if profile.shadingTier != .none || profile.enableHairShadow {
+            for content in model.allSceneContentsLocked() {
+                let isHairAttachment = (content as? VRMAttachmentInstance)?.hairStyle != nil
+                for material in content.materials {
+                    let id = ObjectIdentifier(material)
+                    if profile.matchesHairMaterial(material.name)
+                        || (isHairAttachment && VRMHairCosmeticOptions.defaultMatchesHostHairMaterial(material.name)) {
+                        hairMats.insert(id)
+                    } else if profile.matchesFaceShadowReceiver(material.name) {
+                        faceMats.insert(id)
+                    }
+                }
+            }
+        }
+        advancedHairMaterials = hairMats
+        hairShadowReceiverMaterials = faceMats
+        hairProfileMaterialsKey = (key, topoRev, profile)
     }
 
     /// Recomputes which materials receive the hair band when the model or
@@ -5850,17 +6181,26 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
         materialAlphaMode: VRMAlphaMode,
         mtoonUniforms: MToonMaterialUniforms,
         lightCount: UInt8,
-        usesDebugFragment: Bool
+        usesDebugFragment: Bool,
+        enableAdvancedHair: Bool = false,
+        enableHairShadowReceive: Bool = false
     ) -> MTLRenderPipelineState? {
         var features = MToonFunctionConstantKey(material: mtoonUniforms)
         features.enableMaterialization = config.enableMaterialization
         features.lightCount = lightCount
+        if enableAdvancedHair {
+            features.enableAdvancedHair = true
+            features.enableSurfaceExtensions = true
+        }
+        if enableHairShadowReceive {
+            features.enableHairShadowReceive = true
+        }
         if usesDebugFragment {
             features.debugVisualization = true
             return specializedMToonPipelineState(isSkinned: isSkinned, features: features)
         }
 
-        let usingA2C = materialAlphaMode == .mask && config.alphaToCoverageForMASK && usesMultisampling
+        let usingA2C = materialAlphaMode == .mask && config.effectiveAlphaToCoverageForMASK && usesMultisampling
         guard !usingA2C, mtoonUniforms.alphaMode <= 2 else { return nil }
         guard config.enableMToonFunctionConstants else { return nil }
         if !usesMultisampling && features.alphaMode == 0 && preserveSingleSampleQuadDerivatives {
@@ -5888,7 +6228,7 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
         switch alphaMode {
         case .blend:
             return isSkinned ? skinnedBlendPipelineState : blendPipelineState
-        case .mask where config.alphaToCoverageForMASK && usesMultisampling:
+        case .mask where config.effectiveAlphaToCoverageForMASK && usesMultisampling:
             let a2c = isSkinned ? skinnedMaskAlphaToCoveragePipelineState : maskAlphaToCoveragePipelineState
             return a2c ?? (isSkinned ? skinnedOpaquePipelineState : opaquePipelineState)
         case .opaque, .mask:
@@ -5950,7 +6290,7 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
             return 2
         case .mask:
             let usingA2CPipeline =
-                config.alphaToCoverageForMASK && usesMultisampling &&
+                config.effectiveAlphaToCoverageForMASK && usesMultisampling &&
                 (isSkinned
                     ? skinnedMaskAlphaToCoveragePipelineState != nil
                     : maskAlphaToCoveragePipelineState != nil)

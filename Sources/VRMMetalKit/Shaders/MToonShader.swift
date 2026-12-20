@@ -649,6 +649,12 @@ public struct MToonFunctionConstantKey: Hashable, Sendable {
     /// on virtualized/simulator GPUs. Dead-stripped when `false`.
     public var preserveTriangleQuadDerivatives: Bool
 
+    /// Enables dual-lobe Marschner/Kajiya-Kay hair shading and live dye gradient (`buffer(10)`).
+    public var enableAdvancedHair: Bool
+
+    /// Enables head-local soft PCF hair-on-face and hair self-shadowing (`texture(10)`).
+    public var enableHairShadowReceive: Bool
+
     public init(
         useMaterialFlags: Bool = false,
         hasBaseColorTexture: Bool = false,
@@ -667,7 +673,9 @@ public struct MToonFunctionConstantKey: Hashable, Sendable {
         enableMaterialization: Bool = false,
         enableSurfaceExtensions: Bool = false,
         hasFinishMapTexture: Bool = false,
-        preserveTriangleQuadDerivatives: Bool = false
+        preserveTriangleQuadDerivatives: Bool = false,
+        enableAdvancedHair: Bool = false,
+        enableHairShadowReceive: Bool = false
     ) {
         self.useMaterialFlags = useMaterialFlags
         self.hasBaseColorTexture = hasBaseColorTexture
@@ -687,6 +695,8 @@ public struct MToonFunctionConstantKey: Hashable, Sendable {
         self.enableSurfaceExtensions = enableSurfaceExtensions
         self.hasFinishMapTexture = hasFinishMapTexture
         self.preserveTriangleQuadDerivatives = preserveTriangleQuadDerivatives
+        self.enableAdvancedHair = enableAdvancedHair
+        self.enableHairShadowReceive = enableHairShadowReceive
     }
 
     /// The dynamic fallback key that preserves pre-specialization behavior.
@@ -714,6 +724,8 @@ public struct MToonFunctionConstantKey: Hashable, Sendable {
         self.hasFinishMapTexture = material.hasFinishMapTexture != 0
         self.enableSurfaceExtensions = material.usesSurfaceExtensions
         self.preserveTriangleQuadDerivatives = false
+        self.enableAdvancedHair = false
+        self.enableHairShadowReceive = false
     }
 
     /// Builds the Metal function-constant payload for this key.
@@ -774,6 +786,12 @@ public struct MToonFunctionConstantKey: Hashable, Sendable {
         var preserveTriangleQuadDerivatives = self.preserveTriangleQuadDerivatives
         values.setConstantValue(&preserveTriangleQuadDerivatives, type: .bool, index: 17)
 
+        var enableAdvancedHair = self.enableAdvancedHair
+        values.setConstantValue(&enableAdvancedHair, type: .bool, index: 18)
+
+        var enableHairShadowReceive = self.enableHairShadowReceive
+        values.setConstantValue(&enableHairShadowReceive, type: .bool, index: 19)
+
         return values
     }
 
@@ -783,7 +801,7 @@ public struct MToonFunctionConstantKey: Hashable, Sendable {
     /// shared cache uses for identity, so a field dropped here lets two
     /// distinct variants collide on one compiled pipeline.
     ///
-    /// Bit layout: [skinned:1][umf:1][bc:1][sm:1][ss:1][nm:1][mc:1][rm:1][em:1][oc:1][uv:1][rim:1][alpha:4][lights:2][debug:1][mat:1][ext:1][fin:1][pqd:1]
+    /// Bit layout: [skinned:1][umf:1][bc:1][sm:1][ss:1][nm:1][mc:1][rm:1][em:1][oc:1][uv:1][rim:1][alpha:4][lights:2][debug:1][mat:1][ext:1][fin:1][pqd:1][advHair:1][hairShadow:1]
     func sharedCacheKeyBits(isSkinned: Bool) -> UInt32 {
         var bits: UInt32 = isSkinned ? 1 : 0
         bits = (bits << 1) | (useMaterialFlags ? 1 : 0)
@@ -805,6 +823,8 @@ public struct MToonFunctionConstantKey: Hashable, Sendable {
         bits = (bits << 1) | (enableSurfaceExtensions ? 1 : 0)
         bits = (bits << 1) | (hasFinishMapTexture ? 1 : 0)
         bits = (bits << 1) | (preserveTriangleQuadDerivatives ? 1 : 0)
+        bits = (bits << 1) | (enableAdvancedHair ? 1 : 0)
+        bits = (bits << 1) | (enableHairShadowReceive ? 1 : 0)
         return bits
     }
 
@@ -813,4 +833,87 @@ public struct MToonFunctionConstantKey: Hashable, Sendable {
     func sharedCacheKey(isSkinned: Bool, colorPixelFormat: MTLPixelFormat, sampleCount: Int) -> String {
         "mtfc_\(sharedCacheKeyBits(isSkinned: isSkinned))_\(colorPixelFormat.rawValue)_\(sampleCount)"
     }
+}
+
+/// Swift layout mirror of `HairExtensionUniforms` in `MToonShared.h` (176 bytes).
+public struct HairExtensionUniforms: Sendable, Equatable {
+    public var shadowViewProjection: float4x4 = matrix_identity_float4x4
+    /// x = primaryStrength, y = primarySharpness, z = primaryShift, w = shadingTier (0/1/2)
+    public var primaryParams: SIMD4<Float> = .zero
+    /// x = secondaryStrength, y = secondarySharpness, z = secondaryShift, w = strandJitter
+    public var secondaryParams: SIMD4<Float> = .zero
+    /// x = backlitStrength, y = rootAOStrength, z = faceShadowStrength, w = selfShadowStrength
+    public var lightingParams: SIMD4<Float> = .zero
+    /// xyz = rootColor (linear), w = rootExtent
+    public var rootColorAndExtent: SIMD4<Float> = SIMD4<Float>(0, 0, 0, 0.28)
+    /// xyz = midColor (linear), w = tintStrength (0 = authored color)
+    public var midColorAndStrength: SIMD4<Float> = .zero
+    /// xyz = tipColor (linear), w = tipStart
+    public var tipColorAndStart: SIMD4<Float> = SIMD4<Float>(0, 0, 0, 0.65)
+    /// xyz = highlightTint, w = shadowTexelSize (0 = shadow inactive)
+    public var highlightTintAndTexel: SIMD4<Float> = SIMD4<Float>(1, 1, 1, 0)
+
+    public init() {}
+
+    public init(
+        profile: VRMHairQualityProfile,
+        style: VRMHairStyle?,
+        isHairMaterial: Bool,
+        shadowViewProjection: float4x4,
+        shadowTexelSize: Float
+    ) {
+        self.shadowViewProjection = shadowViewProjection
+        let sheen = style.map { max(0, min($0.sheenMultiplier, 2.0)) } ?? 1.0
+        if isHairMaterial && profile.shadingTier != .none {
+            self.primaryParams = SIMD4<Float>(
+                profile.primaryHighlightStrength * sheen,
+                profile.primaryHighlightSharpness,
+                profile.primaryTangentShift,
+                Float(profile.shadingTier.rawValue)
+            )
+            self.secondaryParams = SIMD4<Float>(
+                profile.secondaryHighlightStrength * sheen,
+                profile.secondaryHighlightSharpness,
+                profile.secondaryTangentShift,
+                profile.strandJitterStrength
+            )
+            self.lightingParams = SIMD4<Float>(
+                profile.backlitStrength,
+                profile.rootAOStrength,
+                profile.hairShadowStrength,
+                profile.hairSelfShadowStrength
+            )
+        } else {
+            self.primaryParams = .zero
+            self.secondaryParams = .zero
+            self.lightingParams = SIMD4<Float>(
+                0,
+                0,
+                profile.hairShadowStrength,
+                profile.hairSelfShadowStrength
+            )
+        }
+        if isHairMaterial, let style, style.gradientEnabled {
+            self.rootColorAndExtent = SIMD4<Float>(style.rootColor, style.rootExtent)
+            self.midColorAndStrength = SIMD4<Float>(style.midColor, max(0, min(style.tintStrength, 1)))
+            self.tipColorAndStart = SIMD4<Float>(style.tipColor, style.tipStart)
+            self.highlightTintAndTexel = SIMD4<Float>(style.highlightTint, shadowTexelSize)
+        } else {
+            self.rootColorAndExtent = SIMD4<Float>(0, 0, 0, 0.28)
+            self.midColorAndStrength = .zero
+            self.tipColorAndStart = SIMD4<Float>(0, 0, 0, 0.65)
+            let tint = (isHairMaterial ? style?.highlightTint : nil) ?? SIMD3<Float>(1, 1, 1)
+            self.highlightTintAndTexel = SIMD4<Float>(tint, shadowTexelSize)
+        }
+    }
+}
+
+/// Swift layout mirror of `HairShadowPassUniforms` in `MToonShared.h` (144 bytes).
+internal struct HairShadowPassUniforms: Sendable {
+    var shadowViewProjection: float4x4 = matrix_identity_float4x4
+    var modelMatrix: float4x4 = matrix_identity_float4x4
+    var alphaCutoff: Float = 0.5
+    var useDualQuaternionSkinning: UInt32 = 0
+    var cameraMode: UInt32 = 0
+    var hasBaseColorTexture: UInt32 = 0
 }

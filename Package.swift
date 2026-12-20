@@ -77,6 +77,7 @@ let package = Package(
                 "Shaders/SpriteShader.metal",
                 "Shaders/CosmeticComposite.metal",
                 "Shaders/EditorShaders.metal",
+                "Shaders/HairStrandShader.metal",
                 "Shaders/MToonShared.h"
             ],
             resources: [
