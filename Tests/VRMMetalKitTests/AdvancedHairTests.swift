@@ -83,7 +83,7 @@ final class AdvancedHairTests: XCTestCase {
         XCTAssertFalse(ultra.matchesFaceShadowReceiver("EyeIris_00"))
     }
 
-    func testRendererConfigApplyHairQualityAndRuntimeSwitching() {
+    func testRendererConfigApplyHairQualityAndRuntimeSwitching() throws {
         var config = RendererConfig(strict: .off, colorPixelFormat: .bgra8Unorm_srgb)
         config.sampleCount = 4
         config.applyHairQuality(.ultra)
@@ -92,16 +92,41 @@ final class AdvancedHairTests: XCTestCase {
         XCTAssertTrue(config.surfaceExtensionsEnabled)
         XCTAssertTrue(config.advancedHairShadersEnabled)
 
+        let host = try makeSyntheticHostModel(headColliderRadius: 0.10, hairChainCount: 3)
         let renderer = VRMRenderer(device: device, config: config)
+        renderer.enableSpringBone = true
+        renderer.loadModelWithoutWarmup(host)
         XCTAssertEqual(renderer.hairQuality, .ultra)
         XCTAssertEqual(renderer.springBoneComputeSystem?.updateDivisor, 1)
+        XCTAssertTrue(renderer.enableSpringBone)
 
         renderer.hairQuality = .balanced
         XCTAssertEqual(renderer.hairProfile, .balanced)
         XCTAssertEqual(renderer.springBoneComputeSystem?.updateDivisor, 2)
+        XCTAssertTrue(renderer.enableSpringBone)
 
+        // Switching to .low drops hair SpringBone chains via maxActiveHairSpringChains = 0
+        // without latching enableSpringBone = false (non-hair cloth/skirt physics keep running).
         renderer.hairQuality = .low
-        XCTAssertFalse(renderer.enableSpringBone)
+        XCTAssertTrue(renderer.enableSpringBone)
+        XCTAssertEqual(host.withLock { host.maxActiveHairSpringChains }, 0)
+        let lowLayout = try host.withLock { try ComposedSpringBoneLayout.build(model: host) }
+        XCTAssertEqual(lowLayout.chains.map(\.name), ["SkirtFront"])
+
+        // Raising tier back to .high restores full hair SpringBone physics cleanly.
+        renderer.hairQuality = .high
+        XCTAssertTrue(renderer.enableSpringBone)
+        XCTAssertEqual(renderer.springBoneComputeSystem?.updateDivisor, 1)
+        XCTAssertNil(host.withLock { host.maxActiveHairSpringChains })
+        let highLayout = try host.withLock { try ComposedSpringBoneLayout.build(model: host) }
+        XCTAssertEqual(highLayout.chains.count, 4)
+
+        // Switching back to .off also restores default divisor and uncapped hair chains.
+        renderer.hairQuality = .balanced
+        renderer.hairQuality = .off
+        XCTAssertTrue(renderer.enableSpringBone)
+        XCTAssertEqual(renderer.springBoneComputeSystem?.updateDivisor, 1)
+        XCTAssertNil(host.withLock { host.maxActiveHairSpringChains })
     }
 
     // MARK: - Cosmetic Hair Fitting, Host Hair Hiding & SpringBone Muting
@@ -366,6 +391,20 @@ final class AdvancedHairTests: XCTestCase {
         XCTAssertEqual(restoredLayout.chains.count, 3)
     }
 
+    func testAttachHairCosmeticWithHideHostHairFalsePreservesHostHairSpringBones() async throws {
+        let host = try makeSyntheticHostModel(headColliderRadius: 0.10, hairChainCount: 2)
+        let glb = try makeCosmeticHairGLB(authoredHeadRadiusM: 0.10)
+        let hairAsset = try await VRMCosmeticAsset.load(from: glb, device: device)
+
+        // Default muteHostHairSpringBones is true, but when hideHostHair is false
+        // the visible host hair must keep its SpringBone simulation active.
+        let handle = try host.attachHairCosmetic(hairAsset, options: VRMHairCosmeticOptions(hideHostHair: false))
+        XCTAssertFalse(host.meshes[0].primitives[1].isHidden)
+        let layout = try host.withLock { try ComposedSpringBoneLayout.build(model: host) }
+        XCTAssertEqual(layout.chains.count, 4) // 1 skirt + 2 visible host hair + 1 cosmetic ponytail
+        _ = host.detach(handle)
+    }
+
     func testHeadOnlyHairCosmeticScalesForChibiAndLargeHeadsViaHairFitMetadata() async throws {
         let chibiHost = try makeSyntheticHostModel(headColliderRadius: 0.06, hairChainCount: 0)
         let largeHost = try makeSyntheticHostModel(headColliderRadius: 0.15, hairChainCount: 0)
@@ -415,12 +454,323 @@ final class AdvancedHairTests: XCTestCase {
     // MARK: - GPU Visual Rendering Across All Tiers & Ultra Metal 4 Mesh-Shader Strands
 
     private func fixtureAvatarURL() -> URL? {
-        let candidates = [
-            URL(fileURLWithPath: "/Users/arkavo/Projects/VRMMetalKit/AvatarSample_A_1.0.vrm.glb"),
-            URL(fileURLWithPath: "/Users/arkavo/Projects/VRMMetalKit/AvatarSample_U_1.0.vrm.glb"),
-            URL(fileURLWithPath: "/Users/arkavo/Projects/VRMMetalKit/vroid_default_F_1_0.vrm"),
+        let fileNames = [
+            "AvatarSample_A_1.0.vrm.glb",
+            "AvatarSample_U_1.0.vrm.glb",
+            "vroid_default_F_1_0.vrm",
         ]
-        return candidates.first { FileManager.default.fileExists(atPath: $0.path) }
+        var searchDirs: [URL] = []
+        let env = ProcessInfo.processInfo.environment
+        if let path = env["MUSE_RESOURCES_PATH"], !path.isEmpty {
+            searchDirs.append(URL(fileURLWithPath: path, isDirectory: true))
+        }
+        if let path = env["VRM_MODELS_PATH"], !path.isEmpty {
+            searchDirs.append(URL(fileURLWithPath: path, isDirectory: true))
+        }
+        let repoRoot = URL(fileURLWithPath: getProjectRoot(), isDirectory: true)
+        searchDirs.append(repoRoot)
+        // Also check primary checkout root when running from a git worktree under `.worktrees/`.
+        if repoRoot.deletingLastPathComponent().lastPathComponent == ".worktrees" {
+            searchDirs.append(repoRoot.deletingLastPathComponent().deletingLastPathComponent())
+        }
+        for dir in searchDirs {
+            for name in fileNames {
+                let candidate = dir.appendingPathComponent(name)
+                if FileManager.default.fileExists(atPath: candidate.path) {
+                    return candidate
+                }
+            }
+        }
+        for name in fileNames {
+            let url = URL(fileURLWithPath: name)
+            if let bundled = Bundle.module.url(
+                forResource: url.deletingPathExtension().lastPathComponent,
+                withExtension: url.pathExtension
+            ) {
+                return bundled
+            }
+        }
+        return nil
+    }
+
+    /// Builds a self-contained VRM 1.0 head + face + hair card GLB in memory so CI runners
+    /// exercise every GPU hair tier, shadow map, dye, and Ultra mesh-shader strand path
+    /// without depending on external avatar files.
+    private func makeSyntheticRenderableHeadVRM() throws -> Data {
+        // Face quad at z = 0.08 (y in [1.45, 1.65]), Hair bangs quad in front at z = 0.11 (y in [1.56, 1.68]).
+        let positions: [Float] = [
+            // Face (verts 0..3)
+            -0.09, 1.44, 0.08,
+             0.09, 1.44, 0.08,
+             0.09, 1.66, 0.08,
+            -0.09, 1.66, 0.08,
+            // Hair bangs & crown card (verts 4..7)
+            -0.11, 1.54, 0.115,
+             0.11, 1.54, 0.115,
+             0.11, 1.69, 0.115,
+            -0.11, 1.69, 0.115,
+        ]
+        let normals: [Float] = [
+            0, 0, 1,  0, 0, 1,  0, 0, 1,  0, 0, 1,
+            0, 0.15, 0.9887,  0, 0.15, 0.9887,  0, 0.15, 0.9887,  0, 0.15, 0.9887,
+        ]
+        let uvs: [Float] = [
+            0, 1,  1, 1,  1, 0,  0, 0,
+            0, 1,  1, 1,  1, 0,  0, 0,
+        ]
+        let joints: [UInt16] = Array(repeating: 0, count: 8 * 4)
+        var weights: [Float] = []
+        for _ in 0..<8 { weights.append(contentsOf: [1, 0, 0, 0]) }
+        let faceIdx: [UInt16] = [0, 1, 2, 0, 2, 3]
+        let hairIdx: [UInt16] = [4, 5, 6, 4, 6, 7]
+
+        // IBM for head bone at (0, 1.46, 0)
+        let ibm: [Float] = [
+            1, 0, 0, 0,
+            0, 1, 0, 0,
+            0, 0, 1, 0,
+            0, -1.46, 0, 1,
+        ]
+
+        var bin = Data()
+        func appendFloats(_ arr: [Float]) -> (offset: Int, length: Int) {
+            while bin.count % 4 != 0 { bin.append(0) }
+            let offset = bin.count
+            arr.withUnsafeBytes { bin.append(contentsOf: $0) }
+            return (offset, arr.count * 4)
+        }
+        func appendU16(_ arr: [UInt16]) -> (offset: Int, length: Int) {
+            while bin.count % 4 != 0 { bin.append(0) }
+            let offset = bin.count
+            arr.withUnsafeBytes { bin.append(contentsOf: $0) }
+            return (offset, arr.count * 2)
+        }
+
+        let posV = appendFloats(positions)
+        let nrmV = appendFloats(normals)
+        let uvV = appendFloats(uvs)
+        let jntV = appendU16(joints)
+        let wgtV = appendFloats(weights)
+        let fIdxV = appendU16(faceIdx)
+        let hIdxV = appendU16(hairIdx)
+        let ibmV = appendFloats(ibm)
+
+        let json: [String: Any] = [
+            "asset": ["version": "2.0"],
+            "extensionsUsed": ["VRMC_vrm", "VRMC_materials_mtoon", "VRMC_springBone"],
+            "scene": 0,
+            "scenes": [["nodes": [0, 15]]],
+            "nodes": [
+                ["name": "Hips", "translation": [0.0, 0.90, 0.0], "children": [1, 3, 6]],
+                ["name": "Spine", "translation": [0.0, 0.25, 0.0], "children": [2, 9, 12]],
+                ["name": "Head", "translation": [0.0, 0.31, 0.0]],
+                ["name": "LeftUpperLeg", "translation": [0.10, -0.05, 0.0], "children": [4]],
+                ["name": "LeftLowerLeg", "translation": [0.0, -0.40, 0.0], "children": [5]],
+                ["name": "LeftFoot", "translation": [0.0, -0.40, 0.0]],
+                ["name": "RightUpperLeg", "translation": [-0.10, -0.05, 0.0], "children": [7]],
+                ["name": "RightLowerLeg", "translation": [0.0, -0.40, 0.0], "children": [8]],
+                ["name": "RightFoot", "translation": [0.0, -0.40, 0.0]],
+                ["name": "LeftUpperArm", "translation": [0.18, 0.20, 0.0], "children": [10]],
+                ["name": "LeftLowerArm", "translation": [0.25, 0.0, 0.0], "children": [11]],
+                ["name": "LeftHand", "translation": [0.22, 0.0, 0.0]],
+                ["name": "RightUpperArm", "translation": [-0.18, 0.20, 0.0], "children": [13]],
+                ["name": "RightLowerArm", "translation": [-0.25, 0.0, 0.0], "children": [14]],
+                ["name": "RightHand", "translation": [-0.22, 0.0, 0.0]],
+                ["name": "HeadMeshNode", "mesh": 0, "skin": 0],
+            ],
+            "skins": [["joints": [2], "inverseBindMatrices": 7]],
+            "materials": [
+                [
+                    "name": "Face_00_SKIN",
+                    "doubleSided": true,
+                    "pbrMetallicRoughness": ["baseColorFactor": [0.92, 0.78, 0.68, 1.0]],
+                    "extensions": [
+                        "VRMC_materials_mtoon": [
+                            "specVersion": "1.0",
+                            "shadeColorFactor": [0.72, 0.54, 0.46],
+                            "shadingToonyFactor": 0.4,
+                            "shadingShiftFactor": 0.0,
+                        ]
+                    ],
+                ],
+                [
+                    "name": "N00_000_Hair_00_HAIR",
+                    "doubleSided": true,
+                    "pbrMetallicRoughness": ["baseColorFactor": [0.10, 0.05, 0.03, 1.0]],
+                    "extensions": [
+                        "VRMC_materials_mtoon": [
+                            "specVersion": "1.0",
+                            "shadeColorFactor": [0.05, 0.025, 0.015],
+                            "shadingToonyFactor": 0.6,
+                            "shadingShiftFactor": 0.0,
+                        ]
+                    ],
+                ],
+            ],
+            "meshes": [[
+                "name": "SyntheticHead",
+                "primitives": [
+                    [
+                        "attributes": ["POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2, "JOINTS_0": 3, "WEIGHTS_0": 4],
+                        "indices": 5,
+                        "material": 0,
+                    ],
+                    [
+                        "attributes": ["POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2, "JOINTS_0": 3, "WEIGHTS_0": 4],
+                        "indices": 6,
+                        "material": 1,
+                    ],
+                ],
+            ]],
+            "buffers": [["byteLength": bin.count]],
+            "bufferViews": [
+                ["buffer": 0, "byteOffset": posV.offset, "byteLength": posV.length],
+                ["buffer": 0, "byteOffset": nrmV.offset, "byteLength": nrmV.length],
+                ["buffer": 0, "byteOffset": uvV.offset, "byteLength": uvV.length],
+                ["buffer": 0, "byteOffset": jntV.offset, "byteLength": jntV.length],
+                ["buffer": 0, "byteOffset": wgtV.offset, "byteLength": wgtV.length],
+                ["buffer": 0, "byteOffset": fIdxV.offset, "byteLength": fIdxV.length],
+                ["buffer": 0, "byteOffset": hIdxV.offset, "byteLength": hIdxV.length],
+                ["buffer": 0, "byteOffset": ibmV.offset, "byteLength": ibmV.length],
+            ],
+            "accessors": [
+                ["bufferView": 0, "componentType": 5126, "count": 8, "type": "VEC3",
+                 "min": [-0.11, 1.44, 0.08], "max": [0.11, 1.69, 0.115]],
+                ["bufferView": 1, "componentType": 5126, "count": 8, "type": "VEC3"],
+                ["bufferView": 2, "componentType": 5126, "count": 8, "type": "VEC2"],
+                ["bufferView": 3, "componentType": 5123, "count": 8, "type": "VEC4"],
+                ["bufferView": 4, "componentType": 5126, "count": 8, "type": "VEC4"],
+                ["bufferView": 5, "componentType": 5123, "count": 6, "type": "SCALAR"],
+                ["bufferView": 6, "componentType": 5123, "count": 6, "type": "SCALAR"],
+                ["bufferView": 7, "componentType": 5126, "count": 1, "type": "MAT4"],
+            ],
+            "extensions": [
+                "VRMC_vrm": [
+                    "specVersion": "1.0",
+                    "meta": ["name": "SyntheticHead", "authors": ["Test"], "licenseUrl": "https://example.com"],
+                    "humanoid": [
+                        "humanBones": [
+                            "hips": ["node": 0],
+                            "spine": ["node": 1],
+                            "head": ["node": 2],
+                            "leftUpperLeg": ["node": 3],
+                            "leftLowerLeg": ["node": 4],
+                            "leftFoot": ["node": 5],
+                            "rightUpperLeg": ["node": 6],
+                            "rightLowerLeg": ["node": 7],
+                            "rightFoot": ["node": 8],
+                            "leftUpperArm": ["node": 9],
+                            "leftLowerArm": ["node": 10],
+                            "leftHand": ["node": 11],
+                            "rightUpperArm": ["node": 12],
+                            "rightLowerArm": ["node": 13],
+                            "rightHand": ["node": 14],
+                        ]
+                    ],
+                ],
+                "VRMC_springBone": [
+                    "specVersion": "1.0",
+                    "colliders": [
+                        ["node": 2, "shape": ["sphere": ["offset": [0.0, 0.10, -0.014], "radius": 0.10]]],
+                    ],
+                ],
+            ],
+        ]
+        return try packGLB(json: json, bin: bin)
+    }
+
+    func testSyntheticHeadGPUHairTiersDyeShadowAndUltraMeshStrands() async throws {
+        let glb = try makeSyntheticRenderableHeadVRM()
+        let model = try await VRMModel.load(from: glb, device: device)
+        let size = 256
+
+        let (lowImg, _) = try renderHeadPortrait(model: model, quality: .low, sampleCount: 1, size: size)
+        let (balancedImg, _) = try renderHeadPortrait(model: model, quality: .balanced, sampleCount: 4, size: size)
+        let (highImg, _) = try renderHeadPortrait(model: model, quality: .high, sampleCount: 4, size: size)
+
+        XCTAssertGreaterThan(meanPixelDelta(highImg, lowImg), 0.3,
+                             "High tier dual-lobe shading + hair-on-face shadow should differ from Low")
+        XCTAssertGreaterThan(meanPixelDelta(balancedImg, lowImg), 0.05,
+                             "Balanced tier single-lobe shading should differ from Low")
+
+        // Live non-destructive ombré dye
+        model.setHostHairStyle(.ombre(
+            root: SIMD3<Float>(0.18, 0.03, 0.09),
+            mid: SIMD3<Float>(0.55, 0.12, 0.24),
+            tip: SIMD3<Float>(0.92, 0.52, 0.34),
+            strength: 0.95
+        ))
+        let (dyedImg, _) = try renderHeadPortrait(model: model, quality: .high, sampleCount: 4, size: size)
+        XCTAssertGreaterThan(meanPixelDelta(dyedImg, highImg), 1.0, "Live hair dye should recolor hair pixels")
+        model.setHostHairStyle(nil)
+
+        // Ultra Metal 4 mesh-shader GPU strands + multi-frame ring-buffered skinning stress check.
+        let waves = VRMHairStrandGenerator.layeredWaves(headRadiusM: 0.10, lengthM: 0.30, strandsPerGuide: 20)
+        let waveHandle = model.attachHairStrands(waves, options: VRMHairStrandOptions(hideHostHair: true))
+        let (ultraWavesImg, ultraRenderer) = try renderHeadPortrait(model: model, quality: .ultra, sampleCount: 4, size: size)
+        if ultraRenderer.supportsMeshShaderHairStrands {
+            XCTAssertGreaterThan(meanPixelDelta(ultraWavesImg, highImg), 1.5,
+                                 "Ultra mesh-shader strands should produce distinct rendered pixels")
+
+            // Exercise ring-buffered joint/skinnedPoint slots across > maxBufferedFrames draws.
+            try renderMultiFrameRingStress(renderer: ultraRenderer, model: model, size: size, frameCount: 4)
+        }
+        _ = model.detachHairStrands(waveHandle)
+    }
+
+    private func renderMultiFrameRingStress(
+        renderer: VRMRenderer,
+        model: VRMModel,
+        size: Int,
+        frameCount: Int
+    ) throws {
+        let queue = try XCTUnwrap(MetalQueueFactory.makeCommandQueue(device: device))
+        let colorDesc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .bgra8Unorm_srgb, width: size, height: size, mipmapped: false
+        )
+        colorDesc.usage = [.renderTarget, .shaderRead]
+        colorDesc.storageMode = .shared
+        let resolveTex = try XCTUnwrap(device.makeTexture(descriptor: colorDesc))
+        let msaaDesc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .bgra8Unorm_srgb, width: size, height: size, mipmapped: false
+        )
+        msaaDesc.textureType = .type2DMultisample
+        msaaDesc.sampleCount = 4
+        msaaDesc.usage = .renderTarget
+        msaaDesc.storageMode = .private
+        let msaaTex = try XCTUnwrap(device.makeTexture(descriptor: msaaDesc))
+        let depthDesc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .depth32Float, width: size, height: size, mipmapped: false
+        )
+        depthDesc.textureType = .type2DMultisample
+        depthDesc.sampleCount = 4
+        depthDesc.usage = .renderTarget
+        depthDesc.storageMode = .private
+        let depthTex = try XCTUnwrap(device.makeTexture(descriptor: depthDesc))
+
+        var buffers: [MTLCommandBuffer] = []
+        for frame in 0..<frameCount {
+            if let headIdx = model.humanoid?.getBoneNode(.head), let headNode = model.nodes[safe: headIdx] {
+                headNode.rotation = simd_quatf(angle: Float(frame) * 0.08, axis: SIMD3<Float>(0, 1, 0))
+            }
+            let rpd = MTLRenderPassDescriptor()
+            rpd.colorAttachments[0].texture = msaaTex
+            rpd.colorAttachments[0].resolveTexture = resolveTex
+            rpd.colorAttachments[0].loadAction = .clear
+            rpd.colorAttachments[0].storeAction = .multisampleResolve
+            rpd.depthAttachment.texture = depthTex
+            rpd.depthAttachment.loadAction = .clear
+            rpd.depthAttachment.storeAction = .dontCare
+            rpd.depthAttachment.clearDepth = 1.0
+            let cb = try XCTUnwrap(queue.makeCommandBuffer())
+            renderer.drawOffscreen(to: resolveTex, depth: depthTex, commandBuffer: cb, renderPassDescriptor: rpd)
+            cb.commit()
+            buffers.append(cb)
+        }
+        for cb in buffers {
+            cb.waitUntilCompleted()
+            XCTAssertNil(cb.error)
+        }
     }
 
     private func renderHeadPortrait(
@@ -518,7 +868,7 @@ final class AdvancedHairTests: XCTestCase {
 
     func testHairQualityTiersAndUltraMeshShaderStrandsRenderCleanlyOnRealAvatar() async throws {
         guard let url = fixtureAvatarURL() else {
-            throw XCTSkip("No local VRM avatar fixture found at /Users/arkavo/Projects/VRMMetalKit/")
+            throw XCTSkip("No VRM avatar fixture found via MUSE_RESOURCES_PATH, VRM_MODELS_PATH, or project root")
         }
 
         let size = 512
@@ -574,7 +924,7 @@ final class AdvancedHairTests: XCTestCase {
         }
 
         // Save 6-panel visual QA contact sheet for human/agent inspection.
-        let outDir = URL(fileURLWithPath: "/tmp/vrmmetalkit-hair-qa", isDirectory: true)
+        let outDir = FileManager.default.temporaryDirectory.appendingPathComponent("vrmmetalkit-hair-qa", isDirectory: true)
         try? FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
         saveContactSheet(
             panels: [lowImg, balancedImg, highImg, dyedHighImg, ultraWavesImg, ultraBobImg],

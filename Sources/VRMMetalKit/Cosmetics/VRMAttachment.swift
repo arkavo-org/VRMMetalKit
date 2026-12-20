@@ -663,7 +663,7 @@ extension VRMModel {
 
         // Pre-mute host hair chains before attaching so cumulative springBone limits
         // count the equipped cosmetic hair in place of the replaced base hair.
-        let candidateMutedChains: Set<Int> = options.muteHostHairSpringBones
+        let candidateMutedChains: Set<Int> = (options.muteHostHairSpringBones && options.hideHostHair)
             ? withLock { hostHairSpringChainIndicesLocked(materialMatcher: matcher) }
             : []
         let provisionalKey = VRMAttachmentHandle()

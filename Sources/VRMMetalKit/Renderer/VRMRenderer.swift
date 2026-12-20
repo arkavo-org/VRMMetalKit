@@ -1774,12 +1774,13 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
     private func applyHairProfileRuntimeSettings(invalidateCache: Bool = true) {
         let profile = hairProfile
         if hairQuality != .off || profile != .off {
-            if profile.physicsEnabled {
-                springBoneComputeSystem?.updateDivisor = max(1, profile.physicsUpdateDivisor)
-            } else {
-                enableSpringBone = false
-            }
-            model?.setMaxActiveHairSpringChains(profile.maxActiveHairSpringChains)
+            let effectiveDivisor = profile.physicsEnabled ? max(1, profile.physicsUpdateDivisor) : 1
+            let effectiveHairCap: Int? = profile.physicsEnabled ? profile.maxActiveHairSpringChains : 0
+            springBoneComputeSystem?.updateDivisor = effectiveDivisor
+            model?.setMaxActiveHairSpringChains(effectiveHairCap)
+        } else if invalidateCache {
+            springBoneComputeSystem?.updateDivisor = 1
+            model?.setMaxActiveHairSpringChains(nil)
         }
         if invalidateCache {
             materialSlotEpoch &+= 1
@@ -1790,12 +1791,13 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
     private func applyHairProfileRuntimeSettingsLocked(model: VRMModel, invalidateCache: Bool = true) {
         let profile = hairProfile
         if hairQuality != .off || profile != .off {
-            if profile.physicsEnabled {
-                springBoneComputeSystem?.updateDivisor = max(1, profile.physicsUpdateDivisor)
-            } else {
-                enableSpringBone = false
-            }
-            model.setMaxActiveHairSpringChainsLocked(profile.maxActiveHairSpringChains)
+            let effectiveDivisor = profile.physicsEnabled ? max(1, profile.physicsUpdateDivisor) : 1
+            let effectiveHairCap: Int? = profile.physicsEnabled ? profile.maxActiveHairSpringChains : 0
+            springBoneComputeSystem?.updateDivisor = effectiveDivisor
+            model.setMaxActiveHairSpringChainsLocked(effectiveHairCap)
+        } else if invalidateCache {
+            springBoneComputeSystem?.updateDivisor = 1
+            model.setMaxActiveHairSpringChainsLocked(nil)
         }
         if invalidateCache {
             materialSlotEpoch &+= 1
@@ -1863,8 +1865,14 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
             defaultFallbackTexture: makeOutlineWidthFallbackTexture(),
             strandSystem: strandSys,
             renderStrandShadows: strandSys.map { sys in
-                { shadowEncoder, shadowVP in
-                    sys.encodeShadowsLocked(encoder: shadowEncoder, model: model, shadowViewProjection: shadowVP)
+                let slot = currentUniformBufferIndex
+                return { shadowEncoder, shadowVP in
+                    sys.encodeShadowsLocked(
+                        encoder: shadowEncoder,
+                        model: model,
+                        shadowViewProjection: shadowVP,
+                        frameSlot: slot
+                    )
                 }
             }
         )
@@ -3166,6 +3174,7 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
                             projectionMatrix: projectionMatrix,
                             shadowViewProjection: shadowVP,
                             shadowTexelSize: shadowTexel,
+                            frameSlot: currentUniformBufferIndex,
                             commandBuffer: commandBuffer,
                             sharedEncoder: &sharedComputeEncoder
                         )
@@ -5611,9 +5620,12 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
             encoder: encoder,
             model: model,
             profile: hairProfile,
+            viewMatrix: viewMatrix,
+            projectionMatrix: projectionMatrix,
             shadowTexture: shadowTex,
             shadowViewProjection: hairShadowPass?.lastShadowViewProjection ?? matrix_identity_float4x4,
-            shadowTexelSize: hairShadowPass?.activeShadowTexelSize ?? 0
+            shadowTexelSize: hairShadowPass?.activeShadowTexelSize ?? 0,
+            frameSlot: currentUniformBufferIndex
         )
         encoderStateCache.reset()
         lastPipelineState = nil

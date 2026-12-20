@@ -41,7 +41,7 @@ internal struct HairSkinnedGuidePointGPU: Sendable {
     var tangentAndT: SIMD4<Float>
 }
 
-/// Swift layout mirror of `HairStrandFrameUniforms` in `HairStrandShader.metal` (592 bytes).
+/// Swift layout mirror of `HairStrandFrameUniforms` in `HairStrandShader.metal` (608 bytes).
 internal struct HairStrandFrameUniformsGPU: Sendable {
     var viewMatrix: float4x4 = matrix_identity_float4x4
     var projectionMatrix: float4x4 = matrix_identity_float4x4
@@ -75,9 +75,15 @@ internal final class VRMHairStrandSystem {
         let pointCount: Int
         let guideBuffer: MTLBuffer
         let sourcePointBuffer: MTLBuffer
-        let skinnedPointBuffer: MTLBuffer
-        let jointBuffer: MTLBuffer
+        let skinnedPointBuffers: [MTLBuffer]
+        let jointBuffers: [MTLBuffer]
         let jointCount: Int
+
+        func slotIndex(for frameSlot: Int) -> Int {
+            let count = skinnedPointBuffers.count
+            guard count > 0 else { return 0 }
+            return ((frameSlot % count) + count) % count
+        }
     }
 
     private let device: MTLDevice
@@ -223,6 +229,11 @@ internal final class VRMHairStrandSystem {
         }
 
         guard !guideGPUs.isEmpty, !pointGPUs.isEmpty else { return nil }
+        let ringCount = max(1, VRMConstants.Rendering.maxBufferedFrames)
+        let skinnedByteLength = pointGPUs.count * MemoryLayout<HairSkinnedGuidePointGPU>.stride
+        let jointCount = max(1, instance.jointNodes.count)
+        let jointByteLength = jointCount * MemoryLayout<float4x4>.stride
+
         guard let guideBuf = device.makeBuffer(
             bytes: guideGPUs,
             length: guideGPUs.count * MemoryLayout<HairGuideDescriptorGPU>.stride,
@@ -232,25 +243,30 @@ internal final class VRMHairStrandSystem {
             bytes: pointGPUs,
             length: pointGPUs.count * MemoryLayout<HairGuideControlPointGPU>.stride,
             options: .storageModeShared
-        ),
-        let dstBuf = device.makeBuffer(
-            length: pointGPUs.count * MemoryLayout<HairSkinnedGuidePointGPU>.stride,
-            options: .storageModePrivate
         ) else { return nil }
 
-        let jointCount = max(1, instance.jointNodes.count)
-        guard let jointBuf = device.makeBuffer(
-            length: jointCount * MemoryLayout<float4x4>.stride,
-            options: .storageModeShared
-        ) else { return nil }
+        var skinnedRing: [MTLBuffer] = []
+        var jointRing: [MTLBuffer] = []
+        skinnedRing.reserveCapacity(ringCount)
+        jointRing.reserveCapacity(ringCount)
+        for slot in 0..<ringCount {
+            guard let dstBuf = device.makeBuffer(length: skinnedByteLength, options: .storageModePrivate),
+                  let jointBuf = device.makeBuffer(length: jointByteLength, options: .storageModeShared) else {
+                return nil
+            }
+            dstBuf.label = "VRMHairStrandSkinned_\(slot)"
+            jointBuf.label = "VRMHairStrandJoints_\(slot)"
+            skinnedRing.append(dstBuf)
+            jointRing.append(jointBuf)
+        }
 
         let uploaded = UploadedStrandBuffers(
             guideCount: guideGPUs.count,
             pointCount: pointGPUs.count,
             guideBuffer: guideBuf,
             sourcePointBuffer: srcBuf,
-            skinnedPointBuffer: dstBuf,
-            jointBuffer: jointBuf,
+            skinnedPointBuffers: skinnedRing,
+            jointBuffers: jointRing,
             jointCount: instance.jointNodes.count
         )
         uploadedByHandle[instance.handle] = uploaded
@@ -263,7 +279,8 @@ internal final class VRMHairStrandSystem {
     }
 
     /// Skins every visible strand hairstyle's guide curves on the GPU using live skeleton + SpringBone matrices.
-    /// Caller holds `model`'s lock.
+    /// Caller holds `model`'s lock. `frameSlot` indexes the per-frame ring buffer so concurrent in-flight
+    /// command buffers never race on joint palettes or skinned guide points.
     func encodeSkinningLocked(
         model: VRMModel,
         profile: VRMHairQualityProfile,
@@ -272,6 +289,7 @@ internal final class VRMHairStrandSystem {
         projectionMatrix: float4x4,
         shadowViewProjection: float4x4,
         shadowTexelSize: Float,
+        frameSlot: Int,
         commandBuffer: MTLCommandBuffer,
         sharedEncoder: inout MTLComputeCommandEncoder?
     ) {
@@ -296,10 +314,13 @@ internal final class VRMHairStrandSystem {
 
         for instance in visible {
             guard let buffers = ensureUploaded(instance: instance) else { continue }
+            let slot = buffers.slotIndex(for: frameSlot)
+            let jointBuffer = buffers.jointBuffers[slot]
+            let skinnedPointBuffer = buffers.skinnedPointBuffers[slot]
 
             // Upload live joint matrices (for modelBindSpace SpringBone-driven strands).
             if buffers.jointCount > 0 {
-                let ptr = buffers.jointBuffer.contents().bindMemory(to: float4x4.self, capacity: buffers.jointCount)
+                let ptr = jointBuffer.contents().bindMemory(to: float4x4.self, capacity: buffers.jointCount)
                 for j in 0..<buffers.jointCount {
                     let world = instance.jointNodes[j].worldMatrix
                     let ibm = instance.jointInverseBindMatrices[j]
@@ -390,9 +411,9 @@ internal final class VRMHairStrandSystem {
             encoder.setComputePipelineState(skinPipeline)
             encoder.setBuffer(buffers.guideBuffer, offset: 0, index: 0)
             encoder.setBuffer(buffers.sourcePointBuffer, offset: 0, index: 1)
-            encoder.setBuffer(buffers.jointBuffer, offset: 0, index: 2)
+            encoder.setBuffer(jointBuffer, offset: 0, index: 2)
             encoder.setBytes(&frameU, length: MemoryLayout<HairStrandFrameUniformsGPU>.stride, index: 3)
-            encoder.setBuffer(buffers.skinnedPointBuffer, offset: 0, index: 4)
+            encoder.setBuffer(skinnedPointBuffer, offset: 0, index: 4)
 
             let tg = MTLSize(width: min(64, buffers.guideCount), height: 1, depth: 1)
             let groups = MTLSize(width: (buffers.guideCount + tg.width - 1) / tg.width, height: 1, depth: 1)
@@ -404,7 +425,8 @@ internal final class VRMHairStrandSystem {
     func encodeShadowsLocked(
         encoder: MTLRenderCommandEncoder,
         model: VRMModel,
-        shadowViewProjection: float4x4
+        shadowViewProjection: float4x4,
+        frameSlot: Int
     ) {
         guard let shadowPipeline = strandShadowMeshPipeline,
               let shadowDepth = shadowDepthStencilState else { return }
@@ -412,6 +434,7 @@ internal final class VRMHairStrandSystem {
         for instance in instances where !instance.isHidden {
             guard let buffers = uploadedByHandle[instance.handle],
                   var frameU = frameUniformsByHandle[instance.handle] else { continue }
+            let skinnedPointBuffer = buffers.skinnedPointBuffers[buffers.slotIndex(for: frameSlot)]
             frameU.shadowViewProjection = shadowViewProjection
             frameUniformsByHandle[instance.handle] = frameU
 
@@ -423,7 +446,7 @@ internal final class VRMHairStrandSystem {
             encoder.setObjectBytes(&frameU, length: MemoryLayout<HairStrandFrameUniformsGPU>.stride, index: 2)
 
             encoder.setMeshBuffer(buffers.guideBuffer, offset: 0, index: 0)
-            encoder.setMeshBuffer(buffers.skinnedPointBuffer, offset: 0, index: 1)
+            encoder.setMeshBuffer(skinnedPointBuffer, offset: 0, index: 1)
             encoder.setMeshBytes(&frameU, length: MemoryLayout<HairStrandFrameUniformsGPU>.stride, index: 2)
 
             encoder.drawMeshThreadgroups(
@@ -440,9 +463,12 @@ internal final class VRMHairStrandSystem {
         encoder: MTLRenderCommandEncoder,
         model: VRMModel,
         profile: VRMHairQualityProfile,
+        viewMatrix: float4x4,
+        projectionMatrix: float4x4,
         shadowTexture: MTLTexture?,
         shadowViewProjection: float4x4,
-        shadowTexelSize: Float
+        shadowTexelSize: Float,
+        frameSlot: Int
     ) {
         guard isMeshShaderSupported,
               profile.enableMeshShaderStrands,
@@ -451,10 +477,17 @@ internal final class VRMHairStrandSystem {
               let depthState = depthStencilState,
               let shadowTexture else { return }
 
+        let cameraPos = Uniforms.extractCameraWorldPosition(from: viewMatrix)
+        let vp = simd_mul(projectionMatrix, viewMatrix)
         let instances = model.hairStrandInstances
         for instance in instances where !instance.isHidden {
             guard let buffers = uploadedByHandle[instance.handle],
                   var frameU = frameUniformsByHandle[instance.handle] else { continue }
+            let skinnedPointBuffer = buffers.skinnedPointBuffers[buffers.slotIndex(for: frameSlot)]
+            frameU.viewMatrix = viewMatrix
+            frameU.projectionMatrix = projectionMatrix
+            frameU.viewProjectionMatrix = vp
+            frameU.cameraPosAndDensity = SIMD4<Float>(cameraPos, profile.strandDensityScale)
             frameU.shadowViewProjection = shadowViewProjection
             frameU.groundAmbientAndTexel.w = shadowTexelSize
 
@@ -463,11 +496,11 @@ internal final class VRMHairStrandSystem {
             encoder.setCullMode(.none)
 
             encoder.setObjectBuffer(buffers.guideBuffer, offset: 0, index: 0)
-            encoder.setObjectBuffer(buffers.skinnedPointBuffer, offset: 0, index: 1)
+            encoder.setObjectBuffer(skinnedPointBuffer, offset: 0, index: 1)
             encoder.setObjectBytes(&frameU, length: MemoryLayout<HairStrandFrameUniformsGPU>.stride, index: 2)
 
             encoder.setMeshBuffer(buffers.guideBuffer, offset: 0, index: 0)
-            encoder.setMeshBuffer(buffers.skinnedPointBuffer, offset: 0, index: 1)
+            encoder.setMeshBuffer(skinnedPointBuffer, offset: 0, index: 1)
             encoder.setMeshBytes(&frameU, length: MemoryLayout<HairStrandFrameUniformsGPU>.stride, index: 2)
 
             encoder.setFragmentBytes(&frameU, length: MemoryLayout<HairStrandFrameUniformsGPU>.stride, index: 0)
