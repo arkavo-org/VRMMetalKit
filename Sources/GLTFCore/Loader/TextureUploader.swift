@@ -201,8 +201,12 @@ public enum TextureUploader {
         ) else { return nil }
 
         var buffer = vImage_Buffer()
+        // kvImageDoNotTile: vImage's internal tiling fans out to worker threads
+        // with no QoS class, and the loading thread (user-initiated) blocks on
+        // them — a priority inversion the Thread Performance Checker flags.
+        // Callers already parallelize across textures, so stay on this thread.
         let status = vImageBuffer_InitWithCGImage(&buffer, &format, nil, cgImage,
-                                                  vImage_Flags(kvImageNoFlags))
+                                                  vImage_Flags(kvImageDoNotTile))
         guard status == kvImageNoError, let data = buffer.data else { return nil }
         defer { free(data) }
 
@@ -292,7 +296,7 @@ public enum TextureUploader {
                                    height: vImagePixelCount(height),
                                    width: vImagePixelCount(width),
                                    rowBytes: width * 4)
-        let status = vImageUnpremultiplyData_RGBA8888(&buffer, &buffer, vImage_Flags(kvImageNoFlags))
+        let status = vImageUnpremultiplyData_RGBA8888(&buffer, &buffer, vImage_Flags(kvImageDoNotTile))
         guard status == kvImageNoError else { return nil }
 
         return finalize(

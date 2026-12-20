@@ -40,7 +40,7 @@ enum TexturePixels {
                 throw ReviewError("Image \(source) could not be decoded.")
             }
             var buffer = vImage_Buffer()
-            guard vImageBuffer_InitWithCGImage(&buffer, &format, nil, image, vImage_Flags(kvImageNoFlags)) == kvImageNoError,
+            guard vImageBuffer_InitWithCGImage(&buffer, &format, nil, image, vImage_Flags(kvImageDoNotTile)) == kvImageNoError,
                   let data = buffer.data else { throw ReviewError("Image \(source) could not be converted to RGBA8.") }
             defer { free(data) }
             result[index] = .rgba8(
