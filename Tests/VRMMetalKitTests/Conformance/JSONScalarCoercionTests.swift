@@ -21,6 +21,20 @@ import XCTest
 /// test pins down the canonical reader so the bug class can't return.
 final class JSONScalarCoercionTests: XCTestCase {
 
+    func testNestedExtensionValuesKeepTheirJSONTypes() throws {
+        let json = #"[{"node":9007199254740993,"offset":[0,-0.25,1],"active":true,"label":"2","extra":null}]"#
+        let decoded = try JSONDecoder().decode(AnyCodable.self, from: Data(json.utf8))
+        let object = try XCTUnwrap((decoded.value as? [[String: Any]])?.first)
+        XCTAssertEqual(object["node"] as? Int, 9_007_199_254_740_993)
+        let offset = try XCTUnwrap(object["offset"] as? [Any])
+        XCTAssertEqual(offset[0] as? Int, 0)
+        XCTAssertEqual(offset[1] as? Double, -0.25)
+        XCTAssertEqual(offset[2] as? Int, 1)
+        XCTAssertEqual(object["active"] as? Bool, true)
+        XCTAssertEqual(object["label"] as? String, "2")
+        XCTAssertTrue(object["extra"] is NSNull)
+    }
+
     func testParseFloatValueAcceptsIntFromAnyCodable() {
         let parser = VRMExtensionParser()
         // AnyCodable decodes JSON `1` and JSON `1.0` both as raw Swift Int.

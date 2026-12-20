@@ -379,9 +379,8 @@ public struct GLTFMorphTarget: Codable, @unchecked Sendable {
 ///
 /// Used to preserve unknown extension payloads (`VRMC_*`, `KHR_*`) on
 /// ``GLTFDocument/extensions``, ``GLTFNode/extensions``, and similar fields.
-/// Decoding checks for `null` first, then tries `Bool`, `Int`, `Double`,
-/// `Float`, `String`, dictionary, and array; JSON `null` and unrecognised
-/// types both decode as `NSNull`.
+/// Whole numbers decode as `Int` when representable. JSON `null` and
+/// unrecognised types both decode as `NSNull`.
 public struct AnyCodable: Codable, @unchecked Sendable {
     /// Decoded JSON value. Concrete types are `Bool`, `Int`, `Double`, `Float`, `String`, `[String: Any]`, `[Any]`, or `NSNull`.
     public let value: Any
@@ -433,9 +432,26 @@ public struct AnyCodable: Codable, @unchecked Sendable {
 
     /// Decodes any JSON scalar, array, or object directly without intermediate wrapper collections.
     public init(from decoder: Decoder) throws {
+        // Most extension leaves are indices, weights or vector components.
+        // Avoid throwing two container type mismatches for each number.
+        if let scalar = try? decoder.singleValueContainer() {
+            if scalar.decodeNil() {
+                value = NSNull()
+                return
+            }
+            if let intValue = try? scalar.decode(Int.self) {
+                value = intValue
+                return
+            }
+            if let doubleValue = try? scalar.decode(Double.self) {
+                value = doubleValue
+                return
+            }
+        }
         if let keyed = try? decoder.container(keyedBy: AnyCodingKey.self) {
-            var dict = [String: Any](minimumCapacity: keyed.allKeys.count)
-            for key in keyed.allKeys {
+            let keys = keyed.allKeys
+            var dict = [String: Any](minimumCapacity: keys.count)
+            for key in keys {
                 dict[key.stringValue] = try keyed.decode(AnyCodable.self, forKey: key).value
             }
             value = dict
@@ -453,13 +469,7 @@ public struct AnyCodable: Codable, @unchecked Sendable {
             return
         }
         let container = try decoder.singleValueContainer()
-        if container.decodeNil() {
-            value = NSNull()
-        } else if let intValue = try? container.decode(Int.self) {
-            value = intValue
-        } else if let doubleValue = try? container.decode(Double.self) {
-            value = doubleValue
-        } else if let stringValue = try? container.decode(String.self) {
+        if let stringValue = try? container.decode(String.self) {
             value = stringValue
         } else if let boolValue = try? container.decode(Bool.self) {
             value = boolValue

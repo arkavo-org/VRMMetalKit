@@ -198,6 +198,49 @@ final class ViewingPerfAPITests: XCTestCase {
         XCTAssertGreaterThan(compactOverlaps["happy"] ?? 0, 0.4)
     }
 
+    func testRepeatedMorphAccessorsShareBlocksButKeepTargetSlots() async throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("Metal device unavailable")
+        }
+        let count = 65
+        var deltas = [Float](repeating: 0, count: count * 3)
+        deltas[64 * 3] = 0.25
+        let bytes = deltas.withUnsafeBytes { Data($0) }
+        let document = GLTFDocument(
+            asset: GLTFAsset(),
+            buffers: [.init(byteLength: bytes.count)],
+            bufferViews: [.init(buffer: 0, byteLength: bytes.count)],
+            accessors: [
+                .init(componentType: 5126, count: count, type: "VEC3"),
+                .init(bufferView: 0, componentType: 5126, count: count, type: "VEC3"),
+            ]
+        )
+        let source = GLTFPrimitive(attributes: ["POSITION": 0], targets: [
+            .init(position: 0), .init(position: 1), .init(position: 0),
+            .init(position: 1, normal: 0), .init(normal: 1),
+        ])
+        for retain in [false, true] {
+            let primitive = try await VRMPrimitive.load(
+                from: source, document: document, device: device,
+                bufferLoader: BufferLoader(document: document, binaryData: bytes),
+                retainCPUMorphDeltas: retain
+            )
+            XCTAssertEqual(primitive.morphTargetCount, 5)
+            XCTAssertEqual(primitive.morphPhysicalBlockCount, 1)
+            XCTAssertEqual(primitive.nonZeroMorphMask, [false, true, false, true, false])
+            for index in [1, 3] {
+                XCTAssertEqual(primitive.morphPositionDelta(targetIndex: index, vertexIndex: 0), .zero)
+                XCTAssertEqual(primitive.morphPositionDelta(targetIndex: index, vertexIndex: 64), [0.25, 0, 0])
+            }
+            XCTAssertEqual(primitive.morphPositionDelta(targetIndex: 2, vertexIndex: 64), .zero)
+            if retain {
+                XCTAssertNil(primitive.morphTargets[1].normalDeltas)
+                XCTAssertEqual(primitive.morphTargets[3].normalDeltas?[64], .zero)
+                XCTAssertEqual(primitive.morphTargets[4].normalDeltas?[64], [0.25, 0, 0])
+            }
+        }
+    }
+
     func testUploadIndicesPopulatesIndexBufferAndMetadata() throws {
         guard let device = MTLCreateSystemDefaultDevice() else {
             throw XCTSkip("Metal device unavailable")

@@ -351,27 +351,43 @@ public final class BufferLoader: @unchecked Sendable {
             // CRITICAL FIX: Use the bufferView's byteStride for interleaved vertex attributes.
             let stride = bufferView.byteStride ?? bytesPerElement(componentType: accessor.componentType, accessorType: accessor.type)
 
-            // Fast path: tightly-packed UNSIGNED_INT with no sparse overrides
-            // is one bulk copy — the per-scalar loop below only runs for
-            // strided/widened/sparse accessors.
+            // Packed joint and index streams can widen in one pass over the
+            // validated view. The GLB slice and accessor need not be aligned.
+            let scalarCount = accessor.count * components
             if accessor.sparse == nil,
                accessor.componentType == 5125, // UNSIGNED_INT
                stride == components * MemoryLayout<UInt32>.size,
                accessor.count > 0,
-               combinedOffset + accessor.count * components * MemoryLayout<UInt32>.size <= data.count {
-                var packed = [UInt32](repeating: 0, count: accessor.count * components)
+               combinedOffset + scalarCount * MemoryLayout<UInt32>.size <= data.count {
+                var packed = [UInt32](repeating: 0, count: scalarCount)
                 packed.withUnsafeMutableBytes { dst in
                     data.withUnsafeBytes { src in
                         dst.baseAddress!.copyMemory(
                             from: src.baseAddress! + combinedOffset,
-                            byteCount: accessor.count * components * MemoryLayout<UInt32>.size
+                            byteCount: scalarCount * MemoryLayout<UInt32>.size
                         )
                     }
                 }
                 result = packed
+            } else if stride == components * componentSize,
+                      accessor.componentType == 5123 || accessor.componentType == 5121 {
+                result = data.withUnsafeBytes { source in
+                    var packed = [UInt32](repeating: 0, count: scalarCount)
+                    if accessor.componentType == 5123 {
+                        for i in packed.indices {
+                            packed[i] = UInt32(source.loadUnaligned(
+                                fromByteOffset: combinedOffset + i * 2, as: UInt16.self))
+                        }
+                    } else {
+                        for i in packed.indices {
+                            packed[i] = UInt32(source[combinedOffset + i])
+                        }
+                    }
+                    return packed
+                }
             } else {
                 result = []
-                result.reserveCapacity(accessor.count * components)
+                result.reserveCapacity(scalarCount)
                 for i in 0..<accessor.count {
                     let elementOffset = combinedOffset + (i * stride)
                     for j in 0..<components {

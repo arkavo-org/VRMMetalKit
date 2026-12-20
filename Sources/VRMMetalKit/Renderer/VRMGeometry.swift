@@ -655,16 +655,21 @@ public final class VRMPrimitive: @unchecked Sendable {
         // without allocating temporary [SIMD3<Float>] arrays or decoding unread normal accessors when retainCPUMorphDeltas is false.
         if let gltfTargets = gltfPrimitive.targets, !gltfTargets.isEmpty {
             let needCPU = retainCPUMorphDeltas || device == nil
-            var rawTargetFloats: [[Float]?] = []
-            rawTargetFloats.reserveCapacity(gltfTargets.count)
+            var firstTargetByPosition: [Int: Int] = [:]
+            var positionsByTarget: [MorphPositions] = []
+            positionsByTarget.reserveCapacity(gltfTargets.count)
             primitive.morphTargets.reserveCapacity(gltfTargets.count)
 
             for (targetIndex, target) in gltfTargets.enumerated() {
                 let name = targetNames?[safe: targetIndex].flatMap { $0.isEmpty ? nil : $0 }
                 var morphTarget = VRMMorphTarget(name: name ?? "target_\(targetIndex)")
-                if let positionAccessor = target.position {
+                if let positionAccessor = target.position, let first = firstTargetByPosition[positionAccessor] {
+                    positionsByTarget.append(.shared(first))
+                    morphTarget.positionDeltas = primitive.morphTargets[first].positionDeltas
+                } else if let positionAccessor = target.position {
+                    firstTargetByPosition[positionAccessor] = targetIndex
                     let deltaPositions = try bufferLoader.loadAccessorAsFloat(positionAccessor)
-                    rawTargetFloats.append(deltaPositions)
+                    positionsByTarget.append(.values(deltaPositions))
                     if needCPU {
                         let deltaCount = (deltaPositions.count / 3) * 3
                         var vecs = [SIMD3<Float>]()
@@ -675,7 +680,7 @@ public final class VRMPrimitive: @unchecked Sendable {
                         morphTarget.positionDeltas = vecs
                     }
                 } else {
-                    rawTargetFloats.append(nil)
+                    positionsByTarget.append(.empty)
                 }
                 if needCPU, let normalAccessor = target.normal {
                     let deltaNormals = try bufferLoader.loadAccessorAsFloat(normalAccessor)
@@ -691,7 +696,7 @@ public final class VRMPrimitive: @unchecked Sendable {
             }
             primitive._morphTargetCount = primitive.morphTargets.count
             if let device = device, vCount > 0 {
-                primitive.buildBlockSparseMorphBuffersFromRawFloats(rawTargetFloats, device: device)
+                primitive.buildBlockSparseMorphBuffers(positionsByTarget, device: device)
             }
         }
 
@@ -1008,8 +1013,14 @@ public final class VRMPrimitive: @unchecked Sendable {
         createSoAMorphBuffers(device: device)
     }
 
-    internal func buildBlockSparseMorphBuffersFromRawFloats(_ rawTargetFloats: [[Float]?], device: MTLDevice) {
-        let morphCount = rawTargetFloats.count
+    private enum MorphPositions {
+        case empty
+        case values([Float])
+        case shared(Int)
+    }
+
+    private func buildBlockSparseMorphBuffers(_ positionsByTarget: [MorphPositions], device: MTLDevice) {
+        let morphCount = positionsByTarget.count
         guard morphCount > 0, vertexCount > 0 else { return }
 
         let blocksPerTarget = (vertexCount + 63) / 64
@@ -1018,8 +1029,16 @@ public final class VRMPrimitive: @unchecked Sendable {
         var packedBlocks: [VRMPackedMorphDelta] = []
         var physBlockCount: UInt32 = 0
 
-        for morphIdx in 0..<morphCount {
-            guard let floats = rawTargetFloats[morphIdx], !floats.isEmpty else { continue }
+        for (morphIdx, positions) in positionsByTarget.enumerated() {
+            // Targets keep independent weights and masks, but identical POSITION
+            // accessors can reference the same immutable physical blocks.
+            if case .shared(let first) = positions {
+                for b in 0..<blocksPerTarget {
+                    blockMap[morphIdx * blocksPerTarget + b] = blockMap[first * blocksPerTarget + b]
+                }
+                continue
+            }
+            guard case .values(let floats) = positions, !floats.isEmpty else { continue }
             let availVerts = min(floats.count / 3, vertexCount)
             floats.withUnsafeBufferPointer { src in
                 for b in 0..<blocksPerTarget {
@@ -1037,7 +1056,6 @@ public final class VRMPrimitive: @unchecked Sendable {
                     guard nonZero else { continue }
                     blockMap[morphIdx * blocksPerTarget + b] = physBlockCount
                     physBlockCount &+= 1
-                    packedBlocks.reserveCapacity(packedBlocks.count + 64)
                     for lane in 0..<64 {
                         let v = vStart + lane
                         if v < availVerts {
@@ -1090,7 +1108,6 @@ public final class VRMPrimitive: @unchecked Sendable {
                 guard nonZero else { continue }
                 blockMap[morphIdx * blocksPerTarget + b] = physBlockCount
                 physBlockCount &+= 1
-                packedBlocks.reserveCapacity(packedBlocks.count + 64)
                 for lane in 0..<64 {
                     let v = vStart + lane
                     if v < availVerts {
