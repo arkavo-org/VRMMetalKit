@@ -204,7 +204,7 @@ public struct BenchmarkReport: Codable, Equatable, Sendable {
         self.crowd = crowd
     }
 
-    /// Median of three independent trials per statistic. Counts stay per trial.
+    /// Median of three independent trials per statistic, including the sample count.
     /// Validate before aggregation so an incomplete trial cannot disappear as an outlier.
     package static func medianRenderReport(_ trials: [BenchmarkReport]) -> BenchmarkReport? {
         guard trials.count == 3, let first = trials.first, first.config.mode == "render",
@@ -214,15 +214,22 @@ public struct BenchmarkReport: Codable, Equatable, Sendable {
                       && BenchmarkComparison.compare(baseline: first, current: trial).invalidReason == nil
               }) else { return nil }
 
+        // The render loop samples every frame. Tracker phases only record frames
+        // they ran on and keep a bounded history, even in longer trials.
+        let tracked = Set(PerformanceTracker.Phase.allCases.filter { $0 != .total }.map { "\($0)" })
+        let frames = first.input.frames
         var summary: [String: FrameStatsSnapshot] = [:]
         for key in first.stats.keys {
             let samples = trials.compactMap { $0.stats[key] }
-            guard samples.allSatisfy({ $0.count == first.input.frames && $0.medianMs.isFinite &&
-                $0.medianMs >= 0 && $0.p95Ms.isFinite && $0.p95Ms >= $0.medianMs }) else { return nil }
-            func median(_ field: KeyPath<FrameStatsSnapshot, Double>) -> Double {
+            let minimumCount = tracked.contains(key) ? 1 : frames
+            guard samples.allSatisfy({
+                (minimumCount...frames).contains($0.count) && $0.medianMs.isFinite &&
+                    $0.medianMs >= 0 && $0.p95Ms.isFinite && $0.p95Ms >= $0.medianMs
+            }) else { return nil }
+            func median<T: Comparable>(_ field: KeyPath<FrameStatsSnapshot, T>) -> T {
                 samples.map { $0[keyPath: field] }.sorted()[1]
             }
-            summary[key] = .init(count: first.input.frames, minMs: median(\.minMs),
+            summary[key] = .init(count: median(\.count), minMs: median(\.minMs),
                                  medianMs: median(\.medianMs), meanMs: median(\.meanMs),
                                  p95Ms: median(\.p95Ms), p99Ms: median(\.p99Ms),
                                  maxMs: median(\.maxMs), stddevMs: median(\.stddevMs))

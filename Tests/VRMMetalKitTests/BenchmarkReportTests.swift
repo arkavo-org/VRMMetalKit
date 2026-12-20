@@ -107,6 +107,44 @@ final class BenchmarkReportTests: XCTestCase {
         XCTAssertFalse(BenchmarkComparison.compare(baseline: a, current: summary).passed)
     }
 
+    func testRenderSummaryRetainsCappedAndIntermittentPhaseCounts() throws {
+        let base = makeReport(label: "base", render: (1, 2), encode: (1, 2))
+        let trials = [24, 7, 19].map { readbacks in
+            BenchmarkReport(timestamp: base.timestamp, label: "long",
+                            input: .init(vrm: base.input.vrm, vrma: nil, frames: 1_000, warmup: 30),
+                            config: base.config, system: base.system, stats: [
+                                "render": makeStats(median: 1, p95: 2, count: 1_000),
+                                "encode": makeStats(median: 1, p95: 2, count: 1_000),
+                                "commandEncode": makeStats(median: 0.2, p95: 0.3, count: 600),
+                                "springReadback": makeStats(median: 0.1, p95: 0.2, count: readbacks)
+                            ])
+        }
+        let summary = try XCTUnwrap(BenchmarkReport.medianRenderReport(trials))
+        XCTAssertEqual(summary.stats["render"]?.count, 1_000)
+        XCTAssertEqual(summary.stats["encode"]?.count, 1_000)
+        XCTAssertEqual(summary.stats["commandEncode"]?.count, 600)
+        XCTAssertEqual(summary.stats["springReadback"]?.count, 19)
+        XCTAssertTrue(BenchmarkComparison.compare(baseline: trials[0], current: summary).passed)
+    }
+
+    func testRenderSummaryRejectsInvalidCountsEvenInOneTrial() {
+        let base = makeReport(label: "base", render: (1, 2), encode: (1, 2))
+        func trial(_ key: String, _ count: Int) -> BenchmarkReport {
+            var stats = base.stats
+            stats[key] = makeStats(median: 1, p95: 2, count: count)
+            return BenchmarkReport(timestamp: base.timestamp, label: "trial", input: base.input,
+                                   config: base.config, system: base.system, stats: stats)
+        }
+        for key in ["render", "animation", "encode", "wait", "cpuBudget"] {
+            let full = trial(key, 500)
+            XCTAssertNil(BenchmarkReport.medianRenderReport([full, trial(key, 499), full]))
+        }
+        let partial = trial("morphActiveSet", 12)
+        for badCount in [-1, 0, 501] {
+            XCTAssertNil(BenchmarkReport.medianRenderReport([partial, trial("morphActiveSet", badCount), partial]))
+        }
+    }
+
     func testRenderSummaryRejectsAnInvalidOrIncomparableTrial() {
         let a = makeReport(label: "a", render: (1, 2), encode: (1, 2))
         let invalid = makeReport(label: "bad", render: (0, 1), encode: (1, 2))

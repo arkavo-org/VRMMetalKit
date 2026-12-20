@@ -506,9 +506,12 @@ let metrics = renderer.getPerformanceMetrics()  // fps, p50/p95/p99 frame time,
 ```
 - Run `make bench-baseline` on a known-good revision, then `make bench-gate`
   on the candidate with the same workload. Each command runs three independent
-  processes and takes the median of each reported metric. A missing phase or
-  incomplete trial fails before aggregation. The median and p95 regression
-  limits remain 10% and 15%. Each Mac and OS build gets its own
+  processes and takes the median of each reported metric. All three trials
+  must report the same phases. Render, animation, encode, wait and CPU budget
+  timings cover every measured frame. Each tracker phase keeps its last 600
+  samples and only records frames where it ran. Its summary count is the
+  median number of retained samples across the three trials.
+  The median and p95 regression limits remain 10% and 15%. Each Mac and OS build gets its own
   ignored file in `baselines/local/`. A missing or incompatible reference fails
   the gate. After an OS update, rebuild the known-good revision first.
   On the dedicated performance machine set `BENCH_BASELINE=baselines/baseline.json`
