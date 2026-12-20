@@ -118,6 +118,7 @@ extension BenchmarkOptions {
 func usage() {
     print("""
     Usage: VRMBenchmark <path-to-vrm> [options]
+           VRMBenchmark --render-summary A.json B.json C.json (--json OUT | --baseline REF)
 
     Runs N frames of drawOffscreen against a VRM model and reports
     CPU frame-time percentiles plus renderer counters.
@@ -665,9 +666,35 @@ func runPipelineBaseline(device: MTLDevice, label: String, archiveDir: String?) 
     """)
 }
 
+/// Offline comparison uses the same validation, thresholds and exit codes as a live run.
+private func summarizeRenderTrials(_ args: [String]) -> Int32 {
+    guard args.count == 7, Set(args[2...4]).count == 3, ["--json", "--baseline"].contains(args[5]) else {
+        usage()
+        return 1
+    }
+    do {
+        let reports = try args[2...4].map {
+            try BenchmarkReport.decode(from: Data(contentsOf: URL(fileURLWithPath: $0)))
+        }
+        guard let summary = BenchmarkReport.medianRenderReport(reports) else {
+            print("Invalid render trials. Use three complete runs on the same machine with identical inputs and phases.")
+            return 1
+        }
+        var opts = BenchmarkOptions()
+        if args[5] == "--json" { opts.jsonOutPath = args[6] } else { opts.baselinePath = args[6] }
+        return finalizeReport(opts: opts, report: summary)
+    } catch {
+        print("Could not read render trials. \(error.localizedDescription)")
+        return 1
+    }
+}
+
 struct VRMBenchmarkCLI {
     @MainActor
     static func main() async {
+        if CommandLine.arguments.dropFirst().first == "--render-summary" {
+            exit(summarizeRenderTrials(CommandLine.arguments))
+        }
         guard let opts = parseArguments() else {
             exit(CommandLine.arguments.contains("--baseline") ? 1 : 0)
         }

@@ -281,16 +281,26 @@ bench-crowd:
 	@swift build -c release --product VRMBenchmark
 	@.build/release/VRMBenchmark $(BENCH_VRM) --mode crowd --avatar-count $(BENCH_CROWD_COUNT) --vrma $(BENCH_VRMA) --spring-bone --fps 60 --frames $(BENCH_FRAMES) --warmup $(BENCH_WARMUP) --crowd-policy $(BENCH_CROWD_POLICY) --json $(BENCH_CROWD_OUT)
 
+# Independent processes keep setup and warmup identical on both sides.
+define bench_render_trials
+	@set -eu; trials=$$(mktemp -d); \
+	trap 'rm -f "$$trials/1.json" "$$trials/2.json" "$$trials/3.json"; rmdir "$$trials"' EXIT; \
+	for i in 1 2 3; do \
+		.build/release/VRMBenchmark "$(BENCH_VRM)" $(BENCH_ARGS) --label "$(1)-$$(git rev-parse --short HEAD)" --json "$$trials/$$i.json"; \
+	done; \
+	.build/release/VRMBenchmark --render-summary "$$trials/1.json" "$$trials/2.json" "$$trials/3.json" $(2) "$(BENCH_BASELINE)"
+endef
+
 bench-baseline:
 	@swift build -c release --product VRMBenchmark
 	@mkdir -p "$$(dirname "$(BENCH_BASELINE)")"
-	@.build/release/VRMBenchmark "$(BENCH_VRM)" $(BENCH_ARGS) --label "baseline-$$(git rev-parse --short HEAD)" --json "$(BENCH_BASELINE)"
+	$(call bench_render_trials,baseline,--json)
 	@echo "Recorded $(BENCH_BASELINE)"
 
 bench-gate:
 	@test -s "$(BENCH_BASELINE)" || { echo "Missing $(BENCH_BASELINE). Run make bench-baseline on a known-good revision on this Mac, or set BENCH_BASELINE." >&2; exit 1; }
 	@swift build -c release --product VRMBenchmark
-	@.build/release/VRMBenchmark "$(BENCH_VRM)" $(BENCH_ARGS) --label "gate-$$(git rev-parse --short HEAD)" --baseline "$(BENCH_BASELINE)"
+	$(call bench_render_trials,gate,--baseline)
 
 # Hotspot-shaped bench: a static avatar's per-frame CPU is too small to move
 # any single phase measurably, so amplify the code under review by piling on

@@ -204,6 +204,33 @@ public struct BenchmarkReport: Codable, Equatable, Sendable {
         self.crowd = crowd
     }
 
+    /// Median of three independent trials per statistic. Counts stay per trial.
+    /// Validate before aggregation so an incomplete trial cannot disappear as an outlier.
+    package static func medianRenderReport(_ trials: [BenchmarkReport]) -> BenchmarkReport? {
+        guard trials.count == 3, let first = trials.first, first.config.mode == "render",
+              trials.allSatisfy({ trial in
+                  trial.crowd == nil && workloadsMatch(baseline: first, current: trial)
+                      && trial.stats.keys == first.stats.keys
+                      && BenchmarkComparison.compare(baseline: first, current: trial).invalidReason == nil
+              }) else { return nil }
+
+        var summary: [String: FrameStatsSnapshot] = [:]
+        for key in first.stats.keys {
+            let samples = trials.compactMap { $0.stats[key] }
+            guard samples.allSatisfy({ $0.count == first.input.frames && $0.medianMs.isFinite &&
+                $0.medianMs >= 0 && $0.p95Ms.isFinite && $0.p95Ms >= $0.medianMs }) else { return nil }
+            func median(_ field: KeyPath<FrameStatsSnapshot, Double>) -> Double {
+                samples.map { $0[keyPath: field] }.sorted()[1]
+            }
+            summary[key] = .init(count: first.input.frames, minMs: median(\.minMs),
+                                 medianMs: median(\.medianMs), meanMs: median(\.meanMs),
+                                 p95Ms: median(\.p95Ms), p99Ms: median(\.p99Ms),
+                                 maxMs: median(\.maxMs), stddevMs: median(\.stddevMs))
+        }
+        return .init(timestamp: first.timestamp, label: "\(first.label) (median of 3)",
+                     input: first.input, config: first.config, system: first.system, stats: summary)
+    }
+
     /// Encodes the report as pretty JSON with sorted keys and ISO-8601 timestamps.
     public func encodeJSON() throws -> Data {
         let encoder = JSONEncoder()

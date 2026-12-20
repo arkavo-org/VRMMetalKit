@@ -95,6 +95,33 @@ final class BenchmarkReportTests: XCTestCase {
 
     // MARK: - Comparator: pass cases
 
+    func testRenderSummaryUsesMedianOfEachMetricAndStillRejectsRepeatRegressions() throws {
+        let a = makeReport(label: "a", render: (1, 2), encode: (1, 2))
+        let b = makeReport(label: "b", render: (1.05, 2.1), encode: (1.5, 2.1))
+        let c = makeReport(label: "c", render: (4, 6), encode: (1.2, 4))
+        let summary = try XCTUnwrap(BenchmarkReport.medianRenderReport([a, b, c]))
+        XCTAssertEqual(summary.stats["render"]?.medianMs, 1.05)
+        XCTAssertEqual(summary.stats["encode"]?.medianMs, 1.2)
+        XCTAssertEqual(summary.stats["encode"]?.p95Ms, 2.1)
+        XCTAssertEqual(summary.stats["render"]?.count, 500)
+        XCTAssertFalse(BenchmarkComparison.compare(baseline: a, current: summary).passed)
+    }
+
+    func testRenderSummaryRejectsAnInvalidOrIncomparableTrial() {
+        let a = makeReport(label: "a", render: (1, 2), encode: (1, 2))
+        let invalid = makeReport(label: "bad", render: (0, 1), encode: (1, 2))
+        let foreign = BenchmarkReport(timestamp: a.timestamp, label: "other", input: a.input,
+                                      config: a.config, system: .init(os: "macOS", host: "other"), stats: a.stats)
+        var stats = a.stats
+        stats["encode"] = nil
+        let missing = BenchmarkReport(timestamp: a.timestamp, label: "bad", input: a.input,
+                                      config: a.config, system: a.system, stats: stats)
+        for trial in [invalid, foreign, missing] {
+            XCTAssertNil(BenchmarkReport.medianRenderReport([a, trial, a]))
+        }
+        XCTAssertNil(BenchmarkReport.medianRenderReport([a, a]))
+    }
+
     func testDifferentMachineRequiresItsOwnReference() throws {
         let base = makeReport(label: "base", render: (1, 2), encode: (1, 2))
         for system in [BenchmarkReport.System(os: "macOS", host: "other"),
