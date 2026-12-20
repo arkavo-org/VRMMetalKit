@@ -4600,11 +4600,15 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
                     shadowViewProjection: hairShadowPass?.lastShadowViewProjection ?? matrix_identity_float4x4,
                     shadowTexelSize: isHairShadowReceiver ? (hairShadowPass?.activeShadowTexelSize ?? 0) : 0
                 )
-                encoder.setFragmentBytes(&hairExt, length: MemoryLayout<HairExtensionUniforms>.stride, index: 10)
+                encoder.setFragmentBytes(
+                    &hairExt,
+                    length: MemoryLayout<HairExtensionUniforms>.stride,
+                    index: ResourceIndices.hairExtensionUniforms
+                )
             }
             if isHairShadowReceiver || config.resolvedHairProfile.enableHairShadow {
                 if let shadowTex = ensureHairShadowPassIfNeeded()?.effectiveShadowTexture {
-                    encoderStateCache.setFragmentTexture(encoder, shadowTex, index: 10)
+                    encoderStateCache.setFragmentTexture(encoder, shadowTex, index: ResourceIndices.hairShadowMapTexture)
                 }
             }
 
@@ -5642,6 +5646,9 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
             shadowTexelSize: hairShadowPass?.activeShadowTexelSize ?? 0,
             frameSlot: currentUniformBufferIndex
         )
+        // Clear fragment texture slot 0 so subsequent textureless MToon draws (e.g. MASK A2C
+        // fallback pipelines where baseColorTexture stays live) never inherit the depth shadow map.
+        encoder.setFragmentTexture(nil, index: ResourceIndices.baseColorTexture)
         encoderStateCache.reset()
         lastPipelineState = nil
     }

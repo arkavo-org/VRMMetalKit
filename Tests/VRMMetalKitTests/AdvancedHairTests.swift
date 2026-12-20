@@ -582,7 +582,7 @@ final class AdvancedHairTests: XCTestCase {
     /// Builds a self-contained VRM 1.0 head + face + hair card GLB in memory so CI runners
     /// exercise every GPU hair tier, shadow map, dye, and Ultra mesh-shader strand path
     /// without depending on external avatar files.
-    private func makeSyntheticRenderableHeadVRM() throws -> Data {
+    private func makeSyntheticRenderableHeadVRM(includeTexturelessMaskOverlay: Bool = false) throws -> Data {
         // Face quad at z = 0.08 (y in [1.45, 1.65]), Hair bangs quad in front at z = 0.11 (y in [1.56, 1.68]).
         let positions: [Float] = [
             // Face (verts 0..3)
@@ -641,6 +641,89 @@ final class AdvancedHairTests: XCTestCase {
         let hIdxV = appendU16(hairIdx)
         let ibmV = appendFloats(ibm)
 
+        var materials: [[String: Any]] = [
+            [
+                "name": "Face_00_SKIN",
+                "doubleSided": true,
+                "pbrMetallicRoughness": ["baseColorFactor": [0.92, 0.78, 0.68, 1.0]],
+                "extensions": [
+                    "VRMC_materials_mtoon": [
+                        "specVersion": "1.0",
+                        "shadeColorFactor": [0.72, 0.54, 0.46],
+                        "shadingToonyFactor": 0.4,
+                        "shadingShiftFactor": 0.0,
+                    ]
+                ],
+            ],
+            [
+                "name": "N00_000_Hair_00_HAIR",
+                "doubleSided": true,
+                "pbrMetallicRoughness": ["baseColorFactor": [0.10, 0.05, 0.03, 1.0]],
+                "extensions": [
+                    "VRMC_materials_mtoon": [
+                        "specVersion": "1.0",
+                        "shadeColorFactor": [0.05, 0.025, 0.015],
+                        "shadingToonyFactor": 0.6,
+                        "shadingShiftFactor": 0.0,
+                    ]
+                ],
+            ],
+        ]
+        var primitives: [[String: Any]] = [
+            [
+                "attributes": ["POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2, "JOINTS_0": 3, "WEIGHTS_0": 4],
+                "indices": 5,
+                "material": 0,
+            ],
+            [
+                "attributes": ["POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2, "JOINTS_0": 3, "WEIGHTS_0": 4],
+                "indices": 6,
+                "material": 1,
+            ],
+        ]
+        if includeTexturelessMaskOverlay {
+            materials.append([
+                "name": "Accessory_MASK_Overlay",
+                "alphaMode": "MASK",
+                "alphaCutoff": 0.5,
+                "doubleSided": true,
+                "pbrMetallicRoughness": ["baseColorFactor": [0.85, 0.20, 0.30, 1.0]],
+                "extensions": [
+                    "VRMC_materials_mtoon": [
+                        "specVersion": "1.0",
+                        "renderQueueOffsetNumber": 60,
+                        "shadeColorFactor": [0.55, 0.12, 0.20],
+                        "shadingToonyFactor": 0.5,
+                        "shadingShiftFactor": 0.0,
+                    ]
+                ],
+            ])
+            primitives.append([
+                "attributes": ["POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2, "JOINTS_0": 3, "WEIGHTS_0": 4],
+                "indices": 5,
+                "material": 2,
+            ])
+            materials.append([
+                "name": "Accessory_BLEND_Overlay",
+                "alphaMode": "BLEND",
+                "doubleSided": true,
+                "pbrMetallicRoughness": ["baseColorFactor": [0.95, 0.90, 0.80, 0.35]],
+                "extensions": [
+                    "VRMC_materials_mtoon": [
+                        "specVersion": "1.0",
+                        "shadeColorFactor": [0.65, 0.60, 0.55],
+                        "shadingToonyFactor": 0.5,
+                        "shadingShiftFactor": 0.0,
+                    ]
+                ],
+            ])
+            primitives.append([
+                "attributes": ["POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2, "JOINTS_0": 3, "WEIGHTS_0": 4],
+                "indices": 5,
+                "material": 3,
+            ])
+        }
+
         let json: [String: Any] = [
             "asset": ["version": "2.0"],
             "extensionsUsed": ["VRMC_vrm", "VRMC_materials_mtoon", "VRMC_springBone"],
@@ -665,48 +748,10 @@ final class AdvancedHairTests: XCTestCase {
                 ["name": "HeadMeshNode", "mesh": 0, "skin": 0],
             ],
             "skins": [["joints": [2], "inverseBindMatrices": 7]],
-            "materials": [
-                [
-                    "name": "Face_00_SKIN",
-                    "doubleSided": true,
-                    "pbrMetallicRoughness": ["baseColorFactor": [0.92, 0.78, 0.68, 1.0]],
-                    "extensions": [
-                        "VRMC_materials_mtoon": [
-                            "specVersion": "1.0",
-                            "shadeColorFactor": [0.72, 0.54, 0.46],
-                            "shadingToonyFactor": 0.4,
-                            "shadingShiftFactor": 0.0,
-                        ]
-                    ],
-                ],
-                [
-                    "name": "N00_000_Hair_00_HAIR",
-                    "doubleSided": true,
-                    "pbrMetallicRoughness": ["baseColorFactor": [0.10, 0.05, 0.03, 1.0]],
-                    "extensions": [
-                        "VRMC_materials_mtoon": [
-                            "specVersion": "1.0",
-                            "shadeColorFactor": [0.05, 0.025, 0.015],
-                            "shadingToonyFactor": 0.6,
-                            "shadingShiftFactor": 0.0,
-                        ]
-                    ],
-                ],
-            ],
+            "materials": materials,
             "meshes": [[
                 "name": "SyntheticHead",
-                "primitives": [
-                    [
-                        "attributes": ["POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2, "JOINTS_0": 3, "WEIGHTS_0": 4],
-                        "indices": 5,
-                        "material": 0,
-                    ],
-                    [
-                        "attributes": ["POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2, "JOINTS_0": 3, "WEIGHTS_0": 4],
-                        "indices": 6,
-                        "material": 1,
-                    ],
-                ],
+                "primitives": primitives,
             ]],
             "buffers": [["byteLength": bin.count]],
             "bufferViews": [
@@ -927,6 +972,30 @@ final class AdvancedHairTests: XCTestCase {
         try runCompositeDraw(renderers: [rendererA, rendererB], sampleCount: effectiveSampleCount, size: size)
     }
 
+    func testUltraStrandsFollowedByTexturelessMaskA2CDrawDoesNotClobberFragmentSlot0() async throws {
+        // Reproduces the exact fallback-PSO slot-0 depth-texture hazard: Ultra strands render
+        // before a renderOrder >= 3 MASK (A2C) and BLEND primitive whose baseColorTexture is nil.
+        let glb = try makeSyntheticRenderableHeadVRM(includeTexturelessMaskOverlay: true)
+        let model = try await VRMModel.load(from: glb, device: device)
+        let waves = VRMHairStrandGenerator.layeredWaves(headRadiusM: 0.10, lengthM: 0.28, strandsPerGuide: 16)
+        let handle = model.attachHairStrands(waves, options: VRMHairStrandOptions(hideHostHair: true))
+        defer { _ = model.detachHairStrands(handle) }
+
+        // Test both spec-driven (BLEND fallback via enableMToonFunctionConstants=false) and
+        // legacy-heuristics (MASK renderOrder=4 A2C fallback) after Ultra strand draws.
+        for useLegacyHeuristics in [false, true] {
+            let (img, _) = try renderHeadPortrait(
+                model: model,
+                quality: .ultra,
+                sampleCount: 4,
+                size: 128,
+                legacyMaterialHeuristics: useLegacyHeuristics,
+                enableMToonFunctionConstants: useLegacyHeuristics
+            )
+            XCTAssertEqual(img.count, 128 * 128 * 4)
+        }
+    }
+
     private func runCompositeDraw(renderers: [VRMRenderer], sampleCount: Int, size: Int) throws {
         let colorDesc = MTLTextureDescriptor.texture2DDescriptor(
             pixelFormat: .bgra8Unorm_srgb, width: size, height: size, mipmapped: false
@@ -990,11 +1059,15 @@ final class AdvancedHairTests: XCTestCase {
         quality: VRMHairQuality,
         sampleCount: Int = 4,
         size: Int = 512,
-        lightDir: SIMD3<Float> = simd_normalize(SIMD3<Float>(0.35, -0.68, -0.64))
+        lightDir: SIMD3<Float> = simd_normalize(SIMD3<Float>(0.35, -0.68, -0.64)),
+        legacyMaterialHeuristics: Bool = false,
+        enableMToonFunctionConstants: Bool = true
     ) throws -> (rgba: [UInt8], renderer: VRMRenderer) {
         let effectiveSampleCount = device.supportsTextureSampleCount(sampleCount) ? sampleCount : 1
         var config = RendererConfig(strict: .off, colorPixelFormat: .bgra8Unorm_srgb)
         config.sampleCount = effectiveSampleCount
+        config.legacyMaterialHeuristics = legacyMaterialHeuristics
+        config.enableMToonFunctionConstants = enableMToonFunctionConstants
         config.applyHairQuality(quality)
 
         let renderer = VRMRenderer(device: device, config: config)

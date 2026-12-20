@@ -602,6 +602,8 @@ public struct ResourceIndices: Sendable {
 
     /// Fragment shader: material uniform buffer.
     public static let materialUniforms = 0
+    /// Fragment shader: advanced hair shading, live dye, and head-local shadow uniforms (`HairExtensionUniforms`).
+    public static let hairExtensionUniforms = 10
 
     /// Fragment shader: base color (albedo) texture.
     public static let baseColorTexture = 0
@@ -623,6 +625,8 @@ public struct ResourceIndices: Sendable {
     public static let occlusionTexture = 8
     /// Fragment shader: per-pixel metallic/roughness finish map (G = roughness, B = metallic).
     public static let finishMapTexture = 9
+    /// Fragment shader: head-local orthographic hair shadow depth map (`depth16Unorm`).
+    public static let hairShadowMapTexture = 10
 
     /// Fragment shader: default sampler slot.
     public static let defaultSampler = 0
