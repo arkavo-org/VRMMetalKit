@@ -153,6 +153,7 @@ func runVisionOSBenchmark(
     func encodeFrame() -> Sample {
         let t0 = CACurrentMediaTime()
         player?.update(deltaTime: dt, model: model)
+        player?.applyMorphWeights(to: renderer.expressionController)
         let animationMs = (CACurrentMediaTime() - t0) * 1000.0
 
         let slot = inflightSlot

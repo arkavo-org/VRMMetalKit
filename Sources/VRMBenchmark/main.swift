@@ -1056,6 +1056,7 @@ struct VRMBenchmarkCLI {
                 let animationStart = CACurrentMediaTime()
                 for avatar in avatars {
                     avatar.player?.update(deltaTime: dt, model: avatar.model)
+                    avatar.player?.applyMorphWeights(to: avatar.renderer.expressionController)
                 }
                 animationMs = (CACurrentMediaTime() - animationStart) * 1000.0
 

@@ -69,8 +69,9 @@ func orthographic(height: Float, aspect: Float, near: Float, far: Float) -> matr
     var result = matrix_float4x4(diagonal: SIMD4<Float>(1, 1, 1, 1))
     result.columns.0.x = 2 / width
     result.columns.1.y = 2 / height
-    result.columns.2.z = -2 / (far - near)
-    result.columns.3.z = -(far + near) / (far - near)
+    // Metal clips to [0, 1] in depth. View-space points in front of the camera have negative Z.
+    result.columns.2.z = -1 / (far - near)
+    result.columns.3.z = -near / (far - near)
     
     return result
 }
@@ -631,6 +632,7 @@ func buildCrowd(modelURL: URL, animURL: URL, device: MTLDevice,
         // springs settle at rest and then snap when frame 0 is applied, causing
         // the hair/cloth pop artifact (#351).
         player.update(deltaTime: 0, model: model)
+        player.applyMorphWeights(to: renderer.expressionController)
         // A zero-gravity rig can have calibrated internal springs. Preserve its
         // rest pose unless the caller explicitly requests supplemental gravity.
         if options.springGravity != nil {
@@ -820,6 +822,7 @@ struct VRMVideoRendererCLI {
         // then snap when the first rendered frame jumps to frame 0. This causes
         // hair/penetration artifacts on models like AvatarSample_A (see #351).
         player.update(deltaTime: 0, model: model)
+        player.applyMorphWeights(to: renderer.expressionController)
         applySpringGravityDefault(model: model, options: options)
         renderer.warmupPhysics(steps: 30)
         renderer.enableSpringBone = true
@@ -888,6 +891,7 @@ struct VRMVideoRendererCLI {
             for frameIndex in 0..<totalFrames {
                 // Update animation
                 player.update(deltaTime: 1.0 / Float(options.fps), model: model)
+                player.applyMorphWeights(to: renderer.expressionController)
                 if options.gazeSweep {
                     // Start looking up, then sweep through the model's left (+X),
                     // down, and the model's right, 0.5 m in front of the head.
