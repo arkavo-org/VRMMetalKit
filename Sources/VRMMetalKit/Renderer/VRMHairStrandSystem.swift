@@ -134,12 +134,39 @@ internal final class VRMHairStrandSystem {
         shadowDepthStencilState = device.makeDepthStencilState(descriptor: shadowDesc)
     }
 
+    static func supportsMeshShaderStrands(
+        deviceName: String,
+        supportsMetal3: Bool,
+        isSimulator: Bool
+    ) -> Bool {
+        if isSimulator || deviceName.localizedCaseInsensitiveContains("paravirtual") {
+            return false
+        }
+        return supportsMetal3
+    }
+
+    static func supportsMeshShaderStrands(device: MTLDevice) -> Bool {
+        #if targetEnvironment(simulator)
+        return supportsMeshShaderStrands(
+            deviceName: device.name,
+            supportsMetal3: device.supportsFamily(.metal3),
+            isSimulator: true
+        )
+        #else
+        return supportsMeshShaderStrands(
+            deviceName: device.name,
+            supportsMetal3: device.supportsFamily(.metal3),
+            isSimulator: false
+        )
+        #endif
+    }
+
     private func buildPipelines(library: MTLLibrary) {
         if let skinFn = library.makeFunction(name: "hair_strand_skin_guides") {
             skinComputePipeline = try? device.makeComputePipelineState(function: skinFn)
         }
 
-        guard device.supportsFamily(.apple7) || device.supportsFamily(.mac2) else {
+        guard Self.supportsMeshShaderStrands(device: device) else {
             return
         }
 
@@ -422,15 +449,18 @@ internal final class VRMHairStrandSystem {
     }
 
     /// Renders visible GPU strand hairstyles into the head-local shadow map. Caller holds `model`'s lock.
+    /// Returns `true` when at least one strand hairstyle emitted geometry into the shadow map.
+    @discardableResult
     func encodeShadowsLocked(
         encoder: MTLRenderCommandEncoder,
         model: VRMModel,
         shadowViewProjection: float4x4,
         frameSlot: Int
-    ) {
+    ) -> Bool {
         guard let shadowPipeline = strandShadowMeshPipeline,
-              let shadowDepth = shadowDepthStencilState else { return }
+              let shadowDepth = shadowDepthStencilState else { return false }
         let instances = model.hairStrandInstances
+        var drewAny = false
         for instance in instances where !instance.isHidden {
             guard let buffers = uploadedByHandle[instance.handle],
                   var frameU = frameUniformsByHandle[instance.handle] else { continue }
@@ -454,7 +484,9 @@ internal final class VRMHairStrandSystem {
                 threadsPerObjectThreadgroup: MTLSize(width: 1, height: 1, depth: 1),
                 threadsPerMeshThreadgroup: MTLSize(width: 64, height: 1, depth: 1)
             )
+            drewAny = true
         }
+        return drewAny
     }
 
     /// Renders visible GPU strand hairstyles into the main render pass using Metal 4 mesh shaders.

@@ -3193,9 +3193,9 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
 
             if hairProfile.enableHairShadow {
                 switch mode {
-                case .full, .computeOnly:
+                case .full:
                     encodeHairShadowPassLocked(commandBuffer: commandBuffer, model: model)
-                case .renderIntoShared:
+                case .computeOnly, .renderIntoShared:
                     break
                 }
             } else {
@@ -6178,7 +6178,7 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
             return specializedMToonPipelineState(isSkinned: isSkinned, features: features)
         }
 
-        let usingA2C = materialAlphaMode == .mask && config.alphaToCoverageForMASK && usesMultisampling
+        let usingA2C = materialAlphaMode == .mask && config.effectiveAlphaToCoverageForMASK && usesMultisampling
         guard !usingA2C, mtoonUniforms.alphaMode <= 2 else { return nil }
         guard config.enableMToonFunctionConstants else { return nil }
         if !usesMultisampling && features.alphaMode == 0 && preserveSingleSampleQuadDerivatives {
@@ -6206,7 +6206,7 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
         switch alphaMode {
         case .blend:
             return isSkinned ? skinnedBlendPipelineState : blendPipelineState
-        case .mask where config.alphaToCoverageForMASK && usesMultisampling:
+        case .mask where config.effectiveAlphaToCoverageForMASK && usesMultisampling:
             let a2c = isSkinned ? skinnedMaskAlphaToCoveragePipelineState : maskAlphaToCoveragePipelineState
             return a2c ?? (isSkinned ? skinnedOpaquePipelineState : opaquePipelineState)
         case .opaque, .mask:
@@ -6268,7 +6268,7 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
             return 2
         case .mask:
             let usingA2CPipeline =
-                config.alphaToCoverageForMASK && usesMultisampling &&
+                config.effectiveAlphaToCoverageForMASK && usesMultisampling &&
                 (isSkinned
                     ? skinnedMaskAlphaToCoveragePipelineState != nil
                     : maskAlphaToCoveragePipelineState != nil)

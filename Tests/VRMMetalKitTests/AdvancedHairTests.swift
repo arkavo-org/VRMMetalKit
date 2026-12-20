@@ -127,6 +127,40 @@ final class AdvancedHairTests: XCTestCase {
         XCTAssertTrue(renderer.enableSpringBone)
         XCTAssertEqual(renderer.springBoneComputeSystem?.updateDivisor, 1)
         XCTAssertNil(host.withLock { host.maxActiveHairSpringChains })
+
+        // Passing hairQuality directly to RendererConfig.init must also enable MASK A2C when multisampled.
+        let initBalancedConfig = RendererConfig(
+            strict: .off,
+            sampleCount: 4,
+            hairQuality: .balanced
+        )
+        XCTAssertTrue(initBalancedConfig.effectiveAlphaToCoverageForMASK)
+        let initBalancedRenderer = VRMRenderer(device: device, config: initBalancedConfig)
+        XCTAssertEqual(initBalancedRenderer.alphaModeForUniform(alphaMode: .mask, isSkinned: true), 3)
+        XCTAssertEqual(VRMHairQuality.low.profile.physicsUpdateDivisor, 1)
+    }
+
+    func testMeshShaderCapabilityGuardRejectsParavirtualAndSimulator() {
+        XCTAssertTrue(VRMHairStrandSystem.supportsMeshShaderStrands(
+            deviceName: "Apple M4 Max",
+            supportsMetal3: true,
+            isSimulator: false
+        ))
+        XCTAssertFalse(VRMHairStrandSystem.supportsMeshShaderStrands(
+            deviceName: "Apple Paravirtual device",
+            supportsMetal3: true,
+            isSimulator: false
+        ))
+        XCTAssertFalse(VRMHairStrandSystem.supportsMeshShaderStrands(
+            deviceName: "Apple M4 Max",
+            supportsMetal3: true,
+            isSimulator: true
+        ))
+        XCTAssertFalse(VRMHairStrandSystem.supportsMeshShaderStrands(
+            deviceName: "Intel Iris Plus Graphics",
+            supportsMetal3: false,
+            isSimulator: false
+        ))
     }
 
     // MARK: - Cosmetic Hair Fitting, Host Hair Hiding & SpringBone Muting
@@ -731,19 +765,23 @@ final class AdvancedHairTests: XCTestCase {
         colorDesc.usage = [.renderTarget, .shaderRead]
         colorDesc.storageMode = .shared
         let resolveTex = try XCTUnwrap(device.makeTexture(descriptor: colorDesc))
-        let msaaDesc = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .bgra8Unorm_srgb, width: size, height: size, mipmapped: false
-        )
-        msaaDesc.textureType = .type2DMultisample
-        msaaDesc.sampleCount = 4
-        msaaDesc.usage = .renderTarget
-        msaaDesc.storageMode = .private
-        let msaaTex = try XCTUnwrap(device.makeTexture(descriptor: msaaDesc))
+        let sampleCount = renderer.config.sampleCount
+        var msaaTex: MTLTexture?
+        if sampleCount > 1 {
+            let msaaDesc = MTLTextureDescriptor.texture2DDescriptor(
+                pixelFormat: .bgra8Unorm_srgb, width: size, height: size, mipmapped: false
+            )
+            msaaDesc.textureType = .type2DMultisample
+            msaaDesc.sampleCount = sampleCount
+            msaaDesc.usage = .renderTarget
+            msaaDesc.storageMode = .private
+            msaaTex = device.makeTexture(descriptor: msaaDesc)
+        }
         let depthDesc = MTLTextureDescriptor.texture2DDescriptor(
             pixelFormat: .depth32Float, width: size, height: size, mipmapped: false
         )
-        depthDesc.textureType = .type2DMultisample
-        depthDesc.sampleCount = 4
+        depthDesc.textureType = sampleCount > 1 ? .type2DMultisample : .type2D
+        depthDesc.sampleCount = sampleCount
         depthDesc.usage = .renderTarget
         depthDesc.storageMode = .private
         let depthTex = try XCTUnwrap(device.makeTexture(descriptor: depthDesc))
@@ -754,10 +792,15 @@ final class AdvancedHairTests: XCTestCase {
                 headNode.rotation = simd_quatf(angle: Float(frame) * 0.08, axis: SIMD3<Float>(0, 1, 0))
             }
             let rpd = MTLRenderPassDescriptor()
-            rpd.colorAttachments[0].texture = msaaTex
-            rpd.colorAttachments[0].resolveTexture = resolveTex
+            if let msaaTex {
+                rpd.colorAttachments[0].texture = msaaTex
+                rpd.colorAttachments[0].resolveTexture = resolveTex
+                rpd.colorAttachments[0].storeAction = .multisampleResolve
+            } else {
+                rpd.colorAttachments[0].texture = resolveTex
+                rpd.colorAttachments[0].storeAction = .store
+            }
             rpd.colorAttachments[0].loadAction = .clear
-            rpd.colorAttachments[0].storeAction = .multisampleResolve
             rpd.depthAttachment.texture = depthTex
             rpd.depthAttachment.loadAction = .clear
             rpd.depthAttachment.storeAction = .dontCare
@@ -773,6 +816,32 @@ final class AdvancedHairTests: XCTestCase {
         }
     }
 
+    func testAdvanceSimulationWithHighAndUltraHairQualityDoesNotConflictWithSharedComputeEncoder() async throws {
+        let glb = try makeSyntheticRenderableHeadVRM()
+        let model = try await VRMModel.load(from: glb, device: device)
+        let waves = VRMHairStrandGenerator.layeredWaves(headRadiusM: 0.10, lengthM: 0.28, strandsPerGuide: 16)
+        let handle = model.attachHairStrands(waves, options: VRMHairStrandOptions(hideHostHair: false))
+        defer { _ = model.detachHairStrands(handle) }
+
+        for quality in [VRMHairQuality.high, VRMHairQuality.ultra] {
+            var config = RendererConfig(strict: .off, colorPixelFormat: .bgra8Unorm_srgb)
+            config.applyHairQuality(quality)
+            let renderer = VRMRenderer(device: device, config: config)
+            renderer.enableSpringBone = true
+            renderer.loadModelWithoutWarmup(model)
+            try runAdvanceSimulationStep(renderer: renderer)
+        }
+    }
+
+    private func runAdvanceSimulationStep(renderer: VRMRenderer) throws {
+        let queue = try XCTUnwrap(MetalQueueFactory.makeCommandQueue(device: device))
+        let cb = try XCTUnwrap(queue.makeCommandBuffer())
+        renderer.advanceSimulation(commandBuffer: cb)
+        cb.commit()
+        cb.waitUntilCompleted()
+        XCTAssertNil(cb.error, "advanceSimulation failed with Metal encoder conflict: \(String(describing: cb.error))")
+    }
+
     private func renderHeadPortrait(
         model: VRMModel,
         quality: VRMHairQuality,
@@ -780,8 +849,9 @@ final class AdvancedHairTests: XCTestCase {
         size: Int = 512,
         lightDir: SIMD3<Float> = simd_normalize(SIMD3<Float>(0.35, -0.68, -0.64))
     ) throws -> (rgba: [UInt8], renderer: VRMRenderer) {
+        let effectiveSampleCount = device.supportsTextureSampleCount(sampleCount) ? sampleCount : 1
         var config = RendererConfig(strict: .off, colorPixelFormat: .bgra8Unorm_srgb)
-        config.sampleCount = sampleCount
+        config.sampleCount = effectiveSampleCount
         config.applyHairQuality(quality)
 
         let renderer = VRMRenderer(device: device, config: config)
@@ -811,12 +881,12 @@ final class AdvancedHairTests: XCTestCase {
         let resolveTex = try XCTUnwrap(device.makeTexture(descriptor: colorDesc))
 
         var msaaColorTex: MTLTexture?
-        if sampleCount > 1 {
+        if effectiveSampleCount > 1 {
             let msaaDesc = MTLTextureDescriptor.texture2DDescriptor(
                 pixelFormat: .bgra8Unorm_srgb, width: size, height: size, mipmapped: false
             )
             msaaDesc.textureType = .type2DMultisample
-            msaaDesc.sampleCount = sampleCount
+            msaaDesc.sampleCount = effectiveSampleCount
             msaaDesc.usage = .renderTarget
             msaaDesc.storageMode = .private
             msaaColorTex = device.makeTexture(descriptor: msaaDesc)
@@ -825,8 +895,8 @@ final class AdvancedHairTests: XCTestCase {
         let depthDesc = MTLTextureDescriptor.texture2DDescriptor(
             pixelFormat: .depth32Float, width: size, height: size, mipmapped: false
         )
-        depthDesc.textureType = sampleCount > 1 ? .type2DMultisample : .type2D
-        depthDesc.sampleCount = sampleCount
+        depthDesc.textureType = effectiveSampleCount > 1 ? .type2DMultisample : .type2D
+        depthDesc.sampleCount = effectiveSampleCount
         depthDesc.usage = .renderTarget
         depthDesc.storageMode = .private
         let depthTex = try XCTUnwrap(device.makeTexture(descriptor: depthDesc))

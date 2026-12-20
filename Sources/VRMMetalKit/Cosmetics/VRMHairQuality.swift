@@ -194,7 +194,7 @@ public struct VRMHairQualityProfile: Equatable, Hashable, Codable, Sendable {
         strandDensityScale: 0.0,
         maxStrandSegments: 4,
         physicsEnabled: false,
-        physicsUpdateDivisor: 0,
+        physicsUpdateDivisor: 1,
         maxActiveHairSpringChains: 0
     )
 

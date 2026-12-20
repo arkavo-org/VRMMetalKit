@@ -263,7 +263,7 @@ extension VRMRenderer {
                 blend.colorAttachments[0].alphaBlendOperation = .add
                 specs.append(WarmupRenderSpec(key: pipelineKey("\(prefix)_blend", config: config), descriptor: blend))
 
-                if config.sampleCount > 1 && config.alphaToCoverageForMASK {
+                if config.sampleCount > 1 && config.effectiveAlphaToCoverageForMASK {
                     let a2c = base.copy() as! MTLRenderPipelineDescriptor
                     a2c.label = "\(prefix)_mask_a2c"
                     a2c.isAlphaToCoverageEnabled = true
@@ -696,7 +696,7 @@ extension VRMRenderer {
 
             // Build MASK alpha-to-coverage eagerly only when MSAA + A2C are active;
             // otherwise it builds lazily on first demand.
-            if config.sampleCount > 1 && config.alphaToCoverageForMASK {
+            if config.sampleCount > 1 && config.effectiveAlphaToCoverageForMASK {
                 let maskA2CDescriptor = basePipelineDescriptor.copy() as! MTLRenderPipelineDescriptor
                 maskA2CDescriptor.label = "mtoon_mask_a2c"
                 maskA2CDescriptor.isAlphaToCoverageEnabled = true
@@ -899,7 +899,7 @@ extension VRMRenderer {
             vrmLog("[SKINNED PSO] Created skinned blend pipeline successfully")
             
             // Build skinned MASK alpha-to-coverage eagerly only when MSAA + A2C are active.
-            if config.sampleCount > 1 && config.alphaToCoverageForMASK {
+            if config.sampleCount > 1 && config.effectiveAlphaToCoverageForMASK {
                 let skinnedMaskA2CDescriptor = basePipelineDescriptor.copy() as! MTLRenderPipelineDescriptor
                 skinnedMaskA2CDescriptor.label = "mtoon_skinned_mask_a2c"
                 skinnedMaskA2CDescriptor.isAlphaToCoverageEnabled = true

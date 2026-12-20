@@ -284,6 +284,12 @@ public struct RendererConfig: Sendable {
         hairProfile ?? hairQuality.profile
     }
 
+    /// True when MASK pipelines should enable hardware alpha-to-coverage (either via
+    /// explicit `alphaToCoverageForMASK` or the configured hair quality profile).
+    internal var effectiveAlphaToCoverageForMASK: Bool {
+        alphaToCoverageForMASK || resolvedHairProfile.enableAlphaToCoverage
+    }
+
     /// Configures hair shading, shadows, GPU strands, alpha-to-coverage, and physics
     /// from a single quality preset.
     public mutating func applyHairQuality(_ quality: VRMHairQuality) {

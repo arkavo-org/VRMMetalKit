@@ -222,7 +222,7 @@ internal final class VRMHairShadowPass {
         dummyHiddenFlagsBuffer: MTLBuffer?,
         defaultFallbackTexture: MTLTexture?,
         strandSystem: VRMHairStrandSystem?,
-        renderStrandShadows: ((MTLRenderCommandEncoder, float4x4) -> Void)? = nil
+        renderStrandShadows: ((MTLRenderCommandEncoder, float4x4) -> Bool)? = nil
     ) {
         guard profile.enableHairShadow,
               let depthStencilState,
@@ -363,8 +363,9 @@ internal final class VRMHairShadowPass {
         }
 
         if let renderStrandShadows, strandSystem != nil {
-            renderStrandShadows(encoder, shadowVP)
-            drewAny = true
+            if renderStrandShadows(encoder, shadowVP) {
+                drewAny = true
+            }
         }
 
         encoder.endEncoding()
