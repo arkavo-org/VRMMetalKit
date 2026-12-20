@@ -37,6 +37,8 @@ final class CrowdArmGesture {
     private var fadeDuration: Float = 0
     private var impactBrace: ArmCounterbalanceLayer?
 
+    var isIdle: Bool { writes.isEmpty && outgoing.isEmpty && impactBrace?.currentPose.isActive != true }
+
     init(model: VRMModel) { self.model = model }
 
     func didConstrain() {
@@ -89,6 +91,10 @@ final class CrowdArmGesture {
     }
 
     private func updateBrace(_ winner: Selection?, model: VRMModel, dt: Float) -> ArmCounterbalanceLayer? {
+        if case .suppressGesture = winner?.reaction {
+            impactBrace = nil
+            return nil
+        }
         if impactBrace == nil, winner != nil {
             impactBrace = ArmCounterbalanceLayer()
             impactBrace?.initialize(with: model)

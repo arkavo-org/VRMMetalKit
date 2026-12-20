@@ -206,7 +206,7 @@ public final class CrowdFrameStepper {
 
     /// Phase 0 (pose all) + Phase 1+2 (exchange). `frameTime` is normalized [0,1].
     public func step(frameTime: Float) {
-        let driverHalfSep = driver.halfSeparation(at: frameTime)
+        let driverHalfSep = placement == nil ? driver.halfSeparation(at: frameTime) : 0
 
         if let previousTime, frameTime < previousTime, reactions?.submittedTick == nil {
             reactions?.reset()
@@ -226,7 +226,7 @@ public final class CrowdFrameStepper {
         // needs it, so the default path stays untouched.
         let needsTorsos = bodyContactMargin != nil || !posturalLayers.isEmpty || staggerParams != nil
         var torsos: [Int: CapsuleCollider] = [:]
-        if needsTorsos && placement == nil {
+        if placement == nil && (bodyContactMargin != nil || (needsTorsos && reactions == nil)) {
             for avatar in avatars {
                 if let t = SpringBoneContactColliderSet.worldTorsoCapsule(model: avatar.model) {
                     torsos[avatar.index] = t
@@ -285,13 +285,14 @@ public final class CrowdFrameStepper {
         // Host paths have no shared radius. Correct pairs before any observer or
         // physical response reads the new placement, including frame zero.
         if placement != nil, let margin = bodyContactMargin { separate(margin: margin) }
-        if needsTorsos && (placement != nil || reactions != nil) {
+        if (!posturalLayers.isEmpty || staggerParams != nil) && (placement != nil || reactions != nil) {
             for avatar in avatars {
                 torsos[avatar.index] = SpringBoneContactColliderSet.worldTorsoCapsule(model: avatar.model)
             }
         }
         if let reactions {
-            let models = Dictionary(uniqueKeysWithValues: avatars.map { ($0.index, $0.model) })
+            var models: [Int: VRMModel] = [:]
+            for avatar in avatars { models[avatar.index] = avatar.model }
             reactions.advance(models: models, dt: dt)
         }
         for avatar in avatars {

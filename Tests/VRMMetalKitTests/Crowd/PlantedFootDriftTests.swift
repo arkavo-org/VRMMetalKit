@@ -100,6 +100,27 @@ private final class FixedPlant: FootTargetSource {
 
 extension PlantedFootDriftTests {
     @MainActor func testFootIKResumesAfterEachStagger() async throws {
+        try await verifyRecovery(reactions: nil)
+    }
+
+    @MainActor func testCustomClipLeavesCaptureAndFootRecoveryActive() async throws {
+        let reactions = CrowdReactionController()
+        var starts = 0
+        var ends = 0
+        reactions.onContact = { if $0.avatarID == 0 && $0.phase == .ended { ends += 1 } }
+        reactions.reactionFor = { event in
+            guard event.avatarID == 0 else { return .suppressGesture }
+            starts += 1
+            var clip = AnimationClip(duration: 2)
+            clip.addEulerTrack(bone: .leftUpperArm, axis: .z) { time in 0.4 * cos(time) }
+            return .clip(clip)
+        }
+        try await verifyRecovery(reactions: reactions)
+        XCTAssertEqual(starts, 2)
+        XCTAssertEqual(ends, 2)
+    }
+
+    @MainActor private func verifyRecovery(reactions: CrowdReactionController?) async throws {
         guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("No Metal device") }
         let a = try await avatar(device, index: 0)
         let b = try await avatar(device, index: 1)
@@ -114,6 +135,7 @@ extension PlantedFootDriftTests {
                                         stagger: StaggerShoveParams(shoveGain: 1),
                                         armCounterbalance: ArmCounterbalanceParams())
         let controller = try XCTUnwrap(stepper.captureStepController(forAvatar: 0))
+        stepper.reactions = reactions
         controller.params.swingDuration = 0.21
         let brace = try XCTUnwrap(stepper.armCounterbalanceLayer(forAvatar: 0))
         let armIndex = try XCTUnwrap(a.model.humanoid?.getBoneNode(.leftUpperArm))

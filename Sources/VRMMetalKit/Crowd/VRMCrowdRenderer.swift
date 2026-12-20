@@ -99,6 +99,7 @@ public final class VRMCrowdRenderer {
     private var sampled: [Bool]
     private var cadence: [Float]
     private var physicsElapsed: [Float]
+    private var physicsDue: [Bool]
 
     /// Offscreen avatars without root motion still sample at this rate, so a pose that
     /// moves back into view is noticed.
@@ -115,6 +116,7 @@ public final class VRMCrowdRenderer {
         sampled = Array(repeating: false, count: avatars.count)
         cadence = Array(repeating: 0, count: avatars.count)
         physicsElapsed = Array(repeating: 0, count: avatars.count)
+        physicsDue = Array(repeating: false, count: avatars.count)
     }
 
     /// Changes an avatar's scheduling settings from the next frame on without resetting
@@ -164,7 +166,6 @@ public final class VRMCrowdRenderer {
         let budget = max(0, policy.maxFullQualityAvatars ?? avatars.count)
         let full = Set(ranked.prefix(budget))
 
-        var steps = Set<Int>()
         var active: [VRMRenderer] = []
         visibleAvatarCount = 0
         fullQualityAvatarCount = 0
@@ -200,14 +201,15 @@ public final class VRMCrowdRenderer {
                 sampled[i] = true
             }
 
-            if advance && (isFull || samplePose) { steps.insert(i) }
+            physicsDue[i] = advance && (isFull || samplePose)
         }
 
         if advance, let reactions {
             var models: [Int: VRMModel] = [:]
             for i in avatars.indices { models[i] = avatars[i].renderer.model }
             reactions.advance(models: models, dt: dt)
-            for (id, model) in models.sorted(by: { $0.key < $1.key }) {
+            for id in avatars.indices {
+                guard let model = models[id] else { continue }
                 reactions.compose(id: id, model: model, dt: dt, useImpactBrace: true)
                 if !model.nodeConstraints.isEmpty {
                     model.withLock {
@@ -232,7 +234,7 @@ public final class VRMCrowdRenderer {
             if isFull { fullQualityAvatarCount += 1 }
             renderer.springBoneQuality = isFull ? avatar.springBoneQuality : policy.backgroundSpringBoneQuality
             physicsElapsed[i] += dt
-            let stepsPhysics = steps.contains(i)
+            let stepsPhysics = physicsDue[i]
             renderer.crowdSkipsPhysicsStep = !stepsPhysics
             renderer.simulationDeltaTime = TimeInterval(physicsElapsed[i])
             if stepsPhysics { physicsElapsed[i] = 0 }

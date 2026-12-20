@@ -223,6 +223,7 @@ public final class CrowdReactionController {
         let gesture = gestures[id] ?? CrowdArmGesture(model: model)
         gestures[id] = gesture
         gesture.apply(model: model, winner: winners[id], dt: dt, brace: brace, useImpactBrace: useImpactBrace)
+        if winners[id] == nil && gesture.isIdle { gestures[id] = nil }
     }
 
     func didConstrain(id: Int) { gestures[id]?.didConstrain() }
