@@ -34,6 +34,10 @@ let package = Package(
             targets: ["GLTFMetalKit"]
         ),
         .library(
+            name: "GLTFCore",
+            targets: ["GLTFCore"]
+        ),
+        .library(
             name: "VRMAProcessKit",
             targets: ["VRMAProcessKit"]
         ),

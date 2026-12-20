@@ -14,6 +14,7 @@ help:
 	@echo "  make gltf-shaders  - Compile all five GLTFMetalKit PBR metallib slices (macOS / iOS / iOS Sim / visionOS / visionOS Sim)"
 	@echo "  make clean         - Remove temporary build files"
 	@echo "  make test          - Run Swift tests"
+	@echo "  make test-gltf-linkage - Build a macOS app, then run hosted tests (requires XcodeGen)"
 	@echo "  make style-lint    - Lint the repo-root VRM fixtures against the VRoid-lineage anime style profile"
 	@echo "  make cosmetics-qa  - Render 6-panel VRMMetalKit 2.0 cosmetics visual QA contact sheet on a real VRM avatar"
 	@echo "  make gputrace      - Capture a .gputrace of the bundled avatar render (inspect with gpudebug)"
@@ -216,6 +217,17 @@ clean:
 test:
 	@echo "🧪 Running tests..."
 	@swift test
+
+# The app build caches static client objects. The test action must reuse them
+# when Xcode switches the shared renderer dependencies to PackageFrameworks.
+.PHONY: test-gltf-linkage
+test-gltf-linkage:
+	@mkdir -p .build/GLTFCoreLinkage
+	@VMK_ROOT="$(CURDIR)" xcodegen generate --spec Tests/GLTFCoreLinkage/project.yml --project .build/GLTFCoreLinkage
+	@set -e; cd .build/GLTFCoreLinkage; \
+	set -- -project LinkCheck.xcodeproj -scheme LinkHost -destination platform=macOS -derivedDataPath DerivedData CODE_SIGN_IDENTITY=-; \
+	xcodebuild "$$@" clean build; \
+	xcodebuild "$$@" test
 
 # Style-profile lint over the repo-root fixtures (see docs/style/README.md).
 # Override the profile with STYLE_PROFILE=... and the assets with STYLE_ASSETS=...

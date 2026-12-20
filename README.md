@@ -1,9 +1,10 @@
 # VRMMetalKit
 
-A high-performance Swift Package for loading and rendering 3D assets on Apple's Metal framework. Ships **three** library products (`VRMMetalKit` and `GLTFMetalKit` share `GLTFCore`) plus the `VRMAProcess` CLI:
+A high-performance Swift Package for loading and rendering 3D assets on Apple's Metal framework. It includes four libraries and the `VRMAProcess` CLI.
 
 - **VRMMetalKit** — VRM 1.0 avatars with humanoid bones, MToon shading, spring physics, expressions, runtime cosmetics, multi-avatar instancing, live authoring, and ARKit drivers.
 - **GLTFMetalKit** — glTF 2.0 PBR renderer for static / skinned / morphed / animated assets across macOS, iOS, and visionOS (PBR + IBL + skinning + morph + animation + `KHR_lights_punctual` + `KHR_materials_unlit`).
+- **GLTFCore** — the glTF document types, parser, and buffer and texture loaders shared by both renderers.
 - **VRMAProcessKit** — standalone VRMA animation hygiene, rest-pose normalization, loop trimming, and stride measurement (also exposed as the `VRMAProcess` executable).
 
 [![Swift](https://img.shields.io/badge/Swift-6.3-orange.svg)](https://swift.org)
@@ -62,6 +63,10 @@ dependencies: [
     .package(url: "https://github.com/arkavo-org/VRMMetalKit", from: "2.0.0")
 ]
 ```
+
+If your target uses `GLTFDocument`, `GLTFImage` or `GLTFParser` directly, add
+[`GLTFCore` as a target dependency](docs/MIGRATING_TO_2_0.md#gltfcore) so Xcode
+links it when running hosted tests.
 
 Upgrading from 1.x? Read the [2.0 Migration Guide](docs/MIGRATING_TO_2_0.md).
 

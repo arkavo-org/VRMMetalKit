@@ -1,0 +1,39 @@
+# Copyright 2026 Arkavo Inc. and contributors
+# Licensed under the Apache License, Version 2.0
+
+name: LinkCheck
+options:
+  bundleIdPrefix: org.arkavo.linkcheck
+  deploymentTarget:
+    macOS: "26.0"
+packages:
+  VRMMetalKit:
+    path: "${VMK_ROOT}"
+  PreviewClient:
+    path: "${VMK_ROOT}/Tests/GLTFCoreLinkage/PreviewClient"
+settings:
+  GENERATE_INFOPLIST_FILE: YES
+  SWIFT_VERSION: "6.0"
+targets:
+  LinkHost:
+    type: application
+    platform: macOS
+    sources: [Host]
+    dependencies:
+      - package: VRMMetalKit
+        product: VRMMetalKit
+      - package: VRMMetalKit
+        product: GLTFMetalKit
+      - package: PreviewClient
+    scheme:
+      testTargets: [HostedTests]
+  HostedTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources: [HostedTests]
+    dependencies:
+      - target: LinkHost
+      - package: VRMMetalKit
+        product: VRMMetalKit
+      - package: VRMMetalKit
+        product: GLTFMetalKit
