@@ -67,8 +67,10 @@ final class CompositeModelLockTests: XCTestCase {
         let renderers = [try await makeRenderer(device: device), try await makeRenderer(device: device)]
         let models = try renderers.map { try XCTUnwrap($0.model) }
 
+        var waits: [ObjectIdentifier] = []
         var freeAtWait: [Bool] = []
-        VRMRenderer.testHookBeforeInflightWait = { _ in
+        VRMRenderer.testHookBeforeInflightWait = { renderer in
+            waits.append(ObjectIdentifier(renderer))
             freeAtWait.append(models.allSatisfy(Self.lockIsFree))
         }
 
@@ -81,27 +83,43 @@ final class CompositeModelLockTests: XCTestCase {
         await cb.completed()
         XCTAssertNil(cb.error)
 
-        XCTAssertEqual(freeAtWait, [true, true],
-                       "Each renderer waits for one slot, before any model lock is taken")
+        XCTAssertEqual(waits, renderers.map(ObjectIdentifier.init), "Each renderer waits for exactly one slot")
+        XCTAssertEqual(freeAtWait, [true, true], "No model lock may be held during a wait")
     }
 
     func testCompositeReturnsEveryInFlightSlot() async throws {
         guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal not available") }
-        let renderers = [try await makeRenderer(device: device), try await makeRenderer(device: device)]
+        let a = try await makeRenderer(device: device)
+        let b = try await makeRenderer(device: device)
+        try await assertSlotsBalance([a, b])
+    }
+
+    func testRepeatedRendererTakesAndReturnsOneSlot() async throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal not available") }
+        let a = try await makeRenderer(device: device)
+        let b = try await makeRenderer(device: device)
+        try await assertSlotsBalance([a, a])
+        try await assertSlotsBalance([a, b, a])
+    }
+
+    private func assertSlotsBalance(_ renderers: [VRMRenderer], line: UInt = #line) async throws {
+        let device = renderers[0].device
         let (color, depth, pass) = try makeTargets(device: device)
         let queue = try XCTUnwrap(device.makeCommandQueue())
 
-        for _ in 0..<(VRMRenderer.maxBufferedFrames * 2) {
+        for frame in 0..<(VRMRenderer.maxBufferedFrames * 2) {
             let cb = try XCTUnwrap(queue.makeCommandBuffer())
             VRMRenderer.drawComposite(renderers: renderers, to: color, depth: depth,
                                       commandBuffer: cb, renderPassDescriptor: pass)
             cb.commit()
             await cb.completed()
             XCTAssertNil(cb.error)
-        }
-
-        for renderer in renderers {
-            XCTAssertEqual(Self.availableSlots(renderer), VRMRenderer.maxBufferedFrames)
+            // Stop at the first imbalance: a leaked slot would block a later draw forever.
+            for renderer in renderers {
+                let slots = Self.availableSlots(renderer)
+                XCTAssertEqual(slots, VRMRenderer.maxBufferedFrames, "frame \(frame)", line: line)
+                if slots != VRMRenderer.maxBufferedFrames { return }
+            }
         }
     }
 

@@ -12,7 +12,8 @@ import VRMMetalKit
 let model = try await VRMModel.load(from: modelURL, device: metalDevice)
 ```
 
-This uses `.default`, which decodes textures and meshes in parallel.
+This uses `.default`, which decodes several textures at once, then several meshes
+at once.
 
 ### With Progress Tracking
 

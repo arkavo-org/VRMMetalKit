@@ -2548,7 +2548,8 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
     /// Compared with one `drawOffscreen` pass per avatar (`.load`/`.store` between
     /// them), this avoids `N - 1` intermediate MSAA color/depth stores and loads.
     /// Avatars are drawn far-to-near by hips view-space depth so translucent parts
-    /// of different avatars blend back to front.
+    /// of different avatars blend back to front. A renderer listed more than once
+    /// is drawn once.
     ///
     /// Like ``drawOffscreen(to:depth:commandBuffer:renderPassDescriptor:)``, the
     /// attachments, load actions and store actions come from `renderPassDescriptor`
@@ -2560,7 +2561,9 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
         commandBuffer: MTLCommandBuffer,
         renderPassDescriptor: MTLRenderPassDescriptor
     ) {
-        let active = renderers.filter { $0.model != nil }
+        // One frame per renderer: drawing it twice would release its in-flight slot twice.
+        var seen = Set<ObjectIdentifier>()
+        let active = renderers.filter { $0.model != nil && seen.insert(ObjectIdentifier($0)).inserted }
         guard !active.isEmpty else { return }
 
         if active.count == 1 {

@@ -808,6 +808,7 @@ struct VRMBenchmarkCLI {
         // every frame so skinning, spring physics, and morph paths do real
         // work (a static pose skips most of the per-frame CPU cost).
         let player: AnimationPlayer?
+        let sharedClip: AnimationClip?
         let animDurationSec: Double
         if let vrmaPath = opts.vrmaPath {
             guard FileManager.default.fileExists(atPath: vrmaPath) else {
@@ -820,12 +821,14 @@ struct VRMBenchmarkCLI {
                 p.load(clip)
                 p.play()
                 player = p
+                sharedClip = clip
                 animDurationSec = Double(clip.duration)
             } catch {
                 print("ERROR: failed to load VRMA: \(error)"); exit(1)
             }
         } else {
             player = nil
+            sharedClip = nil
             animDurationSec = 0
         }
 
@@ -923,18 +926,6 @@ struct VRMBenchmarkCLI {
 
         let sharedAsset: VRMAsset? = avatarCount > 1 ? VRMAsset(blueprintModel: model, device: device) : nil
         sharedAsset?.attachResidency(to: commandQueue)
-        let sharedClip: AnimationClip?
-        if let vrmaPath = opts.vrmaPath {
-            do {
-                sharedClip = try VRMAnimationLoader.loadVRMA(
-                    from: URL(fileURLWithPath: vrmaPath), model: model)
-            } catch {
-                print("ERROR: failed to load VRMA: \(error)")
-                exit(1)
-            }
-        } else {
-            sharedClip = nil
-        }
 
         let totalWidth = spacing * Float(avatarCount - 1)
         for i in 0..<avatarCount {

@@ -8,8 +8,8 @@ lock. Everything else needs the confinement described below.
 
 | Type | Concurrent use | Rule |
 |------|----------------|------|
-| `VRMModel` | Coordinated by a lock | `AnimationPlayer` and `VRMRenderer` take the lock for you. Wrap your own reads and writes in `withLock(_:)`. |
-| `AnimationPlayer` | Playback state is locked | `update(deltaTime:model:)` also takes the model's lock. Never call it inside `model.withLock`. |
+| `VRMModel` | Coordinated by a lock | `AnimationPlayer` and `VRMRenderer` take the lock for you. Wrap direct access to nodes, meshes and materials in `withLock(_:)`. |
+| `AnimationPlayer` | Partly locked | `load`, `play`, `pause`, `stop`, `seek`, `speed` and `update` may be called from different threads. Set `isLooping`, `applyRootMotion` and `lookAtController` on the thread that calls `update`. |
 | `VRMRenderer` | One thread per instance | `draw(in:...)` is `@MainActor`. Use `drawOffscreen`, `drawComposite` or `encodeCompositorViews` from any single thread. |
 | `VRMRenderEngine`, `VRMCrowdRenderer` | One thread per instance | They drive the renderers of their avatars from the calling thread. |
 | `VRMExpressionController` | Not synchronized | Write weights on the thread that draws. `blink()` and `speak(duration:)` use timers that change weights on the main thread, so draw there if you use them. |
@@ -21,8 +21,14 @@ contexts. It does not make them safe to call from several threads at once.
 
 ## The model lock
 
-The lock is not recursive. Calling `AnimationPlayer.update`, a draw method or
-another `withLock` from inside `model.withLock` deadlocks.
+The lock is not recursive. Code inside `model.withLock` deadlocks if it calls
+anything that takes the lock again:
+
+- another `withLock`, `edit(_:)` or `markMaterialsModified()`
+- `setLocalRotation`, `getLocalRotation`, `setHipsTranslation` or `getHipsTranslation`
+- `AnimationPlayer.update` or any draw method
+
+Call those directly. They lock for themselves.
 
 ```swift
 model.withLock {
@@ -35,7 +41,10 @@ animation update that arrives during encoding waits for it to finish.
 `drawComposite` holds the locks of all its avatars from the start of compute
 encoding to the end of render encoding, so the wait grows with crowd size.
 The renderer waits for a free in-flight frame slot before it takes any lock.
-A slow GPU therefore delays the next frame without blocking animation threads.
+Waiting for that slot does not block animation threads.
+
+`RendererConfig.synchronousSpringBone` is the exception. It waits for the
+SpringBone GPU work while holding the lock. Use it for offline rendering.
 
 Keep your own critical sections short. Work done inside `withLock` delays
 the next frame.

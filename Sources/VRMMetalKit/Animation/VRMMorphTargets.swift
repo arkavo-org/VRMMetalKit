@@ -1064,7 +1064,7 @@ public final class VRMExpressionController: @unchecked Sendable {
 
     /// Snaps other mood presets to `0` and sets `mood` to `intensity` (clamped to [0, 1]).
     ///
-    /// Mood presets are `happy`, `angry`, `sad`, `relaxed`, `surprised`.
+    /// Mood presets are `neutral`, `happy`, `angry`, `sad`, `relaxed`, `surprised`.
     /// Other expression categories (mouth, blink, look-at) are left
     /// untouched.
     public func setMood(_ mood: VRMExpressionPreset, intensity: Float = 1.0) {

@@ -280,7 +280,7 @@ BENCH_VRM      ?= AvatarSample_A_1.0.vrm.glb
 BENCH_VRMA     ?= VRMA_01.vrma
 BENCH_FRAMES   ?= 500
 BENCH_WARMUP   ?= 30
-BENCH_HOST_KEY  = $(shell (sysctl -n hw.model machdep.cpu.brand_string && sw_vers -buildVersion) | shasum -a 256 | cut -c1-16)
+BENCH_HOST_KEY  = $(shell (ioreg -rd1 -c IOPlatformExpertDevice | grep IOPlatformUUID && sw_vers -buildVersion) | shasum -a 256 | cut -c1-16)
 BENCH_BASELINE ?= baselines/local/$(BENCH_HOST_KEY).json
 BENCH_ARGS      = --mode render --frames $(BENCH_FRAMES) --warmup $(BENCH_WARMUP) --vrma "$(BENCH_VRMA)"
 

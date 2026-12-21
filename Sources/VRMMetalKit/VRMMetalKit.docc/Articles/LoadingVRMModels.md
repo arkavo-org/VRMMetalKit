@@ -54,9 +54,9 @@ The ``VRMLoadingProgress`` value passed in carries both per-phase fields (``VRML
 
 ## Choosing an optimization preset
 
-Start with ``VRMLoadingOptimization/default``. It loads textures and meshes in parallel and keeps full texture quality.
+Start with ``VRMLoadingOptimization/default``. It decodes several textures at once, then several meshes at once, and keeps full texture quality.
 
-``VRMLoadingOptimization/maximumPerformance`` also compresses color textures to BC7. That lowers GPU memory and texture bandwidth, but the encoding runs on the CPU during the load, so the load can take longer. Devices that cannot sample BC formats keep uncompressed textures. Measure both on your own models with `VRMBenchmark --mode load --loading default` and `--loading max`.
+``VRMLoadingOptimization/maximumPerformance`` also compresses color textures to BC7. That lowers GPU memory and texture bandwidth, but the encoding runs on the CPU during the load, so the load can take longer. Devices that cannot sample BC formats keep uncompressed textures. Measure both on your own models with `VRMBenchmark avatar.vrm --mode load --loading default` and `VRMBenchmark avatar.vrm --mode load --loading max`.
 
 To show one avatar many times, load a single ``VRMAsset`` and make instances from it. Parse each animation once as well: an `AnimationClip` can drive any number of players whose models share the same bone mapping and rest pose.
 
