@@ -759,9 +759,22 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
     /// The ``uvAnimationTime`` the current draw renders at.
     private var drawUVAnimationTime: Float = 0
 
-    /// World-space locomotion in metres per second. Fixed playback discounts
-    /// translation already present in the animated spring anchor.
+    /// World-space locomotion in metres per second. In ``VRMSpringBoneIntegrationMode/vrm1Fixed60``
+    /// playback, drives speed-dependent relative airflow (controlled by
+    /// ``springBoneLocomotionAirflowMode``) and acceleration-derived inertia after
+    /// subtracting translation already present in each chain's integration frame.
+    /// Ignored in ``VRMSpringBoneIntegrationMode/vrm1Reference`` mode.
     public var characterVelocity: SIMD3<Float> = .zero
+
+    /// Controls how ``characterVelocity`` generates speed-dependent relative airflow
+    /// in ``VRMSpringBoneIntegrationMode/vrm1Fixed60`` playback.
+    ///
+    /// Defaults to ``VRMSpringBoneLocomotionAirflowMode/automatic``. Relative airflow
+    /// adds to any ambient wind configured on `model.springBoneGlobalParams` and scales
+    /// by each spring's ``VRMSpring/windScale``. Leaving ``characterVelocity`` at `.zero`
+    /// or selecting ``VRMSpringBoneLocomotionAirflowMode/disabled`` keeps existing host
+    /// wind controls unchanged.
+    public var springBoneLocomotionAirflowMode: VRMSpringBoneLocomotionAirflowMode = .automatic
 
     /// Quality preset for spring bone physics simulation.
     ///
@@ -859,6 +872,16 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
     /// ``captureSpringBoneReferenceTrace`` is enabled in a reference solver mode.
     public var latestSpringBoneReferenceTrace: [VRMSpringBoneReferenceSegmentTrace] {
         springBoneComputeSystem?.latestReferenceStepTrace ?? []
+    }
+
+    /// Chains that moved significantly from their initial rest pose during the most
+    /// recent ``loadModel(_:)`` or ``warmupPhysics(steps:)`` call, sorted by largest
+    /// settled displacement first.
+    ///
+    /// Inspect ``VRMSpringBoneWarmupDisplacement/primaryBodyContact`` to identify the
+    /// generated body collider responsible for warm-up displacement.
+    public var latestSpringBoneWarmupDisplacements: [VRMSpringBoneWarmupDisplacement] {
+        springBoneComputeSystem?.latestWarmupDisplacements ?? []
     }
 
     /// Most recent raw GPU solver position snapshot for every active SpringBone
@@ -1027,6 +1050,7 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
         guard let model = model else { return }
         springBoneComputeSystem?.integrationMode = springBoneIntegrationMode
         springBoneComputeSystem?.collisionPolicy = springBoneCollisionPolicy
+        springBoneComputeSystem?.locomotionAirflowMode = springBoneLocomotionAirflowMode
         springBoneComputeSystem?.captureReferenceTrace = captureSpringBoneReferenceTrace
         springBoneComputeSystem?.setChainTravelLimits(springBoneChainTravelLimits)
         springBoneComputeSystem?.warmupPhysics(model: model, steps: steps)
@@ -1426,6 +1450,7 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
             springBoneCompute.springBoneOverride = self.springBoneOverride
             springBoneCompute.integrationMode = self.springBoneIntegrationMode
             springBoneCompute.collisionPolicy = self.springBoneCollisionPolicy
+            springBoneCompute.locomotionAirflowMode = self.springBoneLocomotionAirflowMode
             springBoneCompute.captureReferenceTrace = self.captureSpringBoneReferenceTrace
             springBoneCompute.setChainTravelLimits(self.springBoneChainTravelLimits)
             try springBoneCompute.rebuildSpringBoneData(
@@ -1993,15 +2018,18 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
         expressionController?.refreshBaseMaterialColors(from: model)
 
         // Initialize SpringBone GPU compute system if host or attached cosmetics have SpringBone data
-        let hasPhysics = model.withLock { model.hasAnySpringBoneLocked() }
+        let (hasPhysics, hasCosmeticSpringBone) = model.withLock {
+            (model.hasAnySpringBoneLocked(), model.attachments.contains(where: { $0.springBone != nil }))
+        }
         if hasPhysics {
             do {
                 springBoneComputeSystem?.springBoneOverride = self.springBoneOverride
                 springBoneComputeSystem?.integrationMode = self.springBoneIntegrationMode
                 springBoneComputeSystem?.collisionPolicy = self.springBoneCollisionPolicy
+                springBoneComputeSystem?.locomotionAirflowMode = self.springBoneLocomotionAirflowMode
                 springBoneComputeSystem?.captureReferenceTrace = self.captureSpringBoneReferenceTrace
                 springBoneComputeSystem?.setChainTravelLimits(self.springBoneChainTravelLimits)
-                if model.springBoneBuffers != nil && model.attachments.allSatisfy({ $0.springBone == nil }) {
+                if model.springBoneBuffers != nil && !hasCosmeticSpringBone {
                     try springBoneComputeSystem?.populateSpringBoneData(model: model)
                 } else {
                     try model.withLock {
@@ -3067,6 +3095,7 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
                 if let springBoneCompute = springBoneComputeSystem {
                     springBoneCompute.integrationMode = springBoneIntegrationMode
                     springBoneCompute.collisionPolicy = springBoneCollisionPolicy
+                    springBoneCompute.locomotionAirflowMode = springBoneLocomotionAirflowMode
                     springBoneCompute.captureReferenceTrace = captureSpringBoneReferenceTrace
                     springBoneCompute.setChainTravelLimits(springBoneChainTravelLimits)
                     springBoneCompute.performanceTracker = performanceTracker

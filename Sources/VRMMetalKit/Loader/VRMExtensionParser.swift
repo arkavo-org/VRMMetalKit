@@ -909,6 +909,7 @@ public final class VRMExtensionParser {
                    chain["root"] as? Int == spring.joints[0].node,
                    chain["tip"] as? Int == spring.joints[1].node {
                     spring.excludeSyntheticColliders = true
+                    spring.windScale = 0
                 }
                 springBone.springs.append(spring)
             }

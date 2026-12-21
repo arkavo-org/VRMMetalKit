@@ -73,7 +73,7 @@ enum ColliderDimensionAudit {
     static func offenders(synthetic: [VRMCollider], model: VRMModel) -> [Offender] {
         var out: [Offender] = []
         for collider in synthetic {
-            guard let authored = maxAuthoredOutsideRadius(node: collider.node, model: model),
+            guard let authored = effectiveAuthoredOutsideRadius(node: collider.node, model: model),
                   let radius = collider.shape.radius,
                   radius > authored * ceiling + 1e-4 else { continue }
             let name: String
@@ -95,9 +95,28 @@ enum ColliderDimensionAudit {
         let count = min(prefixCount, synthetic.count)
         for index in 0..<count {
             if SpringBoneSegmentFit.keepsFractionRadius(node: synthetic[index].node, model: model) { continue }
-            guard let authored = maxAuthoredOutsideRadius(node: synthetic[index].node, model: model) else { continue }
+            guard let authored = effectiveAuthoredOutsideRadius(node: synthetic[index].node, model: model) else { continue }
             synthetic[index].shape = synthetic[index].shape.clampedRadius(authored * ceiling)
         }
+    }
+
+    /// Authored outside radius on `node`, falling back to the paired clavicle
+    /// (`leftShoulder` / `rightShoulder`) when an upper-arm bone carries no
+    /// authored colliders of its own.
+    static func effectiveAuthoredOutsideRadius(node: Int, model: VRMModel) -> Float? {
+        if let direct = maxAuthoredOutsideRadius(node: node, model: model) {
+            return direct
+        }
+        guard let humanoid = model.humanoid else { return nil }
+        if humanoid.getBoneNode(.leftUpperArm) == node,
+           let shoulder = humanoid.getBoneNode(.leftShoulder) {
+            return maxAuthoredOutsideRadius(node: shoulder, model: model)
+        }
+        if humanoid.getBoneNode(.rightUpperArm) == node,
+           let shoulder = humanoid.getBoneNode(.rightShoulder) {
+            return maxAuthoredOutsideRadius(node: shoulder, model: model)
+        }
+        return nil
     }
 
     /// Largest authored outside sphere or capsule radius parented to `node`.

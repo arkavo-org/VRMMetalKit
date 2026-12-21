@@ -156,7 +156,7 @@ public final class VRMAttachmentInstance: VRMSceneContent, @unchecked Sendable {
     /// Optional live dye/gradient/sheen override for hair cosmetic attachments.
     public internal(set) var hairStyle: VRMHairStyle?
     public let colliderBinding: VRMCosmeticColliderBinding
-    public let springBone: VRMSpringBone?
+    public internal(set) var springBone: VRMSpringBone?
 
     /// Mesh-local weights, accessed under the host model lock.
     internal fileprivate(set) var morphWeights: [Int: [Float]] = [:]
@@ -751,6 +751,74 @@ extension VRMModel {
             instance.hairStyle = style
             bumpMaterialRevisionLocked()
             return true
+        }
+    }
+
+    /// Mutates an attached cosmetic's SpringBone configuration under the model lock
+    /// and marks physics data dirty so the next renderer load, warmup, or
+    /// ``VRMRenderer/commitSpringBoneChanges(warmupNewChainSteps:)`` applies the changes.
+    ///
+    /// - Important: `body` runs while the model lock is held; do not call other
+    ///   locking `VRMModel` APIs from inside `body`.
+    /// - Returns: `true` if `handle` matched an attachment carrying SpringBone data.
+    @discardableResult
+    public func updateSpringBone(
+        for handle: VRMAttachmentHandle,
+        _ body: (inout VRMSpringBone) -> Void
+    ) -> Bool {
+        withLock {
+            guard let instance = attachments.first(where: { $0.handle == handle }),
+                  var springBone = instance.springBone else {
+                return false
+            }
+            body(&springBone)
+            instance.springBone = springBone
+            springBoneRevision &+= 1
+            bumpPhysicsRevisionLocked()
+            return true
+        }
+    }
+
+    /// Sets ``VRMSpring/excludeSyntheticColliders`` on matching SpringBone chains of an
+    /// attached cosmetic (such as wearable hair) while keeping authored colliders active.
+    ///
+    /// Call before ``VRMRenderer/loadModel(_:)`` / ``VRMRenderer/warmupPhysics(steps:)``
+    /// or follow with ``VRMRenderer/commitSpringBoneChanges(warmupNewChainSteps:)``.
+    ///
+    /// - Parameters:
+    ///   - exclude: `true` to skip generated body and foreign colliders while keeping
+    ///     authored colliders (including the cosmetic's ``VRMCosmeticColliderBinding``).
+    ///   - handle: Attachment handle returned when equipping the cosmetic.
+    ///   - name: Optional spring chain name to update; pass `nil` to update every spring
+    ///     on the attachment.
+    /// - Returns: Number of spring chains matching `name` (or all springs when `nil`).
+    @discardableResult
+    public func setSpringBoneExcludeSyntheticColliders(
+        _ exclude: Bool,
+        for handle: VRMAttachmentHandle,
+        springNamed name: String? = nil
+    ) -> Int {
+        withLock {
+            guard let instance = attachments.first(where: { $0.handle == handle }),
+                  var springBone = instance.springBone else {
+                return 0
+            }
+            var matched = 0
+            var changed = false
+            for i in springBone.springs.indices {
+                if let name, springBone.springs[i].name != name { continue }
+                matched += 1
+                if springBone.springs[i].excludeSyntheticColliders != exclude {
+                    springBone.springs[i].excludeSyntheticColliders = exclude
+                    changed = true
+                }
+            }
+            if changed {
+                instance.springBone = springBone
+                springBoneRevision &+= 1
+                bumpPhysicsRevisionLocked()
+            }
+            return matched
         }
     }
 

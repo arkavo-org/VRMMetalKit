@@ -107,8 +107,10 @@ final class SpringBoneEnhancedReferenceTests: XCTestCase {
         XCTAssertEqual(MemoryLayout<ReferenceBodyContactTraceGPU>.stride, 20)
         XCTAssertEqual(MemoryLayout<ReferenceBodyContactTraceGPU>.offset(of: \.fallbackReason), 16)
 
-        XCTAssertEqual(MemoryLayout<ReferenceChainDescGPU>.stride, 336)
+        XCTAssertEqual(MemoryLayout<ReferenceChainDescGPU>.stride, 368)
         XCTAssertEqual(MemoryLayout<ReferenceChainDescGPU>.alignment, 16)
+        XCTAssertEqual(MemoryLayout<ReferenceChainDescGPU>.offset(of: \.airflow), 336)
+        XCTAssertEqual(MemoryLayout<ReferenceChainDescGPU>.offset(of: \.windScale), 352)
 
         XCTAssertEqual(MemoryLayout<ReferenceEnhancedParamsGPU>.stride, 16)
         XCTAssertEqual(MemoryLayout<ReferenceEnhancedParamsGPU>.alignment, 4)
@@ -435,7 +437,9 @@ final class SpringBoneEnhancedReferenceTests: XCTestCase {
         XCTAssertEqual(capsule.residualDepth, 0.025, accuracy: 1e-6)
         XCTAssertLessThan(trace.finalLengthError, 1e-6)
 
-        body.translation = [1, 0, 0]
+        // Move the body away from the +X contact face so no sweep intersects the strand
+        // and verify the reused trace buffer slot is cleared.
+        body.translation = [-1, 0, 0]
         body.updateWorldTransform()
         XCTAssertTrue(try tick().bodyContacts.isEmpty)
     }

@@ -35,9 +35,13 @@ import Foundation
 /// Enhanced protection also accepts nearby body colliders when the renderer
 /// joins a contact group. These are resolved discretely after authored contacts.
 /// To keep hair and garment protection while excluding an internal deformation
-/// chain, set ``VRMSpring/excludeSyntheticColliders`` before renderer warmup.
+/// chain or a fitted wearable hair lock, set ``VRMSpring/excludeSyntheticColliders``
+/// before renderer warmup (or call
+/// ``VRMModel/setSpringBoneExcludeSyntheticColliders(_:for:springNamed:)``
+/// for attached hair cosmetics).
 /// ```swift
 /// model.springBone?.springs[tissueIndex].excludeSyntheticColliders = true
+/// model.setSpringBoneExcludeSyntheticColliders(true, for: hairHandle, springNamed: "FrontLock")
 /// ```
 public enum VRMSpringBoneCollisionPolicy: String, Sendable, Equatable, Codable, CaseIterable {
     /// Resolve from the integration cadence.

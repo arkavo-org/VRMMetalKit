@@ -1043,16 +1043,34 @@ public struct VRMSpring: Sendable {
     /// explicit collider groups and their order. An excluded chain with no groups
     /// ignores its own model's colliders. A cosmetic's separate
     /// host collider binding still applies. Set before loading the model into the
-    /// renderer to apply the exclusion during warmup. This is a runtime setting
+    /// renderer (or on an attached wearable via
+    /// ``VRMModel/setSpringBoneExcludeSyntheticColliders(_:for:springNamed:)``)
+    /// to apply the exclusion during warmup. This is a runtime setting
     /// and is not serialized into `VRMC_springBone`.
     /// The loader also sets it for tissue chains with matching VRMAuthorKit adultMotion metadata.
     public var excludeSyntheticColliders: Bool = false
+    /// Optional per-spring scale applied to ambient wind and locomotion relative
+    /// airflow in ``VRMSpringBoneIntegrationMode/vrm1Fixed60`` mode.
+    ///
+    /// When `nil`, non-bust chains use `1.0` and legacy chains whose name contains
+    /// `bust` default to `0.0`. The loader also sets `0.0` on tissue chains matched
+    /// by `extras.adultMotion.chains`. Negative values are clamped to `0.0`.
+    /// This is a runtime setting and is not serialized into `VRMC_springBone`.
+    public var windScale: Float? = nil
     /// Optional node whose transform serves as the inertia-compensation reference (typically the hips).
     public var center: Int?
 
     /// Preserve the default exclusion for legacy bust chains.
     var allowsSyntheticColliders: Bool {
         !excludeSyntheticColliders && !(name ?? "").lowercased().contains("bust")
+    }
+
+    /// Effective wind and locomotion-airflow scale (`>= 0`).
+    var effectiveWindScale: Float {
+        if let windScale {
+            return windScale.isFinite ? max(0, windScale) : 0
+        }
+        return (name ?? "").lowercased().contains("bust") ? 0 : 1
     }
 
     /// Creates a spring chain.
