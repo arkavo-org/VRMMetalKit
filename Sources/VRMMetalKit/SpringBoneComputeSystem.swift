@@ -1176,6 +1176,8 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
         var previousExternalForSleep: ForeignColliderSnapshot
         var prevFixed60ExternalVelocity: SIMD3<Float>
         var airflowPhase: Float
+        var restPoseNodes: [ObjectIdentifier: SpringBoneReferenceState.RestPoseNodeSnapshot]
+        var restPoseModelID: ObjectIdentifier?
     }
 
     private static func bindPosition(of matrix: float4x4) -> SIMD3<Float> {
@@ -1397,7 +1399,9 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
             previousForeignForSleep: previousForeignForSleep,
             previousExternalForSleep: previousExternalForSleep,
             prevFixed60ExternalVelocity: referenceState.prevFixed60ExternalVelocity,
-            airflowPhase: referenceState.airflowPhase
+            airflowPhase: referenceState.airflowPhase,
+            restPoseNodes: referenceState.restPoseNodes,
+            restPoseModelID: referenceState.restPoseModelID
         )
     }
 

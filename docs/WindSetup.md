@@ -41,20 +41,22 @@ let gust = 0.85 + 0.15 * sin(0.5 * windTime) + 0.045 * sin(1.3 * windTime)
 let wind = globalParams.windDirection * (globalParams.windAmplitude * gust)
 ```
 
-The gust factor stays within 0.655–1.045, so gusts preserve the direction of a positive wind. [SpringBoneReference.metal](../Sources/VRMMetalKit/Shaders/SpringBoneReference.metal) weights this vector using `smoothstep(0.15, 0.35, joint.dragForce)`. Exposure depends on authored drag, independently of temporary braking, chain names and collision exclusions.
+The gust factor stays within 0.655–1.045, so gusts preserve the direction of a positive wind. [SpringBoneReference.metal](../Sources/VRMMetalKit/Shaders/SpringBoneReference.metal) scales ambient wind (and automatic locomotion airflow) by each chain's `VRMSpring.windScale` (`chain.windScale`), rather than gating exposure on authored `dragForce`. Low-drag chains such as ribbon ends therefore receive full wind by default.
 
-| Authored `dragForce` | Wind exposure |
+| `VRMSpring.windScale` | Wind exposure |
 | --- | --- |
-| ≤ 0.15 | None |
-| 0.25 | Half |
-| ≥ 0.35 | Full |
+| `nil` (default for hair, ribbons, cloth) | Full (`1.0`) |
+| `nil` (legacy `bust` or imported `adultMotion` tissue chains) | None (`0.0`) |
+| `0.0` | None |
+| `0.5` | Half |
+| `1.0` | Full |
 
-The shader adds `exposure × wind × deltaTime` to the predicted tail **once per 1/60 s tick** before length projection and contacts. At phase zero, the example contributes 4.25 mm per tick at full exposure before constraints. Actual displacement also depends on inertia, stiffness, length, travel limits and contacts.
+The shader adds `windScale × (wind + airflow) × deltaTime` to the predicted tail **once per 1/60 s tick** before length projection and contacts. At phase zero with zero locomotion velocity, the example contributes 4.25 mm per tick at full exposure (`windScale = 1.0`) before constraints. Actual displacement also depends on inertia, stiffness, length, travel limits and contacts.
 
 Set amplitude directly in m/s. Remove any inverse-timestep or presentation-rate scaling from older integrations. Tune against the intended model and pose with an otherwise identical zero-wind run.
 
 ## Troubleshooting
 
-If a chain stays still, check the integration mode, `enableSpringBone`, active quality tier, model spring data, direction, amplitude and authored drag. For a low-drag joint, raising amplitude cannot overcome zero exposure. If gusts vary with frame rate, verify that the host advances phase only once per pose using actual elapsed time.
+If a chain stays still, check the integration mode, `enableSpringBone`, active quality tier, model spring data, direction, amplitude and `VRMSpring.windScale`. For chains whose effective `windScale` is `0.0` (such as bust or `adultMotion` tissue chains by default), raising amplitude has no effect until `windScale` is set to a positive value. If gusts vary with frame rate, verify that the host advances phase only once per pose using actual elapsed time.
 
 For temporary gusts and other runtime inputs, see the [SpringBone physics article](../Sources/VRMMetalKit/VRMMetalKit.docc/Articles/SpringBonePhysics.md#runtime-controls) and the [2.0 migration guide](MIGRATING_TO_2_0.md#springbone).

@@ -172,10 +172,13 @@ frame and records the second. Capture keeps chains awake and reserves space for
 one contact per segment and generated collider. Turn it off for timing runs.
 
 Each segment retains its `chainName` and the authored projections in order. Its `bodyContacts`
-list covers the first endpoint pass against the wearer's generated outside
-spheres and capsules, in solver order, including optional collider metadata
-(`colliderNodeName`, `colliderShape`, and `colliderRadius`). Authored colliders, peers, props, span
-tests and refinement passes do not add entries. A collider index is local to
+list covers the wearer's generated outside spheres and capsules from the first
+endpoint pass — plus head-attached upper-arm span projections (which record
+`timeOfImpact == nil`, set `inflatedRadius` to the solid sweep core, and fold
+span displacement into `correctionDistance`) — in solver order, including
+optional collider metadata (`colliderNodeName`, `colliderShape`, and
+`colliderRadius`). Authored colliders, peers, props, garment segment-span
+passes and refinement passes do not add entries. A collider index is local to
 the current physics layout.
 
 For each contact, `timeOfImpact` is the fraction along the relative path to

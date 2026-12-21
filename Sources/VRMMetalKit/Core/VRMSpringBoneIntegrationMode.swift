@@ -408,7 +408,9 @@ public struct VRMSpringBoneWarmupDisplacement: Sendable, Equatable {
     public let chainName: String?
     /// `true` for a host avatar chain, `false` for an attached cosmetic chain.
     public let sourceIsHost: Bool
-    /// Segment index (`0 ..< jointCount - 1`) with the largest warm-up displacement.
+    /// Segment index (`0 ..< jointCount - 1`) this report anchors to: the segment of
+    /// ``primaryBodyContact`` when one was recorded, otherwise the segment with the
+    /// largest settled warm-up displacement.
     public let segmentIndex: Int
     /// Maximum joint displacement from rest after the first warm-up tick, in metres.
     public let firstStepDisplacement: Float

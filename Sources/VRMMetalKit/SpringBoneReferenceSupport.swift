@@ -191,6 +191,12 @@ final class SpringBoneReferenceState: @unchecked Sendable {
         let authoredAngleLimit: Float
     }
 
+    struct RestPoseNodeSnapshot {
+        let worldMatrix: float4x4
+        let translation: SIMD3<Float>
+        let scale: SIMD3<Float>
+    }
+
     struct Fixed60ChainTransform {
         let rootParentWorld: float4x4
         let rootLiveTranslation: SIMD3<Float>
@@ -263,6 +269,11 @@ final class SpringBoneReferenceState: @unchecked Sendable {
     var syntheticRestLimitsBuffer: MTLBuffer?
     var syntheticRestLimitsCount: Int = 0
     var chainRestLimitsSignatures: [UInt64] = []
+    /// Host skeleton node transforms captured at load/seed time so mid-animation spring
+    /// edits and cosmetic equips always measure synthetic rest-clearance caps against the
+    /// rest body pose rather than the current animated pose.
+    var restPoseNodes: [ObjectIdentifier: RestPoseNodeSnapshot] = [:]
+    var restPoseModelID: ObjectIdentifier?
 
     // Per-frame-slot (`maxBufferedFrames`) host-upload & GPU-readback buffers so
     // async in-flight frames never race each other's inputs or completion readbacks.
@@ -343,6 +354,8 @@ final class SpringBoneReferenceState: @unchecked Sendable {
         syntheticRestLimitsBuffer = nil
         syntheticRestLimitsCount = 0
         chainRestLimitsSignatures.removeAll(keepingCapacity: true)
+        restPoseNodes.removeAll(keepingCapacity: true)
+        restPoseModelID = nil
         chainDescsBuffer = nil
         collidersBuffer = nil
         stepParamsBuffer = nil
@@ -518,6 +531,15 @@ extension SpringBoneComputeSystem {
                     outRotPtr[b] = rot.vector
                 }
             }
+        }
+
+        // Preserve the load/rest-pose skeleton snapshot across mid-animation dynamic
+        // rebuilds; only capture fresh host transforms on initial load (snapshot == nil).
+        if let snapshot {
+            referenceState.restPoseNodes = snapshot.restPoseNodes
+            referenceState.restPoseModelID = snapshot.restPoseModelID
+        } else {
+            captureRestPoseSkeleton(model: model)
         }
 
         // Selective reference warmup ONLY on newly attached chains, keeping surviving
@@ -1264,6 +1286,11 @@ extension SpringBoneComputeSystem {
 
         replaceReferenceStateBuffers(numBones: numBones)
         if !preserveRestLimits
+            && (referenceState.restPoseNodes.isEmpty
+                || referenceState.restPoseModelID != ObjectIdentifier(model)) {
+            captureRestPoseSkeleton(model: model)
+        }
+        if !preserveRestLimits
             || referenceState.syntheticRestLimitsCount != referenceState.syntheticColliders.count
             || referenceState.syntheticRestLimitsBuffer == nil {
             buildSyntheticRestLimits(model: model, layout: layout, buffers: buffers, preserving: nil)
@@ -1402,6 +1429,53 @@ extension SpringBoneComputeSystem {
         return coreDist <= authored.radius + synthetic.radius + 1e-4
     }
 
+    private func captureRestPoseSkeleton(model: VRMModel) {
+        var captured: [ObjectIdentifier: SpringBoneReferenceState.RestPoseNodeSnapshot] = [:]
+        captured.reserveCapacity(model.nodes.count)
+        for node in model.nodes {
+            captured[ObjectIdentifier(node)] = SpringBoneReferenceState.RestPoseNodeSnapshot(
+                worldMatrix: node.worldMatrix,
+                translation: node.translation,
+                scale: node.scale
+            )
+        }
+        referenceState.restPoseNodes = captured
+        referenceState.restPoseModelID = ObjectIdentifier(model)
+    }
+
+    private func restWorldMatrix(for node: VRMNode) -> float4x4 {
+        let nodeID = ObjectIdentifier(node)
+        if let snap = referenceState.restPoseNodes[nodeID] {
+            return snap.worldMatrix
+        }
+        // Walk up the parent chain until we reach a captured host rest-pose node
+        // (anchoring newly attached cosmetics into the exact rest-pose body frame)
+        // or the scene root (falling back to the immutable authored bind pose).
+        var chain: [VRMNode] = []
+        var cursor: VRMNode? = node
+        var visited = Set<ObjectIdentifier>()
+        var baseWorld = matrix_identity_float4x4
+        while let current = cursor {
+            let id = ObjectIdentifier(current)
+            if let snap = referenceState.restPoseNodes[id] {
+                baseWorld = snap.worldMatrix
+                break
+            }
+            guard visited.insert(id).inserted else { break }
+            chain.append(current)
+            cursor = current.parent
+        }
+        var world = baseWorld
+        for item in chain.reversed() {
+            world = simd_mul(world, VRMSkeletonRemapper.trsMatrix(
+                translation: item.initialTranslation,
+                rotation: item.initialRotation,
+                scale: item.initialScale
+            ))
+        }
+        return world
+    }
+
     private func computeChainRestWorldPositions(
         chain: ComposedSpringChain,
         boneStart: Int
@@ -1411,10 +1485,17 @@ extension SpringBoneComputeSystem {
         let descs = referenceState.baseJointDescs
         guard boneStart + count <= descs.count,
               let rootNode = chain.jointNodes[0] else {
-            return chain.jointNodes.map { $0?.worldPosition ?? .zero }
+            return chain.jointNodes.map { node in
+                guard let node else { return .zero }
+                let wm = restWorldMatrix(for: node)
+                return SIMD3<Float>(wm.columns.3.x, wm.columns.3.y, wm.columns.3.z)
+            }
         }
         var positions = [SIMD3<Float>](repeating: .zero, count: count)
-        var parentWorld = rootNode.parent?.worldMatrix ?? matrix_identity_float4x4
+        var parentWorld = rootNode.parent.map { restWorldMatrix(for: $0) } ?? matrix_identity_float4x4
+        let rootSnap = referenceState.restPoseNodes[ObjectIdentifier(rootNode)]
+        let rootT = rootSnap?.translation ?? rootNode.initialTranslation
+        let rootS = rootSnap?.scale ?? rootNode.initialScale
         for j in 0..<count {
             let b = boneStart + j
             let desc = descs[b]
@@ -1422,9 +1503,9 @@ extension SpringBoneComputeSystem {
             if j == 0 {
                 let q = simd_quatf(vector: desc.initialLocalRotation)
                 localInit = Self.composeAffineTRS(
-                    translation: rootNode.translation,
+                    translation: rootT,
                     rotation: q,
-                    scale: rootNode.scale
+                    scale: rootS
                 )
             } else {
                 localInit = desc.initialLocalMatrix
@@ -1439,14 +1520,20 @@ extension SpringBoneComputeSystem {
     private static func restLimitsSignature(
         chain: ComposedSpringChain,
         boneStart: Int,
+        rootRestPosition: SIMD3<Float>,
         auxPtr: UnsafePointer<SpringBoneCollisionAux>?,
         layout: ComposedSpringBoneLayout,
-        liveAuthored: [ReferenceColliderGPU],
-        liveSynthetics: [ReferenceSyntheticColliderGPU],
+        restAuthored: [ReferenceColliderGPU],
+        restSynthetics: [ReferenceSyntheticColliderGPU],
         syntheticColliders: [(collider: ComposedCollider, isUpperArm: Bool)]
     ) -> UInt64 {
         var hasher = Hasher()
         hasher.combine(chain.jointNodes.count)
+        // Quantize rest-space root position at 0.1 mm so live animation never churns the cache
+        // while attachment transform updates (e.g. setAttachmentTransform) invalidate it.
+        hasher.combine(Int32((rootRestPosition.x * 10_000).rounded()))
+        hasher.combine(Int32((rootRestPosition.y * 10_000).rounded()))
+        hasher.combine(Int32((rootRestPosition.z * 10_000).rounded()))
         for (j, setting) in chain.jointSettings.enumerated() {
             hasher.combine(setting.hitRadius.bitPattern)
             if let auxPtr {
@@ -1457,13 +1544,11 @@ extension SpringBoneComputeSystem {
         }
         hasher.combine(chain.orderedColliderIndices.count)
         for colIdx in chain.orderedColliderIndices {
-            guard colIdx < layout.authoredColliders.count, colIdx < liveAuthored.count else { continue }
+            guard colIdx < layout.authoredColliders.count, colIdx < restAuthored.count else { continue }
             hasher.combine(ObjectIdentifier(layout.authoredColliders[colIdx].node))
-            let c = liveAuthored[colIdx]
+            let c = restAuthored[colIdx]
             hasher.combine(c.shapeType)
             hasher.combine(c.radius.bitPattern)
-            // Quantize local geometry at 0.1 mm so benign pose motion does not churn cache
-            // while authored collider edits invalidate it.
             switch layout.authoredColliders[colIdx].shape {
             case .sphere(let off, let r), .insideSphere(let off, let r):
                 hasher.combine(off.x.bitPattern); hasher.combine(off.y.bitPattern); hasher.combine(off.z.bitPattern)
@@ -1477,8 +1562,8 @@ extension SpringBoneComputeSystem {
                 hasher.combine(n.x.bitPattern); hasher.combine(n.y.bitPattern); hasher.combine(n.z.bitPattern)
             }
         }
-        hasher.combine(liveSynthetics.count)
-        for (si, col) in liveSynthetics.enumerated() {
+        hasher.combine(restSynthetics.count)
+        for (si, col) in restSynthetics.enumerated() {
             hasher.combine(col.shapeType)
             hasher.combine(col.radius.bitPattern)
             if si < syntheticColliders.count {
@@ -1490,10 +1575,11 @@ extension SpringBoneComputeSystem {
     }
 
     /// Computes per-(bone, syntheticCollider) `(effectiveRadius, sweepCore)` caps at
-    /// the authored rest pose so fitted hair or cloth locks that already clear the body
-    /// surface are not shoved outward on frame 1 while preserving swept limb protection
-    /// during movement. Uncapped pairs store sentinel `(-1, -1)` so the GPU evaluates
-    /// live radii directly.
+    /// the captured rest body pose so fitted hair or cloth locks that already clear the
+    /// body surface are not shoved outward on frame 1 while preserving swept limb
+    /// protection during movement — including when springs are edited or cosmetics are
+    /// equipped mid-animation. Uncapped pairs store sentinel `(-1, -1)` so the GPU
+    /// evaluates live radii directly.
     private func buildSyntheticRestLimits(
         model: VRMModel,
         layout: ComposedSpringBoneLayout,
@@ -1515,8 +1601,8 @@ extension SpringBoneComputeSystem {
             return
         }
 
-        let liveSynthetics = sampleLiveSyntheticReferenceColliders()
-        let liveAuthored = sampleLiveAuthoredReferenceColliders()
+        let restSynthetics = sampleSyntheticReferenceColliders { self.restWorldMatrix(for: $0) }
+        let restAuthored = sampleAuthoredReferenceColliders { self.restWorldMatrix(for: $0) }
         let auxPtr: UnsafePointer<SpringBoneCollisionAux>? = referenceState.collisionAuxBuffer.map {
             UnsafePointer($0.contents().bindMemory(to: SpringBoneCollisionAux.self, capacity: numBones))
         }
@@ -1534,13 +1620,15 @@ extension SpringBoneComputeSystem {
             guard count > 0 else { continue }
             guard boneCursor + count <= numBones else { break }
 
+            let restPositions = computeChainRestWorldPositions(chain: chain, boneStart: boneCursor)
             let sig = Self.restLimitsSignature(
                 chain: chain,
                 boneStart: boneCursor,
+                rootRestPosition: restPositions[0],
                 auxPtr: auxPtr,
                 layout: layout,
-                liveAuthored: liveAuthored,
-                liveSynthetics: liveSynthetics,
+                restAuthored: restAuthored,
+                restSynthetics: restSynthetics,
                 syntheticColliders: referenceState.syntheticColliders
             )
             signatures[chainIdx] = sig
@@ -1560,7 +1648,6 @@ extension SpringBoneComputeSystem {
                 continue
             }
 
-            let restPositions = computeChainRestWorldPositions(chain: chain, boneStart: boneCursor)
             let authoredIndices = chain.orderedColliderIndices
 
             // Determine per-synthetic-collider whether this chain authors spatially
@@ -1571,7 +1658,7 @@ extension SpringBoneComputeSystem {
             var chainMaxAuthoredR = [Float](repeating: 0, count: numSynth)
             var regionAuthoredIndices = [[Int]](repeating: [], count: numSynth)
             for si in 0..<numSynth {
-                let col = liveSynthetics[si]
+                let col = restSynthetics[si]
                 guard col.shapeType == 0 || col.shapeType == 2 else { continue }
                 let region = synthRegions[si]
                 var indices: [Int] = []
@@ -1579,10 +1666,10 @@ extension SpringBoneComputeSystem {
                 var maxR: Float = 0
                 for colIdx in authoredIndices {
                     guard colIdx < layout.authoredColliders.count,
-                          colIdx < liveAuthored.count else { continue }
+                          colIdx < restAuthored.count else { continue }
                     let aNodeID = ObjectIdentifier(layout.authoredColliders[colIdx].node)
                     guard region.contains(aNodeID) else { continue }
-                    let aCol = liveAuthored[colIdx]
+                    let aCol = restAuthored[colIdx]
                     guard aCol.shapeType == 0 || aCol.shapeType == 2 else { continue }
                     guard Self.collidersOverlapSpatially(aCol, col) else { continue }
                     indices.append(colIdx)
@@ -1615,7 +1702,7 @@ extension SpringBoneComputeSystem {
                 let hasSegContact = (aux.flags & SpringBoneCollisionAux.segmentContact) != 0
 
                 for si in 0..<numSynth {
-                    let col = liveSynthetics[si]
+                    let col = restSynthetics[si]
                     guard col.shapeType == 0 || col.shapeType == 2 else { continue }
                     let nominalR = col.radius + nominalHit
                     var effectiveR = nominalR
@@ -1626,7 +1713,7 @@ extension SpringBoneComputeSystem {
                     var allowRestLimit = chainClearsRegionSolid[si]
                     if allowRestLimit {
                         for colIdx in regionAuthoredIndices[si] {
-                            if Self.authoredColliderClearance(tailPos, hitRadius: joint.hitRadius, collider: liveAuthored[colIdx]) < -1e-4 {
+                            if Self.authoredColliderClearance(tailPos, hitRadius: joint.hitRadius, collider: restAuthored[colIdx]) < -1e-4 {
                                 allowRestLimit = false
                                 break
                             }
@@ -1747,12 +1834,18 @@ extension SpringBoneComputeSystem {
     }
 
     private func sampleLiveAuthoredReferenceColliders() -> [ReferenceColliderGPU] {
+        sampleAuthoredReferenceColliders { $0.worldMatrix }
+    }
+
+    private func sampleAuthoredReferenceColliders(
+        worldMatrix: (VRMNode) -> float4x4
+    ) -> [ReferenceColliderGPU] {
         guard !referenceState.authoredColliders.isEmpty else { return [] }
         var result: [ReferenceColliderGPU] = []
         result.reserveCapacity(referenceState.authoredColliders.count)
         var sphereIndex = 0
         for collider in referenceState.authoredColliders {
-            let wm = collider.node.worldMatrix
+            let wm = worldMatrix(collider.node)
             switch collider.shape {
             case .sphere(let offset, let radius):
                 let effectiveRadius = sphereColliderRadiusOverrides[sphereIndex] ?? radius
@@ -1894,11 +1987,17 @@ extension SpringBoneComputeSystem {
     }
 
     private func sampleLiveSyntheticReferenceColliders() -> [ReferenceSyntheticColliderGPU] {
+        sampleSyntheticReferenceColliders { $0.worldMatrix }
+    }
+
+    private func sampleSyntheticReferenceColliders(
+        worldMatrix: (VRMNode) -> float4x4
+    ) -> [ReferenceSyntheticColliderGPU] {
         guard !referenceState.syntheticColliders.isEmpty else { return [] }
         var result: [ReferenceSyntheticColliderGPU] = []
         result.reserveCapacity(referenceState.syntheticColliders.count)
         for (collider, isUpperArm) in referenceState.syntheticColliders {
-            let wm = collider.node.worldMatrix
+            let wm = worldMatrix(collider.node)
             let worldRotation = simd_float3x3(
                 SIMD3<Float>(wm[0][0], wm[0][1], wm[0][2]),
                 SIMD3<Float>(wm[1][0], wm[1][1], wm[1][2]),
