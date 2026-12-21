@@ -27,6 +27,7 @@ final class CompositeModelLockTests: XCTestCase {
 
     override func tearDown() {
         VRMRenderer.testHookBetweenCompositePhases = nil
+        VRMRenderer.testHookBeforeInflightWait = nil
         super.tearDown()
     }
 
@@ -57,6 +58,61 @@ final class CompositeModelLockTests: XCTestCase {
             let model = try XCTUnwrap(renderer.model)
             XCTAssertTrue(Self.lockIsFree(model), "drawComposite must release every model lock when it returns")
         }
+    }
+
+    /// The wait for a free uniform buffer lasts as long as the GPU is behind. Holding the
+    /// model locks through it stalls every animation thread for the same time (#215).
+    func testCompositeWaitsForInFlightSlotsWithoutHoldingModelLocks() async throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal not available") }
+        let renderers = [try await makeRenderer(device: device), try await makeRenderer(device: device)]
+        let models = try renderers.map { try XCTUnwrap($0.model) }
+
+        var freeAtWait: [Bool] = []
+        VRMRenderer.testHookBeforeInflightWait = { _ in
+            freeAtWait.append(models.allSatisfy(Self.lockIsFree))
+        }
+
+        let (color, depth, pass) = try makeTargets(device: device)
+        let queue = try XCTUnwrap(device.makeCommandQueue())
+        let cb = try XCTUnwrap(queue.makeCommandBuffer())
+        VRMRenderer.drawComposite(renderers: renderers, to: color, depth: depth,
+                                  commandBuffer: cb, renderPassDescriptor: pass)
+        cb.commit()
+        await cb.completed()
+        XCTAssertNil(cb.error)
+
+        XCTAssertEqual(freeAtWait, [true, true],
+                       "Each renderer waits for one slot, before any model lock is taken")
+    }
+
+    func testCompositeReturnsEveryInFlightSlot() async throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal not available") }
+        let renderers = [try await makeRenderer(device: device), try await makeRenderer(device: device)]
+        let (color, depth, pass) = try makeTargets(device: device)
+        let queue = try XCTUnwrap(device.makeCommandQueue())
+
+        for _ in 0..<(VRMRenderer.maxBufferedFrames * 2) {
+            let cb = try XCTUnwrap(queue.makeCommandBuffer())
+            VRMRenderer.drawComposite(renderers: renderers, to: color, depth: depth,
+                                      commandBuffer: cb, renderPassDescriptor: pass)
+            cb.commit()
+            await cb.completed()
+            XCTAssertNil(cb.error)
+        }
+
+        for renderer in renderers {
+            XCTAssertEqual(Self.availableSlots(renderer), VRMRenderer.maxBufferedFrames)
+        }
+    }
+
+    private static func availableSlots(_ renderer: VRMRenderer) -> Int {
+        var taken = 0
+        while taken <= VRMRenderer.maxBufferedFrames,
+              renderer.inflightSemaphore.wait(timeout: .now() + (taken < VRMRenderer.maxBufferedFrames ? 5 : 0)) == .success {
+            taken += 1
+        }
+        for _ in 0..<taken { renderer.inflightSemaphore.signal() }
+        return taken
     }
 
     private static func lockIsFree(_ model: VRMModel) -> Bool {

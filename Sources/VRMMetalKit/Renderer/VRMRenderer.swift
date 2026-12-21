@@ -2573,6 +2573,13 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
             return
         }
 
+        // Wait for the GPU before locking. The wait lasts as long as the GPU is behind,
+        // and animation threads would stall on the model locks for all of it (#215).
+        for r in active where !r.compositorHeldSlot {
+            r.waitForInflightSlot()
+            r.compositorHeldSlot = true
+        }
+
         // Hold every model's lock from the compute phase (palettes, morphs, physics)
         // through the render phase (node transforms for rigid draws), so another thread
         // cannot move nodes in between. A stable order keeps concurrent composites from
@@ -2596,7 +2603,6 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
         withUnsafeMutablePointer(to: &sharedComputeEncoder) { sharedPtr in
             for r in ordered {
                 r.compositorDeferCompletion = true
-                r.compositorHeldSlot = false
                 r.compositorSkipSimulation = false
                 r.compositePopulateMaterialSlots = false
                 r.compositorViewIndex = 0
@@ -2843,6 +2849,15 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
         Set(preSkinnedBufferRings.flatMap { $0.keys.map(\.streamID) }).count
     }
 
+    /// Test hook: called on the encoding thread just before it waits for an in-flight slot.
+    nonisolated(unsafe) static var testHookBeforeInflightWait: ((VRMRenderer) -> Void)?
+
+    /// Waits until the GPU has retired a frame, freeing a uniform buffer in the ring.
+    private func waitForInflightSlot() {
+        Self.testHookBeforeInflightWait?(self)
+        _ = inflightSemaphore.wait(timeout: .distantFuture)
+    }
+
     private func drawCore(viewport: ViewportSource, commandBuffer: MTLCommandBuffer, mode: DrawExecutionMode) {
         // DEBUG: Confirm we're in drawCore
         if frameCounter <= 2 || frameCounter % 60 == 0 {
@@ -2852,9 +2867,8 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
 
         let simulate = !compositorSkipSimulation
         drawUVAnimationTime = Float(uvAnimationTime)
-        if simulate {
-            // Wait for a free uniform buffer (triple buffering sync)
-            _ = inflightSemaphore.wait(timeout: .distantFuture)
+        if simulate && !compositorHeldSlot {
+            waitForInflightSlot()
             if compositorDeferCompletion {
                 compositorHeldSlot = true
             }
