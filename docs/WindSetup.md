@@ -46,8 +46,8 @@ The gust factor stays within 0.655–1.045, so gusts preserve the direction of a
 | `VRMSpring.windScale` | Wind exposure |
 | --- | --- |
 | `nil` (default for hair, ribbons, cloth) | Full (`1.0`) |
-| `nil` (legacy `bust` or imported `adultMotion` tissue chains) | None (`0.0`) |
-| `0.0` | None |
+| `nil` (legacy `bust` springs) | None (`0.0`) |
+| `0.0` (including imported `adultMotion` tissue chains at load) | None |
 | `0.5` | Half |
 | `1.0` | Full |
 

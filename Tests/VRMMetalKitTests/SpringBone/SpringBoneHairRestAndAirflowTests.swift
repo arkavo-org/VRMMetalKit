@@ -1340,9 +1340,11 @@ final class SpringBoneHairRestAndAirflowTests: XCTestCase {
             armNode.updateLocalMatrix()
             model.updateNodeTransforms()
 
-            // Author a small sphere on rightUpperArm (r = 0.025) and a larger synthetic capsule
-            // (r = 0.056) along the arm, plus a host lock hanging in front of the head well clear
-            // of the resting arm.
+            // Author a small sphere near the shoulder (offset -0.05, r = 0.025) and a larger
+            // synthetic capsule (r = 0.056, length 0.24) along the arm. At the animated pose
+            // below, the lock sits ~137 mm down the arm — well clear (> 60 mm) of the authored
+            // sphere while passing straight through the synthetic capsule — so live-pose sampling
+            // would wrongly cap the arm capsule down to 0.5 * col.radius.
             let invHead = simd_inverse(headNode.worldMatrix)
             let lockWorldStart = headNode.worldPosition + SIMD3<Float>(-0.08, -0.02, 0.06)
             let local4 = invHead * SIMD4<Float>(lockWorldStart, 1)
@@ -1352,11 +1354,27 @@ final class SpringBoneHairRestAndAirflowTests: XCTestCase {
             let h1 = try makeNode(index: model.nodes.count, name: "HostFrontLock_1",
                                   translation: SIMD3<Float>(0, -0.10, 0), parent: h0)
             model.nodes.append(h1)
+
+            // Positive control: a second host lock fitted 50 mm from the arm capsule at rest
+            // (clearing the 25 mm authored sphere at -0.05 by > 15 mm while sitting inside the
+            // 56 mm synthetic capsule) so it genuinely receives a non-sentinel rest cap at load
+            // and must preserve that exact cap across mid-run rebuilds.
+            model.updateNodeTransforms()
+            let restArmShoulder50 = armNode.worldMatrix * SIMD4<Float>(-0.05, 0, 0, 1)
+            let fittedWorldTail = SIMD3<Float>(restArmShoulder50.x, restArmShoulder50.y, restArmShoulder50.z) + SIMD3<Float>(0, 0, 0.048)
+            let fittedWorldHead = fittedWorldTail + SIMD3<Float>(0, 0.08, 0)
+            let fHeadLocal4 = invHead * SIMD4<Float>(fittedWorldHead, 1)
+            let f0 = try makeNode(index: model.nodes.count, name: "FittedControlLock_0",
+                                  translation: SIMD3<Float>(fHeadLocal4.x, fHeadLocal4.y, fHeadLocal4.z), parent: headNode)
+            model.nodes.append(f0)
+            let f1 = try makeNode(index: model.nodes.count, name: "FittedControlLock_1",
+                                  translation: SIMD3<Float>(0, -0.08, 0), parent: f0)
+            model.nodes.append(f1)
             model.updateNodeTransforms()
 
             var sb = VRMSpringBone()
             sb.colliders = [
-                VRMCollider(node: rightArmIdx, shape: .sphere(offset: SIMD3<Float>(-0.12, 0, 0), radius: 0.025))
+                VRMCollider(node: rightArmIdx, shape: .sphere(offset: SIMD3<Float>(-0.05, 0, 0), radius: 0.025))
             ]
             sb.colliderGroups = [VRMColliderGroup(name: "RightArm", colliders: [0])]
             sb.syntheticColliders = [
@@ -1366,7 +1384,13 @@ final class SpringBoneHairRestAndAirflowTests: XCTestCase {
             var hostSpring = VRMSpring(name: "HostFrontLock")
             hostSpring.joints = [j0, VRMSpringJoint(node: h1.index)]
             hostSpring.colliderGroups = [0]
-            sb.springs = [hostSpring]
+
+            var fj0 = VRMSpringJoint(node: f0.index); fj0.hitRadius = 0.008; fj0.stiffness = 0.5; fj0.dragForce = 0.4
+            var fittedSpring = VRMSpring(name: "FittedControlLock")
+            fittedSpring.joints = [fj0, VRMSpringJoint(node: f1.index)]
+            fittedSpring.colliderGroups = [0]
+
+            sb.springs = [hostSpring, fittedSpring]
             model.springBone = sb
             try model.initializeSpringBoneGPUSystem(device: device, syntheticColliders: .keep)
 
@@ -1374,8 +1398,14 @@ final class SpringBoneHairRestAndAirflowTests: XCTestCase {
             renderer.loadModel(model)
             let sys = try XCTUnwrap(renderer.springBoneComputeSystem)
 
-            // Sanity-check: at rest, the synthetic arm capsule is > 120 mm away from HostFrontLock,
-            // so its rest limit stays at sentinel (-1, -1).
+            // Verify positive control received a real rest cap (~0.048 m, not -1 sentinel) at load.
+            let initialLimitsBuf = try XCTUnwrap(sys.referenceState.syntheticRestLimitsBuffer)
+            let initialPtr = initialLimitsBuf.contents().bindMemory(to: SIMD2<Float>.self, capacity: 4)
+            let initialFittedCap = initialPtr[3]
+            XCTAssertGreaterThan(initialFittedCap.x, 0.040, "FittedControlLock must be capped at rest (~48 mm)")
+            XCTAssertLessThan(initialFittedCap.x, 0.055, "FittedControlLock cap must be strictly below nominal 64 mm")
+
+            // Sanity-check: at rest, the synthetic arm capsule is > 100 mm away from HostFrontLock.
             let restArmTipPos = armNode.worldMatrix * SIMD4<Float>(-0.24, 0, 0, 1)
             XCTAssertGreaterThan(
                 simd_distance(h1.worldPosition, SIMD3<Float>(restArmTipPos.x, restArmTipPos.y, restArmTipPos.z)),
@@ -1384,11 +1414,10 @@ final class SpringBoneHairRestAndAirflowTests: XCTestCase {
             )
 
             // Now animate mid-run: translate hips 5 m forward and swing rightUpperArm straight up
-            // and forward right through the front lock volume (and right where a new cosmetic lock
-            // will sit in head-local space).
+            // and forward right through the front lock volume (while keeping the authored sphere at
+            // -0.05 well clear of h1 so live-pose sampling would have allowRestLimit == true!).
             model.nodes[hipsIdx].translation.z += 5.0
             model.nodes[hipsIdx].updateLocalMatrix()
-            // Aim rightUpperArm's local -X axis directly at h1's head-relative position.
             model.updateNodeTransforms()
             let targetWorld = h1.worldPosition
             let dirFromArm = simd_normalize(targetWorld - armNode.worldPosition)
@@ -1399,13 +1428,21 @@ final class SpringBoneHairRestAndAirflowTests: XCTestCase {
             armNode.updateLocalMatrix()
             model.updateNodeTransforms()
 
-            // Verify the LIVE animated arm capsule now passes right through h1 (< 10 mm << 56 mm).
+            // Verify LIVE animated arm capsule passes through h1 (< 15 mm << 56 mm) while the
+            // authored sphere at -0.05 clears h1 by > 40 mm (so allowRestLimit is true at live pose).
             let liveArmA = armNode.worldPosition
             let liveArmB4 = armNode.worldMatrix * SIMD4<Float>(-0.24, 0, 0, 1)
             let liveArmB = SIMD3<Float>(liveArmB4.x, liveArmB4.y, liveArmB4.z)
             let liveDistToLock = CrowdContactClamp.segmentDistance(h1.worldPosition, h1.worldPosition, liveArmA, liveArmB)
             XCTAssertLessThan(liveDistToLock, 0.015,
                               "Animated arm capsule must pass through the front lock position to exercise live-pose leakage")
+            let liveAuthoredCenter4 = armNode.worldMatrix * SIMD4<Float>(-0.05, 0, 0, 1)
+            let liveAuthoredClearance = simd_distance(
+                h1.worldPosition,
+                SIMD3<Float>(liveAuthoredCenter4.x, liveAuthoredCenter4.y, liveAuthoredCenter4.z)
+            ) - 0.025 - 0.008
+            XCTAssertGreaterThan(liveAuthoredClearance, 0.030,
+                                 "Animated lock must clear authored sphere so live-pose sampling would wrongly cap synthetic arm")
 
             // Path A: Equip a new wearable front hair cosmetic mid-run at the exact same head-local
             // offset and commit via commitSpringBoneChanges().
@@ -1425,39 +1462,176 @@ final class SpringBoneHairRestAndAirflowTests: XCTestCase {
                 humanoid: nil, springBone: cSB, faceLandmarks: nil,
                 pbrFallbackMaterialIndices: [], estimatedBufferBytes: 512
             )
-            _ = try model.attach(cosmetic, to: .head, options: VRMAttachmentOptions(colliderBinding: .allHostColliders))
+            let cosmeticHandle = try model.attach(
+                cosmetic, to: .head, options: VRMAttachmentOptions(colliderBinding: .allHostColliders)
+            )
             try renderer.commitSpringBoneChanges()
 
-            // Every (bone, syntheticArm) entry in the rest-limits table must remain uncapped
-            // sentinel (-1, -1) because both HostFrontLock and MidRunCosmeticLock clear the arm
-            // in the captured rest body pose.
+            // HostFrontLock (bones 0, 1) and MidRunCosmeticLock (bones 4, 5) must stay at sentinel (-1, -1),
+            // while FittedControlLock (bone 3) must retain its exact rest cap!
             let numSynth = sys.referenceState.syntheticRestLimitsCount
             XCTAssertEqual(numSynth, 1)
             let limitsBuf = try XCTUnwrap(sys.referenceState.syntheticRestLimitsBuffer)
             let boneCount = model.springBoneBuffers?.numBones ?? 0
-            XCTAssertEqual(boneCount, 4)
+            XCTAssertEqual(boneCount, 6)
             let ptr = limitsBuf.contents().bindMemory(to: SIMD2<Float>.self, capacity: boneCount * numSynth)
-            for b in 0..<boneCount {
+            for b in [0, 1, 4, 5] {
                 XCTAssertEqual(ptr[b].x, -1, accuracy: 1e-6,
                                "Mid-run cosmetic equip must not cap bone \(b) effectiveR from live animated arm pose")
                 XCTAssertEqual(ptr[b].y, -1, accuracy: 1e-6,
                                "Mid-run cosmetic equip must not cap bone \(b) sweepCore from live animated arm pose")
             }
+            XCTAssertEqual(ptr[3].x, initialFittedCap.x, accuracy: 1e-5,
+                           "FittedControlLock positive control must keep its exact rest cap after mid-run rebuild")
+            XCTAssertEqual(ptr[3].y, initialFittedCap.y, accuracy: 1e-5)
 
-            // Path B: Mutate an existing host spring in place while the arm is still raised through
-            // the lock (triggering ensureReferenceState -> `else if springBoneChanged`) and step once.
+            // Path B: Mutate springBoneRevision in place (without physicsRevision rebuild) and drive
+            // SpringBoneComputeSystem directly to exercise ensureReferenceState's `else if springBoneChanged`
+            // branch while the arm is still raised through the lock.
+            let genBeforeInPlace = sys.physicsLayoutGeneration
             model.springBone?.springs[0].joints[0].hitRadius = 0.009
-            model.withLock { model.bumpPhysicsRevisionLocked() }
-            try stepSync(renderer)
+            model.withLock { model.springBoneRevision &+= 1 }
+            let cbInPlace = try XCTUnwrap(commandQueue.makeCommandBuffer())
+            sys.update(model: model, deltaTime: 1.0 / 60.0, commandBuffer: cbInPlace)
+            cbInPlace.commit()
+            cbInPlace.waitUntilCompleted()
+            XCTAssertEqual(sys.physicsLayoutGeneration, genBeforeInPlace,
+                           "Path B must exercise ensureReferenceState in-place without triggering a full layout rebuild")
 
             let limitsBufAfterEdit = try XCTUnwrap(sys.referenceState.syntheticRestLimitsBuffer)
             let ptrAfterEdit = limitsBufAfterEdit.contents().bindMemory(to: SIMD2<Float>.self, capacity: boneCount * numSynth)
-            for b in 0..<boneCount {
+            for b in [0, 1, 4, 5] {
                 XCTAssertEqual(ptrAfterEdit[b].x, -1, accuracy: 1e-6,
                                "Mid-run springBoneChanged recompute must not cap bone \(b) from live animated arm pose")
                 XCTAssertEqual(ptrAfterEdit[b].y, -1, accuracy: 1e-6,
                                "Mid-run springBoneChanged recompute must not cap bone \(b) from live animated arm pose")
             }
+            XCTAssertEqual(ptrAfterEdit[3].x, initialFittedCap.x, accuracy: 1e-5)
+
+            // Rotation-only updateTransform on a physics cosmetic invalidates rest limits and must not
+            // trap even with extreme finite or non-finite coordinates.
+            let sigBeforeRot = sys.referenceState.chainRestLimitsSignatures.last ?? 0
+            XCTAssertTrue(model.updateTransform(
+                for: cosmeticHandle,
+                rotation: simd_quatf(angle: .pi / 2, axis: [1, 0, 0])
+            ))
+            let cbRot = try XCTUnwrap(commandQueue.makeCommandBuffer())
+            sys.update(model: model, deltaTime: 1.0 / 60.0, commandBuffer: cbRot)
+            cbRot.commit()
+            cbRot.waitUntilCompleted()
+            let sigAfterRot = sys.referenceState.chainRestLimitsSignatures.last ?? 0
+            XCTAssertNotEqual(sigAfterRot, sigBeforeRot,
+                              "Rotation-only updateTransform must invalidate cached restLimitsSignature")
+
+            // Extreme finite coordinate (> 214,748 m, past Int32.max / 10_000) and NaN must never trap.
+            XCTAssertTrue(model.updateTransform(
+                for: cosmeticHandle,
+                translation: SIMD3<Float>(250_000, -300_000, .nan)
+            ))
+            let cbHuge = try XCTUnwrap(commandQueue.makeCommandBuffer())
+            sys.update(model: model, deltaTime: 1.0 / 60.0, commandBuffer: cbHuge)
+            cbHuge.commit()
+            cbHuge.waitUntilCompleted()
+        }
+
+        // 10. Steady locomotion airflow (turbulenceAmplitude == 0) wakes settled chains, and
+        //     slew-limited inertia keeps chains awake until applied velocity settles to target.
+        do {
+            let (model, _, _, _, _, _, _) = try buildMaeveStyleLocomotionModel(braidUsesCenter: false)
+            let system = try SpringBoneComputeSystem(device: device)
+            system.integrationMode = .vrm1Fixed60
+            system.collisionPolicy = .standard
+            system.locomotionAirflowMode = .custom(VRMSpringBoneLocomotionAirflow(turbulenceAmplitude: 0))
+            try system.populateSpringBoneData(model: model)
+
+            // Let all chains settle and sleep at rest.
+            for _ in 0..<180 {
+                let cb = try XCTUnwrap(commandQueue.makeCommandBuffer())
+                system.update(model: model, deltaTime: 1.0 / 60.0, commandBuffer: cb)
+                cb.commit()
+                cb.waitUntilCompleted()
+            }
+            XCTAssertTrue(system.testChainAsleep.allSatisfy { $0 })
+
+            // Steady constant airflow with turbulenceAmplitude == 0 must wake windScale == 1 chains.
+            model.springBoneGlobalParams?.externalVelocity = SIMD3<Float>(0, 0, 4.1)
+            for _ in 0..<10 {
+                let cb = try XCTUnwrap(commandQueue.makeCommandBuffer())
+                system.update(model: model, deltaTime: 1.0 / 60.0, commandBuffer: cb)
+                cb.commit()
+                cb.waitUntilCompleted()
+            }
+            XCTAssertFalse(system.testChainAsleep[1],
+                           "Steady locomotion airflow (turbulenceAmplitude == 0) must keep exposed chains awake")
+
+            // With airflow disabled and a high sleepThreshold, an abrupt stop must keep the chain
+            // awake while slew-limited inertia is still converging back to zero.
+            system.locomotionAirflowMode = .disabled
+            system.sleepThreshold = 100.0
+            for _ in 0..<120 {
+                let cb = try XCTUnwrap(commandQueue.makeCommandBuffer())
+                system.update(model: model, deltaTime: 1.0 / 60.0, commandBuffer: cb)
+                cb.commit()
+                cb.waitUntilCompleted()
+            }
+            XCTAssertTrue(system.testChainAsleep[1], "Chain should sleep once velocity and slew have settled")
+
+            // Trigger an abrupt stop (4.1 -> 0 takes ~11 ticks at 0.40 m/s/tick); check mid-slew
+            // on tick 4 that the chain is still awake, and once slew finishes it sleeps again.
+            model.springBoneGlobalParams?.externalVelocity = .zero
+            for tick in 1...4 {
+                let cb = try XCTUnwrap(commandQueue.makeCommandBuffer())
+                system.update(model: model, deltaTime: 1.0 / 60.0, commandBuffer: cb)
+                cb.commit()
+                cb.waitUntilCompleted()
+                if tick == 4 {
+                    XCTAssertFalse(system.testChainAsleep[1],
+                                   "Slew-limited braking inertia must keep chain awake mid-slew")
+                }
+            }
+            for _ in 0..<90 {
+                let cb = try XCTUnwrap(commandQueue.makeCommandBuffer())
+                system.update(model: model, deltaTime: 1.0 / 60.0, commandBuffer: cb)
+                cb.commit()
+                cb.waitUntilCompleted()
+            }
+            XCTAssertTrue(system.testChainAsleep[1], "Chain should return to sleep once slew finishes")
+        }
+
+        // 11. Mid-run dynamic rebuild preserves prior-frame chain transforms so root-translated
+        //     center == nil chains do not double-count locomotion on the rebuild frame.
+        do {
+            func runRootTranslatedStep(triggerRebuildBeforeStep: Bool) throws -> SIMD3<Float> {
+                let (model, rootIdx, _, _, _, ponytailIdx, _) = try buildMaeveStyleLocomotionModel(braidUsesCenter: false)
+                let renderer = makeRenderer(mode: .vrm1Fixed60, policy: .automatic)
+                renderer.loadModel(model)
+
+                let speed: Float = 4.1
+                let dt: Float = 1.0 / 60.0
+                for frame in 1...30 {
+                    model.nodes[rootIdx].translation.z = speed * dt * Float(frame)
+                    model.nodes[rootIdx].updateLocalMatrix()
+                    model.updateNodeTransforms()
+                    renderer.characterVelocity = SIMD3<Float>(0, 0, speed)
+                    try stepSync(renderer)
+                }
+
+                // Advance root for frame 31 BEFORE rebuild + physics tick.
+                model.nodes[rootIdx].translation.z = speed * dt * 31
+                model.nodes[rootIdx].updateLocalMatrix()
+                model.updateNodeTransforms()
+                if triggerRebuildBeforeStep {
+                    model.springBone?.springs[2].windScale = 0.5
+                    try renderer.commitSpringBoneChanges()
+                }
+                try stepSync(renderer)
+                return model.nodes[ponytailIdx.last!].worldPosition - model.nodes[ponytailIdx[0]].worldPosition
+            }
+
+            let baseline = try runRootTranslatedStep(triggerRebuildBeforeStep: false)
+            let rebuilt = try runRootTranslatedStep(triggerRebuildBeforeStep: true)
+            XCTAssertLessThan(simd_distance(rebuilt, baseline), 0.002,
+                              "Mid-run dynamic rebuild must preserve prior root transform so root-translated chains do not spike")
         }
     }
 }

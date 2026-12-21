@@ -450,6 +450,7 @@ extension SpringBoneComputeSystem {
         layout: ComposedSpringBoneLayout
     ) {
         buildReferenceBuffers(model: model, buffers: buffers, layout: layout)
+        captureRestPoseSkeleton(model: model)
         seedReferenceTails(model: model, layout: layout, buffers: buffers)
     }
 
@@ -534,10 +535,15 @@ extension SpringBoneComputeSystem {
         }
 
         // Preserve the load/rest-pose skeleton snapshot across mid-animation dynamic
-        // rebuilds; only capture fresh host transforms on initial load (snapshot == nil).
-        if let snapshot {
-            referenceState.restPoseNodes = snapshot.restPoseNodes
-            referenceState.restPoseModelID = snapshot.restPoseModelID
+        // rebuilds; capture fresh host transforms on initial load (no prior active layout).
+        if let snapshot, snapshot.hadActiveLayout {
+            if snapshot.restPoseModelID == ObjectIdentifier(model), !snapshot.restPoseNodes.isEmpty {
+                referenceState.restPoseNodes = snapshot.restPoseNodes
+                referenceState.restPoseModelID = snapshot.restPoseModelID
+            } else {
+                referenceState.restPoseNodes.removeAll(keepingCapacity: true)
+                referenceState.restPoseModelID = nil
+            }
         } else {
             captureRestPoseSkeleton(model: model)
         }
@@ -636,10 +642,11 @@ extension SpringBoneComputeSystem {
         referenceState.fixed60TimeAccumulator = 0
         captureFixed60BaselineTransforms()
 
-        // Preserve locomotion velocity history and turbulence phase across dynamic
-        // rebuilds so equipping a cosmetic or editing spring settings mid-run does not
-        // inject a false acceleration kick into surviving chains.
-        if let snapshot {
+        // Preserve locomotion velocity history, turbulence phase, and prior-frame
+        // baseline transforms/colliders across mid-run dynamic rebuilds so equipping a
+        // cosmetic or editing spring settings does not inject a false acceleration kick,
+        // double-count root travel, or drop an in-progress swept limb crossing.
+        if let snapshot, snapshot.hadActiveLayout {
             referenceState.prevFixed60ExternalVelocity = snapshot.prevFixed60ExternalVelocity
             referenceState.airflowPhase = snapshot.airflowPhase
             let chainCount = referenceState.chainMeta.count
@@ -649,17 +656,37 @@ extension SpringBoneComputeSystem {
             for (rank, meta) in referenceState.chainMeta.enumerated() {
                 guard meta.layoutChainIndex < layout.chains.count else { continue }
                 let key = layout.chains[meta.layoutChainIndex].chainKey
-                if !key.isEmpty,
-                   let saved = snapshot.chainsByKey[key],
-                   let appliedVel = saved.prevAppliedUnrepVelocity {
-                    restoredApplied[rank] = appliedVel
-                    restoredFrame[rank] = saved.prevFrameUnrepVelocity ?? appliedVel
-                    restoredSeeded[rank] = true
+                if !key.isEmpty, let saved = snapshot.chainsByKey[key] {
+                    if let appliedVel = saved.prevAppliedUnrepVelocity {
+                        restoredApplied[rank] = appliedVel
+                        restoredFrame[rank] = saved.prevFrameUnrepVelocity ?? appliedVel
+                        restoredSeeded[rank] = true
+                    }
+                    if let savedPrevTransform = saved.prevFixed60Transform,
+                       rank < referenceState.prevFixed60ChainTransforms.count {
+                        referenceState.prevFixed60ChainTransforms[rank] = savedPrevTransform
+                    }
                 }
             }
             referenceState.prevChainUnrepVelocities = restoredApplied
             referenceState.prevFrameUnrepVelocities = restoredFrame
             referenceState.prevChainUnrepSeeded = restoredSeeded
+
+            let currentIdentities = referenceState.syntheticColliders.map {
+                (ObjectIdentifier($0.collider.node), $0.isUpperArm)
+            }
+            let sameSynthetics = currentIdentities.count == snapshot.prevSyntheticIdentities.count
+                && zip(currentIdentities, snapshot.prevSyntheticIdentities).allSatisfy {
+                    $0.0 == $1.0 && $0.1 == $1.1
+                }
+            if sameSynthetics {
+                if snapshot.prevFixed60Synthetics.count == referenceState.prevFixed60Synthetics.count {
+                    referenceState.prevFixed60Synthetics = snapshot.prevFixed60Synthetics
+                }
+                if snapshot.previousSyntheticColliders.count == referenceState.previousSyntheticColliders.count {
+                    referenceState.previousSyntheticColliders = snapshot.previousSyntheticColliders
+                }
+            }
         }
     }
 
@@ -1517,10 +1544,21 @@ extension SpringBoneComputeSystem {
         return positions
     }
 
+    private static func hashQuantizedVector(_ v: SIMD3<Float>, into hasher: inout Hasher) {
+        func quantize(_ value: Float) -> Int64 {
+            guard value.isFinite else { return Int64.min }
+            let clamped = max(-1.0e5, min(1.0e5, Double(value)))
+            return Int64((clamped * 10_000.0).rounded())
+        }
+        hasher.combine(quantize(v.x))
+        hasher.combine(quantize(v.y))
+        hasher.combine(quantize(v.z))
+    }
+
     private static func restLimitsSignature(
         chain: ComposedSpringChain,
         boneStart: Int,
-        rootRestPosition: SIMD3<Float>,
+        restPositions: [SIMD3<Float>],
         auxPtr: UnsafePointer<SpringBoneCollisionAux>?,
         layout: ComposedSpringBoneLayout,
         restAuthored: [ReferenceColliderGPU],
@@ -1529,11 +1567,12 @@ extension SpringBoneComputeSystem {
     ) -> UInt64 {
         var hasher = Hasher()
         hasher.combine(chain.jointNodes.count)
-        // Quantize rest-space root position at 0.1 mm so live animation never churns the cache
-        // while attachment transform updates (e.g. setAttachmentTransform) invalidate it.
-        hasher.combine(Int32((rootRestPosition.x * 10_000).rounded()))
-        hasher.combine(Int32((rootRestPosition.y * 10_000).rounded()))
-        hasher.combine(Int32((rootRestPosition.z * 10_000).rounded()))
+        // Quantize all chain rest-space positions at 0.1 mm (with finite/range clamping) so
+        // live animation never churns the cache while attachment transform edits
+        // (`updateTransform(for:translation:rotation:scale:)`) and bind-pose edits invalidate it.
+        for pos in restPositions {
+            hashQuantizedVector(pos, into: &hasher)
+        }
         for (j, setting) in chain.jointSettings.enumerated() {
             hasher.combine(setting.hitRadius.bitPattern)
             if let auxPtr {
@@ -1566,6 +1605,8 @@ extension SpringBoneComputeSystem {
         for (si, col) in restSynthetics.enumerated() {
             hasher.combine(col.shapeType)
             hasher.combine(col.radius.bitPattern)
+            hashQuantizedVector(col.p0, into: &hasher)
+            hashQuantizedVector(col.p1, into: &hasher)
             if si < syntheticColliders.count {
                 hasher.combine(ObjectIdentifier(syntheticColliders[si].collider.node))
                 hasher.combine(syntheticColliders[si].isUpperArm)
@@ -1624,7 +1665,7 @@ extension SpringBoneComputeSystem {
             let sig = Self.restLimitsSignature(
                 chain: chain,
                 boneStart: boneCursor,
-                rootRestPosition: restPositions[0],
+                restPositions: restPositions,
                 auxPtr: auxPtr,
                 layout: layout,
                 restAuthored: restAuthored,
@@ -1739,7 +1780,11 @@ extension SpringBoneComputeSystem {
                             : CrowdContactClamp.segmentDistance(headPos, tailPos, col.p0, col.p0)
                         if dSpan < sweepCore && hasRegionAuthored && allowRestLimit {
                             let safetyFloor = max(maxAuthoredR, 0.5 * col.radius)
-                            sweepCore = min(sweepCore, max(safetyFloor, dSpan))
+                            let cappedSpan = max(safetyFloor, dSpan)
+                            sweepCore = min(sweepCore, cappedSpan)
+                            if hasSegContact {
+                                effectiveR = min(effectiveR, cappedSpan)
+                            }
                         } else if dSpan >= col.radius && dSpan < effectiveR && allowRestLimit && hasSegContact {
                             effectiveR = min(effectiveR, dSpan)
                         }

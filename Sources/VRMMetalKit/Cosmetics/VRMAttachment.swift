@@ -379,6 +379,9 @@ extension VRMModel {
             }
             instance.pivotNode.updateLocalMatrix()
             updateAttachmentWorldTransformsLocked()
+            if instance.springBone != nil {
+                springBoneRevision &+= 1
+            }
             return true
         }
         if updated {

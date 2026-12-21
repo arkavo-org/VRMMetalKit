@@ -340,7 +340,8 @@ public enum VRMSpringBoneLocomotionAirflowMode: Sendable, Equatable, Hashable, C
     }
 }
 
-/// One endpoint contact with an outside sphere or capsule generated for the wearer.
+/// One generated-body contact with an outside sphere or capsule for the wearer
+/// (from the first endpoint pass or a head-attached upper-arm span projection).
 public struct VRMSpringBoneBodyContactTrace: Sendable, Equatable {
     /// Geometric shape of a generated body collider.
     public enum ColliderShape: String, Sendable, Equatable, Hashable, Codable {
@@ -365,7 +366,8 @@ public struct VRMSpringBoneBodyContactTrace: Sendable, Equatable {
     public let colliderIndex: Int
     /// Entry fraction (0...1) along the relative sweep for this tick, or nil for discrete contact.
     public let timeOfImpact: Float?
-    /// Tail movement in metres from this projection alone, before refinement or span corrections.
+    /// Tail movement in metres from this collider's endpoint and any head-attached
+    /// upper-arm span projection, before refinement passes.
     public let correctionDistance: Float
     /// Remaining endpoint penetration in metres against this inflated collider after all passes.
     public let residualDepth: Float

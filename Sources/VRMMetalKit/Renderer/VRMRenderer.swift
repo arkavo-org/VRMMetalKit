@@ -1048,12 +1048,14 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
     /// - Parameter steps: Number of physics steps to run (default: 30, ~0.5s at 60fps)
     public func warmupPhysics(steps: Int = 30) {
         guard let model = model else { return }
-        springBoneComputeSystem?.integrationMode = springBoneIntegrationMode
-        springBoneComputeSystem?.collisionPolicy = springBoneCollisionPolicy
-        springBoneComputeSystem?.locomotionAirflowMode = springBoneLocomotionAirflowMode
-        springBoneComputeSystem?.captureReferenceTrace = captureSpringBoneReferenceTrace
-        springBoneComputeSystem?.setChainTravelLimits(springBoneChainTravelLimits)
-        springBoneComputeSystem?.warmupPhysics(model: model, steps: steps)
+        model.withLock {
+            springBoneComputeSystem?.integrationMode = springBoneIntegrationMode
+            springBoneComputeSystem?.collisionPolicy = springBoneCollisionPolicy
+            springBoneComputeSystem?.locomotionAirflowMode = springBoneLocomotionAirflowMode
+            springBoneComputeSystem?.captureReferenceTrace = captureSpringBoneReferenceTrace
+            springBoneComputeSystem?.setChainTravelLimits(springBoneChainTravelLimits)
+            springBoneComputeSystem?.warmupPhysics(model: model, steps: steps)
+        }
     }
 
     /// When spring simulation is enabled, uploads pending spring edits and runs
@@ -1067,6 +1069,7 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
             synchronizeSpringBoneDataLocked(model, always: keepsEarlierFrames)
             springBoneComputeSystem?.integrationMode = springBoneIntegrationMode
             springBoneComputeSystem?.collisionPolicy = springBoneCollisionPolicy
+            springBoneComputeSystem?.locomotionAirflowMode = springBoneLocomotionAirflowMode
             springBoneComputeSystem?.captureReferenceTrace = captureSpringBoneReferenceTrace
             springBoneComputeSystem?.setChainTravelLimits(springBoneChainTravelLimits)
             springBoneComputeSystem?.warmupPhysics(model: model, steps: steps)
@@ -1080,6 +1083,7 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
             springBoneComputeSystem?.springBoneOverride = springBoneOverride
             springBoneComputeSystem?.integrationMode = springBoneIntegrationMode
             springBoneComputeSystem?.collisionPolicy = springBoneCollisionPolicy
+            springBoneComputeSystem?.locomotionAirflowMode = springBoneLocomotionAirflowMode
             springBoneComputeSystem?.captureReferenceTrace = captureSpringBoneReferenceTrace
             springBoneComputeSystem?.setChainTravelLimits(springBoneChainTravelLimits)
             try springBoneComputeSystem?.rebuildSpringBoneData(model: model, warmupNewChainSteps: 15)
