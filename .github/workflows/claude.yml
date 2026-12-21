@@ -49,7 +49,7 @@ jobs:
 
           # Respond on Opus — match the review workflow so @claude replies and pushed
           # fixes come from the strongest available model.
-          claude_args: '--model claude-opus-5-6'
+          claude_args: '--model opus'
           # See https://github.com/anthropics/claude-code-action/blob/main/docs/usage.md
           # or https://code.claude.com/docs/en/cli-reference for available options
 
