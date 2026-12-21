@@ -1069,7 +1069,7 @@ public final class VRMExpressionController: @unchecked Sendable {
     /// untouched.
     public func setMood(_ mood: VRMExpressionPreset, intensity: Float = 1.0) {
         // Reset other mood expressions
-        let moodExpressions: [VRMExpressionPreset] = [.happy, .angry, .sad, .relaxed, .surprised]
+        let moodExpressions: [VRMExpressionPreset] = [.neutral, .happy, .angry, .sad, .relaxed, .surprised]
         for expr in moodExpressions {
             if expr != mood {
                 setExpressionWeight(expr, weight: 0)

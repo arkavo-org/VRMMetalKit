@@ -169,16 +169,20 @@ final class ExpressionTests: XCTestCase {
         }
     }
 
-    func testMoodResetsOtherMoods() throws {
-        guard let controller = renderer.expressionController else {
-            XCTFail("Expression controller not available")
-            return
+    func testMoodResetsOtherMoods() {
+        let moods: [VRMExpressionPreset] = [.neutral, .happy, .angry, .sad, .relaxed, .surprised]
+        for previous in moods {
+            for next in moods where next != previous {
+                let controller = VRMExpressionController()
+                controller.setMood(previous, intensity: 1.0)
+                controller.setExpressionWeight(.aa, weight: 0.4)
+                controller.setMood(next, intensity: 0.5)
+
+                XCTAssertEqual(controller.weight(for: previous), 0, "\(previous) must clear when \(next) starts")
+                XCTAssertEqual(controller.weight(for: next), 0.5)
+                XCTAssertEqual(controller.weight(for: .aa), 0.4, "Moods must not touch lip sync")
+            }
         }
-
-        controller.setMood(.happy, intensity: 1.0)
-        controller.setMood(.sad, intensity: 0.5)
-
-        throw XCTSkip("Setting new mood should reset previous mood weights")
     }
 
     func testExpressionCyclingMaintainsConsistency() {
