@@ -19,8 +19,10 @@ import simd
 
 /// Same-bone size guard for fraction-derived synthetic SpringBone colliders (#381).
 ///
-/// The radius written on an authored outside sphere or capsule is the size.
-/// A synthetic that `synthesize` built for that same node — from a fraction of
+/// The radius written on an authored outside sphere or capsule is the size — or,
+/// for `leftUpperArm` / `rightUpperArm` nodes with no authored collider of their
+/// own, the paired clavicle (`leftShoulder` / `rightShoulder`) authored outside
+/// radius. A synthetic that `synthesize` built for that node — from a fraction of
 /// bone length — must not exceed it. ``ceiling`` is 1: no slack past the file.
 /// ``knownOversized`` names the nodes still allowed to exceed it. An empty set
 /// means none are, and a pin that is no longer oversized fails the audit.
@@ -56,8 +58,11 @@ enum ColliderDimensionAudit {
 
     /// Fraction-derived synthetics (the `synthesize` prefix, minus any fraction palm
     /// spheres replaced by mesh-fitted hand paddles) whose radius exceeds
-    /// ``ceiling`` × the largest authored outside sphere or capsule on the same node.
-    /// A node with no such authored collider is not an offender.
+    /// ``ceiling`` × ``effectiveAuthoredOutsideRadius(node:model:)`` (the largest
+    /// authored outside sphere or capsule on the same node, or on the paired
+    /// clavicle for `leftUpperArm` / `rightUpperArm` when the upper-arm node has no
+    /// authored outside collider). A node with no effective authored outside radius
+    /// is not an offender.
     /// Leg capsules are not offenders: see ``SpringBoneSegmentFit``.
     static func offenders(model: VRMModel) -> [Offender] {
         let all = model.springBone?.syntheticColliders ?? []
@@ -88,9 +93,9 @@ enum ColliderDimensionAudit {
         return out
     }
 
-    /// Shrinks the fraction-derived prefix down to ``ceiling`` × the authored
-    /// radius. Does not grow a collider, and does not touch mesh-measured
-    /// colliders appended after the prefix.
+    /// Shrinks the fraction-derived prefix down to ``ceiling`` ×
+    /// ``effectiveAuthoredOutsideRadius(node:model:)``. Does not grow a collider,
+    /// and does not touch mesh-measured colliders appended after the prefix.
     static func enforce(_ synthetic: inout [VRMCollider], prefixCount: Int, model: VRMModel) {
         let count = min(prefixCount, synthetic.count)
         for index in 0..<count {

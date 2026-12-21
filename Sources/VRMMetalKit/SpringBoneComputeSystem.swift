@@ -670,6 +670,8 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
     func updateReferenceSleep(
         model: VRMModel, params: SpringBoneGlobalParams,
         contacts: (crowd: ForeignColliderSnapshot, external: ForeignColliderSnapshot),
+        currChainTransforms: [SpringBoneReferenceState.Fixed60ChainTransform],
+        frameDeltaTime: Float,
         enabled: Bool, hasTick: Bool
     ) -> [Bool] {
         guard enabled, sleepThreshold > 0 else {
@@ -698,20 +700,34 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
                 wakeMaskScratch[index] = true
             }
         }
-        let turbulentAirflowActive: Bool = {
+        let turbulentAirflowConfig: VRMSpringBoneLocomotionAirflow? = {
             guard integrationMode == .vrm1Fixed60,
                   let airflowConfig = locomotionAirflowMode.parameters,
                   airflowConfig.turbulenceAmplitude.isFinite,
-                  airflowConfig.turbulenceAmplitude > 0 else { return false }
-            return airflowConfig.meanForce(forSpeed: simd_length(inputs.externalVelocity)) > 0
+                  airflowConfig.turbulenceAmplitude > 0,
+                  airflowConfig.meanForce(forSpeed: simd_length(inputs.externalVelocity)) > 0 else { return nil }
+            return airflowConfig
         }()
+        let previousTransforms = referenceState.prevFixed60ChainTransforms
         for (rank, meta) in referenceState.chainMeta.enumerated() {
-            if turbulentAirflowActive && meta.windScale > 0 {
-                wakeMaskScratch[meta.layoutChainIndex] = true
+            if let airflowConfig = turbulentAirflowConfig, meta.windScale > 0 {
+                let chainUnrep: SIMD3<Float>
+                if rank < previousTransforms.count && rank < currChainTransforms.count {
+                    chainUnrep = Self.unrepresentedVelocity(
+                        velocity: inputs.externalVelocity,
+                        previous: previousTransforms[rank],
+                        current: currChainTransforms[rank],
+                        dt: frameDeltaTime
+                    )
+                } else {
+                    chainUnrep = inputs.externalVelocity
+                }
+                if airflowConfig.meanForce(forSpeed: simd_length(chainUnrep)) > 0 {
+                    wakeMaskScratch[meta.layoutChainIndex] = true
+                }
             }
             guard let center = meta.centerNode else { continue }
-            let previous = referenceState.prevFixed60ChainTransforms
-            if rank >= previous.count || center.worldMatrix != previous[rank].centerToWorld {
+            if rank >= previousTransforms.count || center.worldMatrix != previousTransforms[rank].centerToWorld {
                 wakeMaskScratch[meta.layoutChainIndex] = true
             }
         }

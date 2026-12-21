@@ -773,7 +773,6 @@ extension VRMModel {
             }
             body(&springBone)
             instance.springBone = springBone
-            springBoneRevision &+= 1
             bumpPhysicsRevisionLocked()
             return true
         }
@@ -815,7 +814,6 @@ extension VRMModel {
             }
             if changed {
                 instance.springBone = springBone
-                springBoneRevision &+= 1
                 bumpPhysicsRevisionLocked()
             }
             return matched

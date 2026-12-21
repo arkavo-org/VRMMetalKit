@@ -1356,7 +1356,6 @@ extension SpringBoneComputeSystem {
     private static func authoredRegionNodeIDs(for node: VRMNode, model: VRMModel) -> Set<ObjectIdentifier> {
         var region = Set([ObjectIdentifier(node)])
         guard let humanoid = model.humanoid else { return region }
-        let nodeIndex = node.index
         if let leftArmIdx = humanoid.getBoneNode(.leftUpperArm),
            leftArmIdx < model.nodes.count,
            model.nodes[leftArmIdx] === node,
@@ -1377,7 +1376,6 @@ extension SpringBoneComputeSystem {
                 region.insert(ObjectIdentifier(model.nodes[u]))
             }
         }
-        _ = nodeIndex
         return region
     }
 
@@ -1967,7 +1965,7 @@ extension SpringBoneComputeSystem {
     /// still supply relative airflow and acceleration inertia; without a center node,
     /// root translation already represents world travel and is subtracted to avoid
     /// double-counting.
-    private static func unrepresentedVelocity(
+    internal static func unrepresentedVelocity(
         velocity: SIMD3<Float>, previous: SpringBoneReferenceState.Fixed60ChainTransform,
         current: SpringBoneReferenceState.Fixed60ChainTransform, dt: Float
     ) -> SIMD3<Float> {
@@ -2101,27 +2099,29 @@ extension SpringBoneComputeSystem {
             stepDeltaTime = Float(deltaTime)
         }
 
+        let currChainTransforms = sampleReferenceChainTransforms()
         let asleep = updateReferenceSleep(
             model: model, params: globalParams, contacts: contacts,
+            currChainTransforms: currChainTransforms,
+            frameDeltaTime: Float(deltaTime),
             enabled: commandBuffer != nil && isFixed60 && !captureReferenceTrace,
             hasTick: substepCount > 0)
         guard substepCount > 0, asleep.contains(false) else {
             // Keep the last *tick* collider positions for the next relative sweep.
-            let currTransforms = sampleReferenceChainTransforms()
             if isFixed60 && warmupTicks == 0
-                && referenceState.prevFixed60ChainTransforms.count == currTransforms.count
-                && referenceState.prevFrameUnrepVelocities.count == currTransforms.count {
+                && referenceState.prevFixed60ChainTransforms.count == currChainTransforms.count
+                && referenceState.prevFrameUnrepVelocities.count == currChainTransforms.count {
                 let frameDt = Float(deltaTime)
-                for i in 0..<currTransforms.count {
+                for i in 0..<currChainTransforms.count {
                     referenceState.prevFrameUnrepVelocities[i] = Self.unrepresentedVelocity(
                         velocity: globalParams.externalVelocity,
                         previous: referenceState.prevFixed60ChainTransforms[i],
-                        current: currTransforms[i],
+                        current: currChainTransforms[i],
                         dt: frameDt
                     )
                 }
             }
-            referenceState.prevFixed60ChainTransforms = currTransforms
+            referenceState.prevFixed60ChainTransforms = currChainTransforms
             referenceState.prevFixed60AuthoredColliders = sampleLiveAuthoredReferenceColliders()
             referenceState.prevFixed60Synthetics = effectiveCollisionPolicy == .enhanced
                 ? sampleLiveSyntheticReferenceColliders() : []
@@ -2174,9 +2174,8 @@ extension SpringBoneComputeSystem {
         let traceHeadersOffset = frameSlot * referenceState.traceHeadersStride
         let traceTailsOffset = frameSlot * referenceState.traceTailsStride
 
-        // Sample current-frame live transforms once for all substeps.
+        // Sample live collider transforms once for all substeps (chain transforms were sampled above).
         performanceTracker?.beginPhase(.springTargetCapture)
-        let currChainTransforms = sampleReferenceChainTransforms()
         let currAuthoredColliders = sampleLiveAuthoredReferenceColliders()
         let useEnhanced = effectiveCollisionPolicy == .enhanced
         let currSynthetics = useEnhanced ? sampleLiveSyntheticReferenceColliders() : []

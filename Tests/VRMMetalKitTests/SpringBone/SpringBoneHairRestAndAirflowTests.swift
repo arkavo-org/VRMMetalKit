@@ -664,15 +664,26 @@ final class SpringBoneHairRestAndAirflowTests: XCTestCase {
             options: VRMAttachmentOptions(colliderBinding: .allHostColliders)
         )
 
-        // Exclude only "FrontLock" before loadModel / warmupPhysics.
+        // Exclude only "FrontLock" before loadModel / warmupPhysics and verify revision advances by 1
+        // on a mutating edit and 0 on a no-op.
+        let revBeforeExclude = model.springBoneRevision
         let updatedCount = model.setSpringBoneExcludeSyntheticColliders(true, for: handle, springNamed: "FrontLock")
         XCTAssertEqual(updatedCount, 1)
+        XCTAssertEqual(model.springBoneRevision, revBeforeExclude + 1,
+                       "Mutating setSpringBoneExcludeSyntheticColliders must advance springBoneRevision by 1")
+        let noopCount = model.setSpringBoneExcludeSyntheticColliders(true, for: handle, springNamed: "FrontLock")
+        XCTAssertEqual(noopCount, 1)
+        XCTAssertEqual(model.springBoneRevision, revBeforeExclude + 1,
+                       "No-op setSpringBoneExcludeSyntheticColliders must not bump springBoneRevision")
 
         // Also exercise updateSpringBone(for:_:) to set a per-chain windScale.
+        let revBeforeUpdate = model.springBoneRevision
         let mutated = model.updateSpringBone(for: handle) { sb in
             sb.springs[1].windScale = 0.5
         }
         XCTAssertTrue(mutated)
+        XCTAssertEqual(model.springBoneRevision, revBeforeUpdate + 1,
+                       "updateSpringBone must advance springBoneRevision by exactly 1")
         let instance = try XCTUnwrap(model.attachments.first(where: { $0.handle == handle }))
         XCTAssertTrue(instance.springBone?.springs[0].excludeSyntheticColliders ?? false)
         XCTAssertFalse(instance.springBone?.springs[1].excludeSyntheticColliders ?? true)
@@ -1268,6 +1279,46 @@ final class SpringBoneHairRestAndAirflowTests: XCTestCase {
             }
             XCTAssertTrue(system.testChainAsleep[0], "windScale == 0 chain should sleep during steady locomotion")
             XCTAssertFalse(system.testChainAsleep[1], "windScale == 1 chain should stay awake for turbulent locomotion airflow")
+        }
+
+        // 8. Turbulent airflow wake keys off per-chain unrepresented velocity rather than raw
+        //    externalVelocity: a center == nil chain moving with root translation gets zero
+        //    unrepresented velocity and is not force-woken by airflow, while in-place motion wakes it.
+        do {
+            let (model, rootIdx, _, _, _, _, _) = try buildMaeveStyleLocomotionModel(braidUsesCenter: false)
+            let system = try SpringBoneComputeSystem(device: device)
+            system.integrationMode = .vrm1Fixed60
+            system.collisionPolicy = .standard
+            system.locomotionAirflowMode = .automatic
+            system.sleepThreshold = 100.0
+            try system.populateSpringBoneData(model: model)
+
+            let dt: Float = 1.0 / 60.0
+            let runVelocity = SIMD3<Float>(0, 0, 4.1)
+            model.springBoneGlobalParams?.externalVelocity = runVelocity
+
+            // Advance root synchronously with externalVelocity: unrepresentedVelocity == 0,
+            // so turbulent airflow never force-wakes the center == nil chain and it sleeps.
+            for frame in 1...180 {
+                model.nodes[rootIdx].translation.z = runVelocity.z * dt * Float(frame)
+                model.nodes[rootIdx].updateLocalMatrix()
+                model.updateNodeTransforms()
+                let cb = try XCTUnwrap(commandQueue.makeCommandBuffer())
+                system.update(model: model, deltaTime: TimeInterval(dt), commandBuffer: cb)
+                cb.commit()
+                cb.waitUntilCompleted()
+            }
+            XCTAssertTrue(system.testChainAsleep[1],
+                          "Root-translated center == nil chain with zero unrepresented velocity must not be force-woken by airflow")
+
+            // Hold the root stationary (in-place locomotion) with the same externalVelocity:
+            // unrepresentedVelocity == runVelocity, so turbulent airflow wakes the chain immediately.
+            let cb = try XCTUnwrap(commandQueue.makeCommandBuffer())
+            system.update(model: model, deltaTime: TimeInterval(dt), commandBuffer: cb)
+            cb.commit()
+            cb.waitUntilCompleted()
+            XCTAssertFalse(system.testChainAsleep[1],
+                           "In-place center == nil chain with non-zero unrepresented velocity must be woken by turbulent airflow")
         }
     }
 }
