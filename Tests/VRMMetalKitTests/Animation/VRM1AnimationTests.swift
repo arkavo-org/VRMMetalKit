@@ -291,32 +291,6 @@ final class VRM1AnimationTests: XCTestCase {
         }
     }
     
-    /// 🔴 RED: VRM 1.0 expression override behavior
-    ///
-    /// VRM 1.0 expressions can have override properties
-    func testVRM1ExpressionOverride() async throws {
-        // This tests that expression overrides work correctly
-        // when animated via VRMA
-        
-        let modelPath = "\(projectRoot)/Seed-san.vrm"
-        try XCTSkipIf(!FileManager.default.fileExists(atPath: modelPath),
-                      "VRM 1.0 model not found")
-        
-        let modelURL = URL(fileURLWithPath: modelPath)
-        let model = try await VRMModel.load(from: modelURL, device: device)
-        
-        // Check if expressions have override settings
-        if let expressions = model.expressions {
-            for (preset, expression) in expressions.preset {
-                // Some expressions may have isBinary flag
-                print("Expression \(preset): isBinary=\(expression.isBinary)")
-            }
-        }
-        
-        // Test passes if we can access expression data
-        throw XCTSkip("Expression override validation needs assertions")
-    }
-    
     // MARK: - Constraint Tests
     
     /// 🔴 RED: VRM 1.0 constraint support
