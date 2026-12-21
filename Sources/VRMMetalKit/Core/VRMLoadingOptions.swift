@@ -196,9 +196,9 @@ public struct VRMLoadingProgress: Sendable {
 
 /// Option-set of performance toggles applied during VRM loading.
 ///
-/// Use ``default`` for typical production loads or ``maximumPerformance``
-/// when load latency matters more than image quality (e.g. avatar previews,
-/// batch processing).
+/// Use ``default`` for fast loads with full texture quality. Use
+/// ``maximumPerformance`` when GPU memory and texture bandwidth matter more
+/// than load time, for example in crowds.
 public struct VRMLoadingOptimization: OptionSet, Sendable {
     /// The raw bit pattern backing this option set.
     public let rawValue: Int
@@ -240,7 +240,11 @@ public struct VRMLoadingOptimization: OptionSet, Sendable {
         .parallelMeshLoading
     ]
 
-    /// Most aggressive optimization preset. Trades some image quality for shortest load time.
+    /// Every optimization, including BC7 texture compression.
+    ///
+    /// Compression lowers GPU memory and bandwidth at a small cost in image quality.
+    /// It also adds CPU work, so loads can take longer than with ``default``. Devices
+    /// that cannot sample BC formats keep RGBA8 textures and see no memory saving.
     public static let maximumPerformance: VRMLoadingOptimization = [
         .skipVerboseLogging,
         .aggressiveTextureCompression,
@@ -271,9 +275,9 @@ public struct VRMLoadingOptimization: OptionSet, Sendable {
 /// })
 /// let model = try await VRMModel.load(from: url, device: device, options: options)
 ///
-/// // Maximum performance for batch previews.
-/// let fast = VRMLoadingOptions(optimizations: .maximumPerformance)
-/// let preview = try await VRMModel.load(from: url, device: device, options: fast)
+/// // Compress textures for a crowd: less GPU memory, more load CPU.
+/// let compact = VRMLoadingOptions(optimizations: .maximumPerformance)
+/// let member = try await VRMModel.load(from: url, device: device, options: compact)
 /// ```
 ///
 /// ## Cancellation
