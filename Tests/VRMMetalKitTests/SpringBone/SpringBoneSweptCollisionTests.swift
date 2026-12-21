@@ -44,7 +44,8 @@ struct SpringBoneReferenceCollisionHarness {
     func run(
         prev: [SIMD3<Float>], curr: [SIMD3<Float>], boneRadius: Float,
         collider: ReferenceSyntheticColliderGPU, group: Group,
-        aux: [SpringBoneCollisionAux], chainCount: Int = 1, stiffness: Float = 0
+        aux: [SpringBoneCollisionAux], chainCount: Int = 1, stiffness: Float = 0,
+        restLimits: [SIMD2<Float>]? = nil
     ) throws -> Result {
         precondition(chainCount > 0 && curr.count >= 2 * chainCount)
         let count = curr.count
@@ -62,7 +63,7 @@ struct SpringBoneReferenceCollisionHarness {
                 rootLiveTranslation: curr[index * chainSize], rootLiveScale: .one,
                 parentDepBoneIndex: .max, enhancedFlags: flags, rootParentWorld: identity,
                 parentDepRelativePrefix: identity, centerToWorld: identity, worldToCenter: identity,
-                inertia: .zero)
+                inertia: .zero, airflow: .zero, windScale: 1)
         }
         let joints = curr.indices.map { index in
             let terminal = (index + 1).isMultiple(of: chainSize)
@@ -80,8 +81,9 @@ struct SpringBoneReferenceCollisionHarness {
         let params = ReferenceStepParamsGPU(
             externalForce: .zero, deltaTime: 1.0 / 60, numChains: UInt32(chainCount),
             traceEnabled: 0, numBones: UInt32(count), wind: .zero, dragMultiplier: 1)
+        let enhancedEnabled: UInt32 = 1 | (restLimits != nil ? 2 : 0)
         let enhanced = ReferenceEnhancedParamsGPU(
-            enabled: 1, numSyntheticColliders: group == .synthetic || group == .unassigned ? 1 : 0,
+            enabled: enhancedEnabled, numSyntheticColliders: group == .synthetic || group == .unassigned ? 1 : 0,
             hasPrevColliders: 0, numForeignColliders: group == .foreign ? 1 : 0)
         let authored = ReferenceColliderGPU(
             p0: collider.p0, p1: collider.p1, radius: collider.radius, shapeType: collider.shapeType)
@@ -126,6 +128,7 @@ struct SpringBoneReferenceCollisionHarness {
         try scratch(19, SIMD4<Float>.self, count: count)
         try bind(20, [SIMD4<Float>.zero])
         try scratch(21, ReferenceBodyContactTraceGPU.self, count: 1)
+        try bind(22, restLimits ?? [SIMD2<Float>(-1, -1)])
 
         let size = MTLSize(width: chainCount, height: 1, depth: 1)
         for pipeline in hasChords ? [step, chords] : [step] {
@@ -576,5 +579,55 @@ final class SpringBoneSweptCollisionTests: XCTestCase {
             "Got vx=\(velocity.x); the unfixed kernel reports 0.15 (pre-push 0.05 plus the 0.10 push).")
         XCTAssertEqual(velocity.y, 0, accuracy: 1e-4)
         XCTAssertEqual(velocity.z, 0, accuracy: 1e-4)
+    }
+
+    /// A joint starting right on its rest-capped surface (`d == effectiveR`, so `c == 0`)
+    /// must still trigger swept entry-hemisphere blocking when crossing the sphere in one tick.
+    func testRestCappedBoundarySphereSweepStopsTunnelingFromExactSurface() throws {
+        let effectiveR: Float = 0.0625
+        let head = SIMD3<Float>(0, 0.25, 0)
+        let prev = [head, SIMD3<Float>(0, 0, effectiveR)]
+        let curr = [head, SIMD3<Float>(0, 0, -0.08)]
+        let collider = ReferenceSyntheticColliderGPU(
+            p0: .zero, p1: .zero, prevP0: .zero, prevP1: .zero,
+            radius: 0.072, shapeType: 0, responseScale: 1
+        )
+        let aux = [SpringBoneCollisionAux(), SpringBoneCollisionAux()]
+        let limits = [SIMD2<Float>(-1, -1), SIMD2<Float>(effectiveR, effectiveR)]
+
+        let result = try harness.run(
+            prev: prev, curr: curr, boneRadius: 0.01,
+            collider: collider, group: .synthetic, aux: aux, restLimits: limits
+        )
+        let tip = result.curr[1]
+        XCTAssertGreaterThan(tip.z, 0.04,
+            "Exact-boundary starting tail must be caught on the +Z entry hemisphere instead of tunneling to -0.08")
+        XCTAssertGreaterThanOrEqual(simd_length(tip), effectiveR - 1e-3,
+            "Resolved tail must stay outside the rest-capped sphere radius")
+    }
+
+    /// A joint starting right on its rest-capped capsule surface (`prevDist == effectiveR`)
+    /// must still trigger swept entry-hemisphere blocking on a single-tick full crossing.
+    func testRestCappedBoundaryCapsuleSweepStopsTunnelingFromExactSurface() throws {
+        let effectiveR: Float = 0.055
+        let head = SIMD3<Float>(0, 0.25, 0)
+        let prev = [head, SIMD3<Float>(0, 0, effectiveR)]
+        let curr = [head, SIMD3<Float>(0, 0, -0.08)]
+        let collider = ReferenceSyntheticColliderGPU(
+            p0: SIMD3<Float>(-0.2, 0, 0), p1: SIMD3<Float>(0.2, 0, 0),
+            prevP0: SIMD3<Float>(-0.2, 0, 0), prevP1: SIMD3<Float>(0.2, 0, 0),
+            radius: 0.070, shapeType: 2, responseScale: 1
+        )
+        let aux = [SpringBoneCollisionAux(), SpringBoneCollisionAux()]
+        let limits = [SIMD2<Float>(-1, -1), SIMD2<Float>(effectiveR, effectiveR)]
+
+        let result = try harness.run(
+            prev: prev, curr: curr, boneRadius: 0.01,
+            collider: collider, group: .synthetic, aux: aux, restLimits: limits
+        )
+        let tip = result.curr[1]
+        XCTAssertGreaterThan(tip.z, 0.035,
+            "Exact-boundary starting tail must be caught on the +Z entry side of the rest-capped capsule")
+        XCTAssertGreaterThanOrEqual(simd_length(SIMD3<Float>(0, tip.y, tip.z)), effectiveR - 1e-3)
     }
 }

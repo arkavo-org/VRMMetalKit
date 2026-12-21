@@ -23,8 +23,8 @@ final class SpringBoneGlobalParamsLayoutTests: XCTestCase {
 
     func testChainDescriptorLayout() {
         typealias Chain = MemoryLayout<ReferenceChainDescGPU>
-        XCTAssertEqual(Chain.size, 336)
-        XCTAssertEqual(Chain.stride, 336)
+        XCTAssertEqual(Chain.size, 368)
+        XCTAssertEqual(Chain.stride, 368)
         XCTAssertEqual(Chain.alignment, 16)
         XCTAssertEqual(Chain.offset(of: \.boneStart), 0)
         XCTAssertEqual(Chain.offset(of: \.boneCount), 4)
@@ -41,6 +41,8 @@ final class SpringBoneGlobalParamsLayoutTests: XCTestCase {
         XCTAssertEqual(Chain.offset(of: \.centerToWorld), 192)
         XCTAssertEqual(Chain.offset(of: \.worldToCenter), 256)
         XCTAssertEqual(Chain.offset(of: \.inertia), 320)
+        XCTAssertEqual(Chain.offset(of: \.airflow), 336)
+        XCTAssertEqual(Chain.offset(of: \.windScale), 352)
     }
 
     func testDefaultValues() {
@@ -86,17 +88,43 @@ final class SpringBoneGlobalParamsLayoutTests: XCTestCase {
         guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal unavailable") }
         let queue = try XCTUnwrap(device.makeCommandQueue())
         let (model, system) = try SpringBoneTestFixtures.makePopulatedSystem(device: device)
-        let velocities: [SIMD3<Float>] = [[2, 0, 0], [0, 0, 1.5], .zero]
-        for velocity in velocities {
+
+        func stepVelocity(_ velocity: SIMD3<Float>) throws -> ReferenceChainDescGPU {
             model.springBoneGlobalParams?.externalVelocity = velocity
             let cb = try SpringBoneTestFixtures.runFrame(system: system, model: model, commandQueue: queue)
             XCTAssertNil(cb.error)
             let buffer = try XCTUnwrap(system.referenceState.chainDescsBuffer)
-            let chain = buffer.contents().load(as: ReferenceChainDescGPU.self)
-            XCTAssertEqual(simd_distance(chain.inertia, velocity * -0.5), 0, accuracy: 0.001)
-            if velocity == .zero {
-                XCTAssertEqual(chain.inertia, .zero)
-            }
+            return buffer.contents().load(as: ReferenceChainDescGPU.self)
         }
+
+        // Accelerating 0 -> (2, 0, 0) produces slew-limited backward acceleration inertia (-0.4/tick)
+        // and -X airflow; once slewed across 5 ticks, steady (2, 0, 0) has zero inertia and active airflow.
+        let accel = try stepVelocity([2, 0, 0])
+        XCTAssertEqual(simd_distance(accel.inertia, [-0.4, 0, 0]), 0, accuracy: 0.001)
+        XCTAssertLessThan(accel.airflow.x, -0.05)
+        XCTAssertEqual(accel.airflow.y, 0, accuracy: 1e-5)
+        XCTAssertEqual(accel.airflow.z, 0, accuracy: 1e-5)
+
+        var steady = accel
+        for _ in 0..<5 { steady = try stepVelocity([2, 0, 0]) }
+        XCTAssertEqual(steady.inertia, .zero)
+        XCTAssertLessThan(steady.airflow.x, -0.05)
+
+        // Turning (2, 0, 0) -> (0, 0, 1.5) triggers acceleration inertia along (+X, -Z) and -Z airflow.
+        let turn = try stepVelocity([0, 0, 1.5])
+        XCTAssertGreaterThan(turn.inertia.x, 0.1)
+        XCTAssertLessThan(turn.inertia.z, -0.1)
+        XCTAssertLessThan(turn.airflow.z, 0)
+
+        // Braking to zero triggers forward follow-through inertia and zero airflow;
+        // once slewed to rest, both inertia and airflow return to zero.
+        let brake = try stepVelocity(.zero)
+        XCTAssertGreaterThan(simd_length(brake.inertia), 0.1)
+        XCTAssertEqual(brake.airflow, .zero)
+
+        var stopped = brake
+        for _ in 0..<6 { stopped = try stepVelocity(.zero) }
+        XCTAssertEqual(stopped.inertia, .zero)
+        XCTAssertEqual(stopped.airflow, .zero)
     }
 }

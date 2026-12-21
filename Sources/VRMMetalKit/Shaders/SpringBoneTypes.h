@@ -80,8 +80,13 @@ struct ReferenceChainDesc {
     float4x4 parentDepRelativePrefix; // offset 128 (64 bytes -> 192)
     float4x4 centerToWorld;           // offset 192 (64 bytes -> 256)
     float4x4 worldToCenter;           // offset 256 (64 bytes -> 320)
-    float3 inertia;                   // velocity not represented in skeletal motion
-};                                    // stride 336
+    float3 inertia;                   // offset 320 (16 bytes -> 336): acceleration inertia not represented in skeletal motion
+    float3 airflow;                   // offset 336 (16 bytes -> 352): speed-dependent relative locomotion airflow
+    float windScale;                  // offset 352: per-spring multiplier for ambient wind and relative airflow
+    uint _pad0;                       // offset 356
+    uint _pad1;                       // offset 360
+    uint _pad2;                       // offset 364
+};                                    // stride 368
 
 struct ReferenceJointDesc {
     float4 initialLocalRotation;  // offset 0 (x, y, z, w)

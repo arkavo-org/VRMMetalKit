@@ -45,6 +45,9 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
     }
     /// Concrete collision policy that last ran on this compute system.
     var lastExecutedCollisionPolicy: VRMSpringBoneCollisionPolicy = .enhanced
+    /// Controls how `characterVelocity` / `externalVelocity` generates relative airflow
+    /// during fixed-60 playback.
+    var locomotionAirflowMode: VRMSpringBoneLocomotionAirflowMode = .automatic
     /// Per-chain runtime travel limits keyed by composed chain index, enforced on
     /// the final pose after collision and length projection across all modes.
     var chainTravelLimits: [Int: VRMSpringBoneChainTravelLimit] = [:]
@@ -249,6 +252,7 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
     private var previousGlobalParamsForSleep: SpringBoneGlobalParams?
     private var previousQualityForSleep: VRMConstants.SpringBoneQuality?
     private var previousCollisionPolicyForSleep: VRMSpringBoneCollisionPolicy?
+    private var previousAirflowModeForSleep: VRMSpringBoneLocomotionAirflowMode?
     /// Previous-frame foreign (cross-avatar) collider set AS APPLIED (clamped to
     /// the reserved tail budget), for wake-on-foreign detection (F1). A moving or
     /// newly-appeared partner body wakes settled chains that the own-motion
@@ -666,6 +670,8 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
     func updateReferenceSleep(
         model: VRMModel, params: SpringBoneGlobalParams,
         contacts: (crowd: ForeignColliderSnapshot, external: ForeignColliderSnapshot),
+        currChainTransforms: [SpringBoneReferenceState.Fixed60ChainTransform],
+        frameDeltaTime: Float,
         enabled: Bool, hasTick: Bool
     ) -> [Bool] {
         guard enabled, sleepThreshold > 0 else {
@@ -694,10 +700,42 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
                 wakeMaskScratch[index] = true
             }
         }
+        let isFixed60 = (integrationMode == .vrm1Fixed60)
+        let airflowConfig: VRMSpringBoneLocomotionAirflow? = {
+            guard isFixed60,
+                  let config = locomotionAirflowMode.parameters,
+                  config.meanForce(forSpeed: simd_length(inputs.externalVelocity)) > 0 else { return nil }
+            return config
+        }()
+        let previousTransforms = referenceState.prevFixed60ChainTransforms
+        let prevAppliedVels = referenceState.prevChainUnrepVelocities
+        let prevFrameVels = referenceState.prevFrameUnrepVelocities
         for (rank, meta) in referenceState.chainMeta.enumerated() {
+            if isFixed60 {
+                let chainUnrep: SIMD3<Float>
+                if rank < previousTransforms.count && rank < currChainTransforms.count {
+                    chainUnrep = Self.unrepresentedVelocity(
+                        velocity: inputs.externalVelocity,
+                        previous: previousTransforms[rank],
+                        current: currChainTransforms[rank],
+                        dt: frameDeltaTime
+                    )
+                } else {
+                    chainUnrep = inputs.externalVelocity
+                }
+                let prevApplied = rank < prevAppliedVels.count ? prevAppliedVels[rank] : .zero
+                let prevFrame = rank < prevFrameVels.count ? prevFrameVels[rank] : .zero
+                if simd_distance_squared(chainUnrep, prevApplied) > 1e-6
+                    || simd_distance_squared(chainUnrep, prevFrame) > 1e-6 {
+                    wakeMaskScratch[meta.layoutChainIndex] = true
+                } else if let airflowConfig,
+                          meta.windScale > 0,
+                          airflowConfig.meanForce(forSpeed: simd_length(chainUnrep)) > 0 {
+                    wakeMaskScratch[meta.layoutChainIndex] = true
+                }
+            }
             guard let center = meta.centerNode else { continue }
-            let previous = referenceState.prevFixed60ChainTransforms
-            if rank >= previous.count || center.worldMatrix != previous[rank].centerToWorld {
+            if rank >= previousTransforms.count || center.worldMatrix != previousTransforms[rank].centerToWorld {
                 wakeMaskScratch[meta.layoutChainIndex] = true
             }
         }
@@ -745,6 +783,9 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
             globalWake = true
         }
         if let prevPolicy = previousCollisionPolicyForSleep, prevPolicy != effectiveCollisionPolicy {
+            globalWake = true
+        }
+        if let prevAirflow = previousAirflowModeForSleep, prevAirflow != locomotionAirflowMode {
             globalWake = true
         }
         if previousTravelLimitsRevisionForSleep != travelLimitsRevision {
@@ -1003,6 +1044,7 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
         previousGlobalParamsForSleep = globalParams
         previousQualityForSleep = quality
         previousCollisionPolicyForSleep = effectiveCollisionPolicy
+        previousAirflowModeForSleep = locomotionAirflowMode
         previousTravelLimitsRevisionForSleep = travelLimitsRevision
         // Foreign/external anchors follow the collider rule. The stored sets
         // are the clamped inputs used by the solver, so
@@ -1107,17 +1149,25 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
     struct PreservedChainState {
         let jointSettings: [VRMSpringJoint]
         let colliderGroupMask: UInt32
+        let windScale: Float
         let currPositions: [SIMD3<Float>]
         let prevPositions: [SIMD3<Float>]
         let refCurrTails: [SIMD3<Float>]?
         let refPrevTails: [SIMD3<Float>]?
         let refRotations: [SIMD4<Float>]?
+        let restLimits: [SIMD2<Float>]?
+        let restLimitsSynthCount: Int
+        let restLimitsSignature: UInt64
+        let prevAppliedUnrepVelocity: SIMD3<Float>?
+        let prevFrameUnrepVelocity: SIMD3<Float>?
+        let prevFixed60Transform: SpringBoneReferenceState.Fixed60ChainTransform?
         let isAsleep: Bool
         let sleepCounter: Int
         let lastRootPos: SIMD3<Float>?
 
         func hasSameDynamics(as chain: ComposedSpringChain) -> Bool {
             colliderGroupMask == chain.colliderGroupMask
+                && windScale == chain.windScale
                 && jointSettings.count == chain.jointSettings.count
                 && zip(jointSettings, chain.jointSettings).allSatisfy { old, new in
                     old.hitRadius == new.hitRadius && old.stiffness == new.stiffness
@@ -1133,6 +1183,14 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
         var pendingExternalColliders: ForeignColliderSnapshot
         var previousForeignForSleep: ForeignColliderSnapshot
         var previousExternalForSleep: ForeignColliderSnapshot
+        var prevFixed60ExternalVelocity: SIMD3<Float>
+        var airflowPhase: Float
+        var restPoseNodes: [ObjectIdentifier: SpringBoneReferenceState.RestPoseNodeSnapshot]
+        var restPoseModelID: ObjectIdentifier?
+        var hadActiveLayout: Bool
+        var prevFixed60Synthetics: [ReferenceSyntheticColliderGPU]
+        var previousSyntheticColliders: [ReferenceSyntheticColliderGPU]
+        var prevSyntheticIdentities: [(ObjectIdentifier, Bool)]
     }
 
     private static func bindPosition(of matrix: float4x4) -> SIMD3<Float> {
@@ -1294,6 +1352,15 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
 
             if [liveCurr.count, livePrev.count, liveRefCurrTails.count, liveRefPrevTails.count,
                 liveRefRotations.count].allSatisfy({ $0 == oldLayout.totalBones }) {
+                let synthCount = referenceState.syntheticRestLimitsCount
+                let restLimitsPtr: UnsafePointer<SIMD2<Float>>? = {
+                    guard synthCount > 0,
+                          let buf = referenceState.syntheticRestLimitsBuffer,
+                          buf.length >= oldLayout.totalBones * synthCount * MemoryLayout<SIMD2<Float>>.stride else {
+                        return nil
+                    }
+                    return UnsafePointer(buf.contents().bindMemory(to: SIMD2<Float>.self, capacity: oldLayout.totalBones * synthCount))
+                }()
                 for (chainIdx, chain) in oldLayout.chains.enumerated() where chainIdx < chainRanges.count {
                     let range = chainRanges[chainIdx]
                     guard range.upperBound <= liveCurr.count else { continue }
@@ -1303,14 +1370,36 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
                     let asleep = chainIdx < sleepGate.asleep.count ? sleepGate.asleep[chainIdx] : false
                     let counter = chainIdx < sleepGate.counters.count ? sleepGate.counters[chainIdx] : 0
                     let lastRoot = chainIdx < lastRootPositions.count ? lastRootPositions[chainIdx] : nil
+                    var restSlice: [SIMD2<Float>]?
+                    if let restLimitsPtr {
+                        let start = range.lowerBound * synthCount
+                        restSlice = Array(UnsafeBufferPointer(start: restLimitsPtr.advanced(by: start), count: range.count * synthCount))
+                    }
+                    let restSig = chainIdx < referenceState.chainRestLimitsSignatures.count
+                        ? referenceState.chainRestLimitsSignatures[chainIdx] : 0
+                    let rank = chainIdx < referenceState.layoutChainTopologicalRank.count
+                        ? referenceState.layoutChainTopologicalRank[chainIdx] : chainIdx
+                    let savedAppliedVel: SIMD3<Float>? = rank < referenceState.prevChainUnrepVelocities.count
+                        ? referenceState.prevChainUnrepVelocities[rank] : nil
+                    let savedFrameVel: SIMD3<Float>? = rank < referenceState.prevFrameUnrepVelocities.count
+                        ? referenceState.prevFrameUnrepVelocities[rank] : nil
+                    let savedPrevTransform: SpringBoneReferenceState.Fixed60ChainTransform? = rank < referenceState.prevFixed60ChainTransforms.count
+                        ? referenceState.prevFixed60ChainTransforms[rank] : nil
                     chainsByKey[chain.chainKey] = PreservedChainState(
                         jointSettings: chain.jointSettings,
                         colliderGroupMask: chain.colliderGroupMask,
+                        windScale: chain.windScale,
                         currPositions: currSlice,
                         prevPositions: prevSlice,
                         refCurrTails: Array(liveRefCurrTails[range]),
                         refPrevTails: Array(liveRefPrevTails[range]),
                         refRotations: Array(liveRefRotations[range]),
+                        restLimits: restSlice,
+                        restLimitsSynthCount: synthCount,
+                        restLimitsSignature: restSig,
+                        prevAppliedUnrepVelocity: savedAppliedVel,
+                        prevFrameUnrepVelocity: savedFrameVel,
+                        prevFixed60Transform: savedPrevTransform,
                         isAsleep: asleep,
                         sleepCounter: counter,
                         lastRootPos: lastRoot
@@ -1319,12 +1408,45 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
             }
         }
 
+        // Drop rebound host subtrees from the captured rest-pose snapshot so bind-pose
+        // edits (e.g. VRMModelEditor.updateNodeBindPose) recompute those subtrees from
+        // their updated initial TRS while preserving unaffected host ancestors.
+        var preservedRestNodes = referenceState.restPoseNodes
+        if !model.rebindNodeIDs.isEmpty && !preservedRestNodes.isEmpty {
+            let rebindIDs = model.rebindNodeIDs
+            for node in model.nodes {
+                var cursor: VRMNode? = node
+                var visited = Set<ObjectIdentifier>()
+                while let current = cursor {
+                    let id = ObjectIdentifier(current)
+                    if rebindIDs.contains(id) {
+                        preservedRestNodes.removeValue(forKey: ObjectIdentifier(node))
+                        break
+                    }
+                    guard visited.insert(id).inserted else { break }
+                    cursor = current.parent
+                }
+            }
+        }
+
+        let syntheticIdentities = referenceState.syntheticColliders.map {
+            (ObjectIdentifier($0.collider.node), $0.isUpperArm)
+        }
+
         return DynamicRebuildSnapshot(
             chainsByKey: chainsByKey,
             pendingForeignSnapshot: pendingForeignSnapshot,
             pendingExternalColliders: pendingExternalColliders,
             previousForeignForSleep: previousForeignForSleep,
-            previousExternalForSleep: previousExternalForSleep
+            previousExternalForSleep: previousExternalForSleep,
+            prevFixed60ExternalVelocity: referenceState.prevFixed60ExternalVelocity,
+            airflowPhase: referenceState.airflowPhase,
+            restPoseNodes: preservedRestNodes,
+            restPoseModelID: referenceState.restPoseModelID,
+            hadActiveLayout: committedLayout != nil,
+            prevFixed60Synthetics: referenceState.prevFixed60Synthetics,
+            previousSyntheticColliders: referenceState.previousSyntheticColliders,
+            prevSyntheticIdentities: syntheticIdentities
         )
     }
 
@@ -1377,6 +1499,7 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
             warnedAugmentationOptOut = false
             warnedCrowdReasons.removeAll()
             previousCollisionPolicyForSleep = nil
+            previousAirflowModeForSleep = nil
             peerArmContacts = []
             pendingForeignSnapshot = ForeignColliderSnapshot()
             pendingExternalColliders = ForeignColliderSnapshot()

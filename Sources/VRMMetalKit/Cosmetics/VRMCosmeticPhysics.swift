@@ -52,6 +52,7 @@ internal struct ComposedSpringChain {
     let name: String?
     let sourceIsHost: Bool
     let allowsEnhancedContacts: Bool
+    let windScale: Float
     let jointNodes: [VRMNode?]
     let jointSettings: [VRMSpringJoint]
     let centerNodeIndex: Int?
@@ -349,6 +350,7 @@ internal struct ComposedSpringBoneLayout {
                     name: spring.name,
                     sourceIsHost: true,
                     allowsEnhancedContacts: allowsEnhancedContacts,
+                    windScale: spring.effectiveWindScale,
                     jointNodes: jointNodes,
                     jointSettings: jointSettings,
                     centerNodeIndex: spring.center,
@@ -427,6 +429,7 @@ internal struct ComposedSpringBoneLayout {
                     name: spring.name,
                     sourceIsHost: false,
                     allowsEnhancedContacts: allowsEnhancedContacts,
+                    windScale: spring.effectiveWindScale,
                     jointNodes: jointNodes,
                     jointSettings: jointSettings,
                     centerNodeIndex: spring.center,

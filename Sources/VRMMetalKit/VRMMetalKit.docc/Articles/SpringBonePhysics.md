@@ -68,9 +68,23 @@ All integration modes accept neighbor spheres and capsules with `.enhanced`. Onl
 
 Neighbor contact includes the forearms and hands. Hand capsules follow the current finger pose. During a close pass, enhanced protection can rotate a hanging arm forward to clear a nearby avatar, including a fitted sleeve with no cloth springs. The solver limits the rotation if it would push the hand into a neighboring torso. The same correction applies to authored finger colliders, skinned meshes and rigid objects held in the hand. The renderer restores the animation pose after encoding each pass. The response follows each neighbor's firmness and clears on the next exchange after separation.
 
-Set `excludeSyntheticColliders` on internal springs before warmup to retain authored collisions and skip generated and foreign bodies. VRMAuthorKit exports with `extras.adultMotion.chains` do this automatically when the spring name, first joint pair and tissue region agree. Motion from the animated parent still drives the spring. Hair and garment chains retain protection.
+Set `excludeSyntheticColliders` on internal springs or fitted locks before warmup to retain authored collisions and skip generated and foreign bodies. VRMAuthorKit exports with `extras.adultMotion.chains` do this automatically when the spring name, first joint pair and tissue region agree. Motion from the animated parent still drives the spring. Hair and garment chains retain protection.
+
+For wearable hair or other attached cosmetics, apply per-chain overrides on the attachment before calling `loadModel(_:)` or `warmupPhysics(steps:)` using ``VRMModel/setSpringBoneExcludeSyntheticColliders(_:for:springNamed:)`` (or ``VRMModel/updateSpringBone(for:_:)``):
+
+```swift
+let handle = try model.attachHairCosmetic(hairAsset)
+model.setSpringBoneExcludeSyntheticColliders(true, for: handle, springNamed: "FrontShoulderLock")
+renderer.loadModel(model)
+```
 
 An excluded spring, including a legacy spring whose name contains `bust`, uses only its listed local collider groups. An empty list contributes no authored contacts. For a cosmetic, ``VRMCosmeticColliderBinding`` independently selects authored host contacts. Use ``VRMCosmeticColliderBinding/cosmeticOnly`` to omit those as well.
+
+### Rest-pose preservation and warm-up diagnostics
+
+At seed time, enhanced protection records per-joint resting clearance limits against the wearer's generated outside spheres and capsules. When a hair or cloth lock already clears the solid body surface and the chain's authored colliders for that body region at rest, its effective synthetic collision radius is capped to the resting clearance so fitted locks (such as front hair hanging in front of a shoulder) are not pushed outward on frame 1 while retaining swept limb protection during movement.
+
+After `loadModel(_:)` or `warmupPhysics(steps:)`, inspect ``VRMRenderer/latestSpringBoneWarmupDisplacements`` to see any chains that moved significantly (`>= 5 mm`) during warm-up together with the responsible synthetic collider (`colliderIndex`, `colliderNodeName`, `colliderShape`, `colliderRadius`, and `correctionDistance`) and matching `segmentIndex`.
 
 When a nonempty crowd snapshot cannot be applied, the solver logs one warning per reason per model. Standard collision policy disables crowd contact. Enhanced contact requires a free group slot, which layouts with 30 or more authored groups cannot reserve.
 
@@ -110,7 +124,20 @@ Models whose authored VRM file already contains 32 or more collider groups cause
 
 ## Environmental inputs
 
-In fixed playback, set `windDirection`, `windAmplitude` and `windFrequency` on `model.springBoneGlobalParams` and advance `windPhase` using elapsed time. Wind exposure depends on authored drag. Set `dragMultiplier` above one for temporary braking and restore it to one when finished. Use `renderer.characterVelocity` for world-space host locomotion in metres per second. The solver subtracts motion already present in the animated chain anchor along the supplied velocity.
+In `.vrm1Fixed60` playback, set `windDirection`, `windAmplitude` and `windFrequency` on `model.springBoneGlobalParams` and advance `windPhase` using elapsed time. Set `dragMultiplier` above one for temporary braking and restore it to one when finished.
+
+### Per-spring wind and airflow exposure
+
+Each spring's exposure to ambient wind and relative locomotion airflow is controlled by ``VRMSpring/windScale`` (instead of being gated by authored `dragForce`). Leave `windScale` at `nil` to use the default (`1.0` for hair, ribbons, and cloth; `0.0` for legacy `bust` springs and imported `extras.adultMotion.chains` body-tissue springs), or assign an explicit non-negative scale per spring (for example `0.0` to shield a stiff lock or `> 1.0` for a light streamer).
+
+### Locomotion airflow and inertia
+
+Set ``VRMRenderer/characterVelocity`` to the character's world-space locomotion velocity in metres per second. On each fixed 60 Hz tick, the solver computes the unrepresented portion of that velocity — subtracting animated world root travel for chains without a `center` node (which inherit world-space Verlet drag directly from root motion, avoiding double-counting), while preserving relative airflow for chains anchored in a moving `center` space (so in-place and root-translated runners behave identically) — and derives two inputs:
+
+1. **Acceleration inertia** from the slew-limited per-tick change in unrepresented velocity, which vanishes at steady speed and provides natural follow-through on acceleration and braking.
+2. **Relative locomotion airflow**, controlled by ``VRMRenderer/springBoneLocomotionAirflowMode`` (default `.automatic`): a smoothstep-ramped quadratic aerodynamic drag curve with turbulent gusting that stays gentle at walking speeds (`~1.3 m/s`), streams hair and ribbons dynamically during running (`~4.1 m/s`), and superposes linearly with ambient `wind`.
+
+Hosts that drive their own locomotion wind curve can opt out via `renderer.springBoneLocomotionAirflowMode = .disabled` (keeping acceleration inertia and ambient wind), or tune the curve with `.custom(VRMSpringBoneLocomotionAirflow(...))`. Raw `.vrm1Reference` playback ignores ambient wind, `characterVelocity`, locomotion airflow, and `dragMultiplier`.
 
 ## Per-chain travel limits and solver position trace
 
@@ -144,10 +171,14 @@ last executed tick. At 30 fps, the default solver generally runs two ticks per
 frame and records the second. Capture keeps chains awake and reserves space for
 one contact per segment and generated collider. Turn it off for timing runs.
 
-Each segment retains the authored projections in order. Its `bodyContacts`
-list covers the first endpoint pass against the wearer's generated outside
-spheres and capsules, in solver order. Authored colliders, peers, props, span
-tests and refinement passes do not add entries. A collider index is local to
+Each segment retains its `chainName` and the authored projections in order. Its `bodyContacts`
+list covers the wearer's generated outside spheres and capsules from the first
+endpoint pass — plus head-attached upper-arm span projections (which record
+`timeOfImpact == nil`, set `inflatedRadius` to the solid sweep core, and fold
+span displacement into `correctionDistance`) — in solver order, including
+optional collider metadata (`colliderNodeName`, `colliderShape`, and
+`colliderRadius`). Authored colliders, peers, props, garment segment-span
+passes and refinement passes do not add entries. A collider index is local to
 the current physics layout.
 
 For each contact, `timeOfImpact` is the fraction along the relative path to
@@ -183,11 +214,17 @@ the net change, including span, ring and travel constraints.
 - ``VRMRenderer/applySpringBoneForce(gravity:wind:duration:)``
 - ``VRMSpringBoneIntegrationMode``
 - ``VRMSpringBoneCollisionPolicy``
+- ``VRMSpringBoneLocomotionAirflow``
+- ``VRMSpringBoneLocomotionAirflowMode``
+- ``VRMSpringBoneWarmupDisplacement``
 - ``VRMSpringBoneChainTravelLimit``
 - ``VRMSpringBoneChainSolverSnapshot``
 - ``VRMSpringBoneSolverTraceSample``
 - ``VRMSpringBoneReferenceSegmentTrace``
 - ``VRMSpringBoneBodyContactTrace``
+- ``VRMRenderer/characterVelocity``
+- ``VRMRenderer/springBoneLocomotionAirflowMode``
+- ``VRMRenderer/latestSpringBoneWarmupDisplacements``
 - ``VRMRenderer/captureSpringBoneReferenceTrace``
 - ``VRMRenderer/latestSpringBoneReferenceTrace``
 - ``VRMRenderer/springBoneChainTravelLimits``
@@ -196,6 +233,8 @@ the net change, including span, ring and travel constraints.
 - ``VRMRenderer/recordSpringBoneSolverTrace``
 - ``VRMRenderer/springBoneSolverTrace``
 - ``VRMRenderer/clearSpringBoneSolverTrace()``
+- ``VRMModel/setSpringBoneExcludeSyntheticColliders(_:for:springNamed:)``
+- ``VRMModel/updateSpringBone(for:_:)``
 
 ### Cross-avatar & external collision
 

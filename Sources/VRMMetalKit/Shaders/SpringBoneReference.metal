@@ -20,6 +20,29 @@ constant uint kRefChainSyntheticEnabled = 1u << 0;
 constant uint kRefChainHasRingNeighbors = 1u << 1;
 constant uint kRefChainForeignEnabled = 1u << 2;
 
+constant uint kRefEnhancedEnabled = 1u << 0;
+constant uint kRefEnhancedHasRestLimits = 1u << 1;
+
+static inline float2 refSyntheticRadii(
+    uint tailIdx,
+    uint si,
+    float colRadius,
+    float syntheticHitRadius,
+    bool ownBody,
+    bool hasRestLimits,
+    constant ReferenceEnhancedParams& enhancedParams,
+    device const float2* syntheticRestLimits
+) {
+    float2 nominal = float2(colRadius + syntheticHitRadius, colRadius);
+    if (ownBody && hasRestLimits) {
+        float2 lim = syntheticRestLimits[tailIdx * enhancedParams.numSyntheticColliders + si];
+        if (lim.x >= 0.0f) {
+            return float2(min(nominal.x, lim.x), min(nominal.y, lim.y));
+        }
+    }
+    return nominal;
+}
+
 // Own swept colliders form the prefix. Neighbors are discrete and may swap
 // slots at each exchange. A cosmetic can admit either group independently.
 static inline uint2 refProtectionRange(uint flags, constant ReferenceEnhancedParams& params) {
@@ -469,6 +492,8 @@ static inline bool refResolveSyntheticSphere(
     float3 worldAxis,
     float angleLimit,
     float hitRadius,
+    float effectiveR,
+    float sweepCore,
     ReferenceSyntheticCollider col,
     bool hasPrevColliders,
     bool allowSweep,
@@ -485,7 +510,7 @@ static inline bool refResolveSyntheticSphere(
         return false;
     }
 
-    float R = col.radius + hitRadius;
+    float R = effectiveR;
     float3 relPrev = hasPrevColliders ? (prevWorld + (col.p0 - col.prevP0)) : prevWorld;
     float3 toCenter = nextTail - col.p0;
     float dist = length(toCenter);
@@ -497,21 +522,28 @@ static inline bool refResolveSyntheticSphere(
             float3 m = relPrev - col.p0;
             float a = dot(seg, seg);
             float c = dot(m, m) - R * R;
-            if (a > 1e-12f && c > 0.0f) {
+            float mLen = length(m);
+            bool outsideOrBoundaryInward = (c > 0.0f) || (mLen >= R - 1e-4f && dot(m, seg) < 0.0f);
+            if (a > 1e-12f && outsideOrBoundaryInward) {
                 float tClose = clamp(-dot(m, seg) / a, 0.0f, 1.0f);
                 float distClose = length(m + tClose * seg);
-                if (distClose < col.radius) {
-                    float b = 2.0f * dot(m, seg);
-                    float disc = b * b - 4.0f * a * c;
-                    if (disc >= 0.0f) {
-                        float t = (-b - sqrt(disc)) / (2.0f * a);
-                        if (t >= 0.0f && t <= 1.0f) {
-                            if (contact) contact->timeOfImpact = t;
-                            float3 entry = relPrev + t * seg;
-                            // Deep cross-center landing: redirect back to the entry hemisphere.
-                            if (dot(toCenter, entry - col.p0) < 0.0f) {
-                                target = entry;
-                            }
+                if (distClose < sweepCore) {
+                    float t = -1.0f;
+                    if (c <= 0.0f) {
+                        t = 0.0f;
+                    } else {
+                        float b = 2.0f * dot(m, seg);
+                        float disc = b * b - 4.0f * a * c;
+                        if (disc >= 0.0f) {
+                            t = (-b - sqrt(disc)) / (2.0f * a);
+                        }
+                    }
+                    if (t >= 0.0f && t <= 1.0f) {
+                        if (contact) contact->timeOfImpact = t;
+                        float3 entry = relPrev + t * seg;
+                        // Deep cross-center landing: redirect back to the entry hemisphere.
+                        if (dot(toCenter, entry - col.p0) < 0.0f) {
+                            target = entry;
                         }
                     }
                 }
@@ -534,24 +566,31 @@ static inline bool refResolveSyntheticSphere(
     float3 m = relPrev - col.p0;
     float a = dot(seg, seg);
     float c = dot(m, m) - R * R;
-    if (a > 1e-12f && c > 0.0f) {
+    float mLen = length(m);
+    bool outsideOrBoundaryInward = (c > 0.0f) || (mLen >= R - 1e-4f && dot(m, seg) < 0.0f);
+    if (a > 1e-12f && outsideOrBoundaryInward) {
         float tClose = clamp(-dot(m, seg) / a, 0.0f, 1.0f);
         float distClose = length(m + tClose * seg);
-        if (distClose < col.radius) {
-            float b = 2.0f * dot(m, seg);
-            float disc = b * b - 4.0f * a * c;
-            if (disc >= 0.0f) {
-                float t = (-b - sqrt(disc)) / (2.0f * a);
-                if (t >= 0.0f && t <= 1.0f) {
-                    if (contact) contact->timeOfImpact = t;
-                    float3 entry = relPrev + t * seg;
-                    float3 resolved;
-                    if (refProjectOutsideSphereOnBoneSphere(nextTail, entry, relPrev, headPos, boneLength,
-                                                            worldAxis, angleLimit, col.p0, R, col.responseScale,
-                                                            resolved, contact)) {
-                        nextTail = resolved;
-                        return true;
-                    }
+        if (distClose < sweepCore) {
+            float t = -1.0f;
+            if (c <= 0.0f) {
+                t = 0.0f;
+            } else {
+                float b = 2.0f * dot(m, seg);
+                float disc = b * b - 4.0f * a * c;
+                if (disc >= 0.0f) {
+                    t = (-b - sqrt(disc)) / (2.0f * a);
+                }
+            }
+            if (t >= 0.0f && t <= 1.0f) {
+                if (contact) contact->timeOfImpact = t;
+                float3 entry = relPrev + t * seg;
+                float3 resolved;
+                if (refProjectOutsideSphereOnBoneSphere(nextTail, entry, relPrev, headPos, boneLength,
+                                                        worldAxis, angleLimit, col.p0, R, col.responseScale,
+                                                        resolved, contact)) {
+                    nextTail = resolved;
+                    return true;
                 }
             }
         }
@@ -629,6 +668,8 @@ static inline bool refResolveSyntheticCapsule(
     float3 worldAxis,
     float angleLimit,
     float hitRadius,
+    float effectiveR,
+    float sweepCore,
     ReferenceSyntheticCollider col,
     bool hasPrevColliders,
     bool allowSweep,
@@ -647,7 +688,7 @@ static inline bool refResolveSyntheticCapsule(
         return false;
     }
 
-    float R = col.radius + hitRadius;
+    float R = effectiveR;
     float3 relPrev = prevWorld;
     if (hasPrevColliders) {
         float uPrev = refClosestParamOnSegment(prevWorld, col.prevP0, col.prevP1);
@@ -664,13 +705,16 @@ static inline bool refResolveSyntheticCapsule(
         float3 target = nextTail;
         if (allowSweep) {
             float3 prevAxis = refClosestPointOnSegment(relPrev, col.p0, col.p1);
+            float3 prevFromAxis = relPrev - prevAxis;
+            float prevDist = length(prevFromAxis);
             float3 seg = nextTail - relPrev;
             float segLen = length(seg);
-            if (length(relPrev - prevAxis) > R && segLen > 1e-6f) {
+            bool outsideOrBoundaryInward = (prevDist > R) || (prevDist >= R - 1e-4f && dot(prevFromAxis, seg) < 0.0f);
+            if (segLen > 1e-6f && outsideOrBoundaryInward) {
                 float axisApproach = sqrt(refSegmentSegmentClosest(relPrev, nextTail, col.p0, col.p1).distSq);
-                if (axisApproach < col.radius) {
+                if (axisApproach < sweepCore) {
                     float3 rdn = seg / segLen;
-                    float sHit = refSweptCapsuleEntryDist(relPrev, rdn, col.p0, col.p1, R);
+                    float sHit = (prevDist <= R) ? 0.0f : refSweptCapsuleEntryDist(relPrev, rdn, col.p0, col.p1, R);
                     if (sHit >= 0.0f && sHit <= segLen) {
                         if (contact) contact->timeOfImpact = sHit / segLen;
                         float3 entry = relPrev + rdn * sHit;
@@ -702,19 +746,25 @@ static inline bool refResolveSyntheticCapsule(
     float3 seg = nextTail - relPrev;
     float segLen = length(seg);
     if (segLen > 1e-6f) {
-        float axisApproach = sqrt(refSegmentSegmentClosest(relPrev, nextTail, col.p0, col.p1).distSq);
-        if (axisApproach < col.radius) {
-            float3 rdn = seg / segLen;
-            float sHit = refSweptCapsuleEntryDist(relPrev, rdn, col.p0, col.p1, R);
-            if (sHit >= 0.0f && sHit <= segLen) {
-                if (contact) contact->timeOfImpact = sHit / segLen;
-                float3 entry = relPrev + rdn * sHit;
-                float3 resolved;
-                if (refProjectOutsideCapsuleOnBoneSphere(nextTail, entry, relPrev, headPos, boneLength,
-                                                         worldAxis, angleLimit, col.p0, col.p1, R,
-                                                         col.responseScale, resolved, contact)) {
-                    nextTail = resolved;
-                    return true;
+        float3 prevAxis = refClosestPointOnSegment(relPrev, col.p0, col.p1);
+        float3 prevFromAxis = relPrev - prevAxis;
+        float prevDist = length(prevFromAxis);
+        bool outsideOrBoundaryInward = (prevDist > R) || (prevDist >= R - 1e-4f && dot(prevFromAxis, seg) < 0.0f);
+        if (outsideOrBoundaryInward) {
+            float axisApproach = sqrt(refSegmentSegmentClosest(relPrev, nextTail, col.p0, col.p1).distSq);
+            if (axisApproach < sweepCore) {
+                float3 rdn = seg / segLen;
+                float sHit = (prevDist <= R) ? 0.0f : refSweptCapsuleEntryDist(relPrev, rdn, col.p0, col.p1, R);
+                if (sHit >= 0.0f && sHit <= segLen) {
+                    if (contact) contact->timeOfImpact = sHit / segLen;
+                    float3 entry = relPrev + rdn * sHit;
+                    float3 resolved;
+                    if (refProjectOutsideCapsuleOnBoneSphere(nextTail, entry, relPrev, headPos, boneLength,
+                                                             worldAxis, angleLimit, col.p0, col.p1, R,
+                                                             col.responseScale, resolved, contact)) {
+                        nextTail = resolved;
+                        return true;
+                    }
                 }
             }
         }
@@ -794,9 +844,9 @@ static inline bool refResolveRingChordAgainstCapsule(
     float3 prevWorld,
     float3 nbPos,
     ReferenceSyntheticCollider col,
-    float syntheticBoneRadius
+    float effectiveR
 ) {
-    float R = col.radius + syntheticBoneRadius;
+    float R = effectiveR;
     RefSegmentClosest cp = refSegmentSegmentClosest(tailPos, nbPos, col.p0, col.p1);
     if (cp.distSq >= R * R) return false;
 
@@ -850,6 +900,7 @@ kernel void springBoneReferenceStep(
     device float4* settledRotations [[buffer(19)]],
     constant float4& floorPlane [[buffer(20)]],
     device ReferenceBodyContactTrace* traceContacts [[buffer(21)]],
+    device const float2* syntheticRestLimits [[buffer(22)]],
     uint tid [[thread_position_in_grid]]
 ) {
     if (tid >= levelSlice.y) return;
@@ -909,7 +960,8 @@ kernel void springBoneReferenceStep(
         return;
     }
 
-    bool enhancedEnabled = (enhancedParams.enabled != 0u);
+    bool enhancedEnabled = (enhancedParams.enabled & kRefEnhancedEnabled) != 0u;
+    bool hasRestLimits = (enhancedParams.enabled & kRefEnhancedHasRestLimits) != 0u;
     uint2 protection = refProtectionRange(chain.enhancedFlags, enhancedParams);
 
     for (uint j = 0u; j + 1u < chain.boneCount; ++j) {
@@ -957,8 +1009,7 @@ kernel void springBoneReferenceStep(
         nextTail += worldSpaceBoneAxis * (joint.stiffness * params.deltaTime);
         nextTail += (joint.gravityDir * joint.gravityPower + params.externalForce) * params.deltaTime;
 
-        float windExposure = smoothstep(0.15f, 0.35f, joint.dragForce);
-        nextTail += (windExposure * params.wind + chain.inertia) * params.deltaTime;
+        nextTail += (chain.windScale * (params.wind + chain.airflow) + chain.inertia) * params.deltaTime;
 
         // 2. Length projection before collision.
         nextTail = refProjectTail(nextTail, headWorldPos, boneLength, worldSpaceBoneAxis, joint.angleLimit);
@@ -1023,8 +1074,11 @@ kernel void springBoneReferenceStep(
                 for (uint si = protection.x; si < protection.y; ++si) {
                     ReferenceSyntheticCollider col = syntheticColliders[si];
                     bool ownBody = si < enhancedParams.numSyntheticColliders;
+                    float2 radii = refSyntheticRadii(
+                        tailIdx, si, col.radius, syntheticHitRadius,
+                        ownBody, hasRestLimits, enhancedParams, syntheticRestLimits);
                     bool record = params.traceEnabled && ownBody && (col.shapeType == 0u || col.shapeType == 2u);
-                    ReferenceBodyContactTrace contact = {si, -1.0f, 0.0f, col.radius + syntheticHitRadius, 0u};
+                    ReferenceBodyContactTrace contact = {si, -1.0f, 0.0f, radii.x, 0u};
                     float3 before = nextTail;
                     bool didHit = false;
                     bool headAgainstArm = false;
@@ -1032,7 +1086,8 @@ kernel void springBoneReferenceStep(
                         didHit = refResolveSyntheticSphere(
                             nextTail, prevForSweep, headWorldPos, boneLength,
                             worldSpaceBoneAxis, joint.angleLimit, syntheticHitRadius,
-                            col, hasPrevCols, ownBody, record ? &contact : nullptr);
+                            radii.x, radii.y, col, hasPrevCols, ownBody,
+                            record ? &contact : nullptr);
                     } else {
                         headAgainstArm = (aux.flags & kRefAuxHeadAttached) != 0u &&
                             ownBody && col.shapeType == 2u && col.isUpperArm != 0u;
@@ -1042,20 +1097,25 @@ kernel void springBoneReferenceStep(
                         didHit = refResolveSyntheticCapsule(
                             nextTail, prevForSweep, headWorldPos, boneLength,
                             worldSpaceBoneAxis, joint.angleLimit, syntheticHitRadius,
-                            col, hasPrevCols, ownBody, canSlide ? joint.stiffness * params.deltaTime : 0.0f,
+                            radii.x, radii.y, col, hasPrevCols, ownBody,
+                            canSlide ? joint.stiffness * params.deltaTime : 0.0f,
                             record ? &contact : nullptr);
+                    }
+                    // Two clear endpoints can straddle the arm. Only the bare
+                    // capsule blocks the span here, leaving shallow grazes free.
+                    if (headAgainstArm && !hasSegmentContact) {
+                        bool spanHit = refResolveSegmentSpanLengthPreserving(
+                            nextTail, headWorldPos, boneLength, worldSpaceBoneAxis,
+                            joint.angleLimit, col.p0, col.p1, radii.y, col.responseScale);
+                        if (spanHit && !didHit) {
+                            contact.inflatedRadius = radii.y;
+                        }
+                        didHit |= spanHit;
                     }
                     if (record && (didHit || contact.fallbackReason != 0u)) {
                         contact.correctionDistance = distance(nextTail, before);
                         uint base = joint.traceHeaderIndex * enhancedParams.numSyntheticColliders;
                         traceContacts[base + contactCount++] = contact;
-                    }
-                    // Two clear endpoints can straddle the arm. Only the bare
-                    // capsule blocks the span here, leaving shallow grazes free.
-                    if (headAgainstArm && !hasSegmentContact) {
-                        didHit |= refResolveSegmentSpanLengthPreserving(
-                            nextTail, headWorldPos, boneLength, worldSpaceBoneAxis,
-                            joint.angleLimit, col.p0, col.p1, col.radius, col.responseScale);
                     }
                     if (didHit) {
                         enhancedTriggered = true;
@@ -1070,17 +1130,21 @@ kernel void springBoneReferenceStep(
                         bool anyAdjusted = false;
                         for (uint si = protection.x; si < protection.y; ++si) {
                             ReferenceSyntheticCollider col = syntheticColliders[si];
+                            bool ownBody = si < enhancedParams.numSyntheticColliders;
+                            float2 radii = refSyntheticRadii(
+                                tailIdx, si, col.radius, syntheticHitRadius,
+                                ownBody, hasRestLimits, enhancedParams, syntheticRestLimits);
                             bool didHit = false;
                             if (col.shapeType <= 1u) {
                                 didHit = refResolveSyntheticSphere(
                                     nextTail, prevForSweep, headWorldPos, boneLength,
                                     worldSpaceBoneAxis, joint.angleLimit, syntheticHitRadius,
-                                    col, hasPrevCols, false);
+                                    radii.x, radii.y, col, hasPrevCols, false);
                             } else {
                                 didHit = refResolveSyntheticCapsule(
                                     nextTail, prevForSweep, headWorldPos, boneLength,
                                     worldSpaceBoneAxis, joint.angleLimit, syntheticHitRadius,
-                                    col, hasPrevCols, false);
+                                    radii.x, radii.y, col, hasPrevCols, false);
                             }
                             if (didHit) anyAdjusted = true;
                         }
@@ -1112,16 +1176,20 @@ kernel void springBoneReferenceStep(
                 if (protection.x < protection.y) {
                     for (uint si = protection.x; si < protection.y; ++si) {
                         ReferenceSyntheticCollider col = syntheticColliders[si];
+                        bool ownBody = si < enhancedParams.numSyntheticColliders;
+                        float2 radii = refSyntheticRadii(
+                            tailIdx, si, col.radius, syntheticHitRadius,
+                            ownBody, hasRestLimits, enhancedParams, syntheticRestLimits);
                         if (col.shapeType == 0u) {
                             if (refResolveSegmentSpanLengthPreserving(
                                 nextTail, headWorldPos, boneLength, worldSpaceBoneAxis, joint.angleLimit,
-                                col.p0, col.p0, col.radius + syntheticHitRadius, col.responseScale)) {
+                                col.p0, col.p0, radii.x, col.responseScale)) {
                                 segAdjusted = true;
                             }
                         } else if (col.shapeType == 2u) {
                             if (refResolveSegmentSpanLengthPreserving(
                                 nextTail, headWorldPos, boneLength, worldSpaceBoneAxis, joint.angleLimit,
-                                col.p0, col.p1, col.radius + syntheticHitRadius, col.responseScale)) {
+                                col.p0, col.p1, radii.x, col.responseScale)) {
                                 segAdjusted = true;
                             }
                         }
@@ -1132,16 +1200,20 @@ kernel void springBoneReferenceStep(
                     if (protection.x < protection.y) {
                         for (uint si = protection.x; si < protection.y; ++si) {
                             ReferenceSyntheticCollider col = syntheticColliders[si];
+                            bool ownBody = si < enhancedParams.numSyntheticColliders;
+                            float2 radii = refSyntheticRadii(
+                                tailIdx, si, col.radius, syntheticHitRadius,
+                                ownBody, hasRestLimits, enhancedParams, syntheticRestLimits);
                             if (col.shapeType <= 1u) {
                                 refResolveSyntheticSphere(
                                     nextTail, prevForSweep, headWorldPos, boneLength,
                                     worldSpaceBoneAxis, joint.angleLimit, syntheticHitRadius,
-                                    col, hasPrevCols, false);
+                                    radii.x, radii.y, col, hasPrevCols, false);
                             } else {
                                 refResolveSyntheticCapsule(
                                     nextTail, prevForSweep, headWorldPos, boneLength,
                                     worldSpaceBoneAxis, joint.angleLimit, syntheticHitRadius,
-                                    col, hasPrevCols, false);
+                                    radii.x, radii.y, col, hasPrevCols, false);
                             }
                         }
                     }
@@ -1221,12 +1293,15 @@ kernel void springBoneReferenceRingChords(
     constant SpringBoneCollisionAux* collisionAux [[buffer(17)]],
     device const float3* preChordWorldPos [[buffer(18)]],
     device float4* settledRotations [[buffer(19)]],
+    device const float2* syntheticRestLimits [[buffer(22)]],
     uint tid [[thread_position_in_grid]]
 ) {
     if (tid >= levelSlice.y) return;
     uint chainIdx = levelSlice.x + tid;
     if (chainIdx >= params.numChains) return;
-    if (params.deltaTime <= 0.0f || enhancedParams.enabled == 0u) return;
+    bool enhancedEnabled = (enhancedParams.enabled & kRefEnhancedEnabled) != 0u;
+    bool hasRestLimits = (enhancedParams.enabled & kRefEnhancedHasRestLimits) != 0u;
+    if (params.deltaTime <= 0.0f || !enhancedEnabled) return;
 
     ReferenceChainDesc chain = chains[chainIdx];
     if (chain.asleep != 0u || chain.boneCount < 2u) return;
@@ -1290,10 +1365,14 @@ kernel void springBoneReferenceRingChords(
             for (uint si = protection.x; si < protection.y; ++si) {
                 ReferenceSyntheticCollider col = syntheticColliders[si];
                 if (col.shapeType != 2u) continue;
-                if (hasLeft && refResolveRingChordAgainstCapsule(pushedTail, prevWorld, leftPos, col, syntheticHitRadius)) {
+                bool ownBody = si < enhancedParams.numSyntheticColliders;
+                float2 radii = refSyntheticRadii(
+                    tailIdx, si, col.radius, syntheticHitRadius,
+                    ownBody, hasRestLimits, enhancedParams, syntheticRestLimits);
+                if (hasLeft && refResolveRingChordAgainstCapsule(pushedTail, prevWorld, leftPos, col, radii.x)) {
                     chordHit = true;
                 }
-                if (hasRight && refResolveRingChordAgainstCapsule(pushedTail, prevWorld, rightPos, col, syntheticHitRadius)) {
+                if (hasRight && refResolveRingChordAgainstCapsule(pushedTail, prevWorld, rightPos, col, radii.x)) {
                     chordHit = true;
                 }
             }
@@ -1313,16 +1392,20 @@ kernel void springBoneReferenceRingChords(
         float3 prevWorld = bonePosPrev[tailIdx];
         for (uint si = protection.x; si < protection.y; ++si) {
             ReferenceSyntheticCollider col = syntheticColliders[si];
+            bool ownBody = si < enhancedParams.numSyntheticColliders;
+            float2 radii = refSyntheticRadii(
+                tailIdx, si, col.radius, syntheticHitRadius,
+                ownBody, hasRestLimits, enhancedParams, syntheticRestLimits);
             if (col.shapeType <= 1u) {
                 refResolveSyntheticSphere(
                     nextTail, prevWorld, headWorldPos, boneLength,
                     worldSpaceBoneAxis, joint.angleLimit, syntheticHitRadius,
-                    col, false, false);
+                    radii.x, radii.y, col, false, false);
             } else {
                 refResolveSyntheticCapsule(
                     nextTail, prevWorld, headWorldPos, boneLength,
                     worldSpaceBoneAxis, joint.angleLimit, syntheticHitRadius,
-                    col, false, false);
+                    radii.x, radii.y, col, false, false);
             }
         }
 
