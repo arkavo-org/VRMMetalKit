@@ -490,6 +490,22 @@ func snapshot(_ s: FrameStats) -> BenchmarkReport.FrameStatsSnapshot {
         stddevMs: s.stddevMs)
 }
 
+/// Hardware model and GPU, for example "Mac16,10 Apple M4". Unlike the host name it
+/// survives a rename or network change, and it is safe to publish in a report.
+private func hardwareIdentifier() -> String {
+    #if os(macOS)
+    let key = "hw.model"
+    #else
+    let key = "hw.machine"
+    #endif
+    var size = 0
+    sysctlbyname(key, nil, &size, nil, 0)
+    var bytes = [UInt8](repeating: 0, count: size)
+    let found = size > 0 && sysctlbyname(key, &bytes, &size, nil, 0) == 0
+    let model = found ? String(decoding: bytes.prefix { $0 != 0 }, as: UTF8.self) : "unknown"
+    return "\(model) \(MTLCreateSystemDefaultDevice()?.name ?? "no GPU")"
+}
+
 private func systemDescriptor() -> BenchmarkReport.System {
     let osName: String
     #if os(macOS)
@@ -501,7 +517,7 @@ private func systemDescriptor() -> BenchmarkReport.System {
     #endif
     return BenchmarkReport.System(
         os: osName,
-        host: ProcessInfo.processInfo.hostName)
+        host: hardwareIdentifier())
 }
 
 func makeReport(
