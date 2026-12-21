@@ -102,6 +102,14 @@ final class CompositeModelLockTests: XCTestCase {
         try await assertSlotsBalance([a, b, a])
     }
 
+    func testRenderersSharingOneModelEachReturnTheirSlot() async throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal not available") }
+        let a = try await makeRenderer(device: device)
+        let b = try await makeRenderer(device: device)
+        b.loadModel(try XCTUnwrap(a.model))
+        try await assertSlotsBalance([a, b])
+    }
+
     private func assertSlotsBalance(_ renderers: [VRMRenderer], line: UInt = #line) async throws {
         let device = renderers[0].device
         let (color, depth, pass) = try makeTargets(device: device)

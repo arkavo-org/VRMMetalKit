@@ -161,7 +161,8 @@ public struct BenchmarkReport: Codable, Equatable, Sendable {
 
     public struct System: Codable, Equatable, Sendable {
         public let os: String
-        /// Identifies the hardware. `VRMBenchmark` writes the model and GPU name.
+        /// Identifies the hardware. `VRMBenchmark` writes the model, chip,
+        /// core counts and memory size.
         /// Older reports hold a network host name, which never matches.
         public let host: String
 

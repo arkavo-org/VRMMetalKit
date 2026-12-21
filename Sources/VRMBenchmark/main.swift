@@ -15,6 +15,9 @@
 //
 
 import Foundation
+#if os(macOS)
+import IOKit
+#endif
 import Metal
 import QuartzCore
 import simd
@@ -490,20 +493,39 @@ func snapshot(_ s: FrameStats) -> BenchmarkReport.FrameStatsSnapshot {
         stddevMs: s.stddevMs)
 }
 
-/// Hardware model and GPU, for example "Mac16,10 Apple M4". Unlike the host name it
-/// survives a rename or network change, and it is safe to publish in a report.
+/// Hardware configuration, for example "Mac16,10 Apple M4, 10 CPU cores, 10 GPU cores, 16 GB".
+/// Core counts separate configurations that share a model and chip name. Unlike the host
+/// name it survives a rename or network change, and it is safe to publish in a report.
 private func hardwareIdentifier() -> String {
     #if os(macOS)
-    let key = "hw.model"
+    let modelKey = "hw.model"
     #else
-    let key = "hw.machine"
+    let modelKey = "hw.machine"
     #endif
     var size = 0
-    sysctlbyname(key, nil, &size, nil, 0)
-    var bytes = [UInt8](repeating: 0, count: size)
-    let found = size > 0 && sysctlbyname(key, &bytes, &size, nil, 0) == 0
-    let model = found ? String(decoding: bytes.prefix { $0 != 0 }, as: UTF8.self) : "unknown"
-    return "\(model) \(MTLCreateSystemDefaultDevice()?.name ?? "no GPU")"
+    var bytes: [UInt8] = []
+    if sysctlbyname(modelKey, nil, &size, nil, 0) == 0, size > 0 {
+        bytes = [UInt8](repeating: 0, count: size)
+        if sysctlbyname(modelKey, &bytes, &size, nil, 0) != 0 { bytes = [] }
+    }
+    let model = String(decoding: bytes.prefix { $0 != 0 }, as: UTF8.self)
+    let info = ProcessInfo.processInfo
+    var parts = [
+        "\(model.isEmpty ? "unknown" : model) \(MTLCreateSystemDefaultDevice()?.name ?? "no GPU")",
+        "\(info.processorCount) CPU cores",
+    ]
+    #if os(macOS)
+    let gpu = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AGXAccelerator"))
+    if gpu != 0 {
+        defer { IOObjectRelease(gpu) }
+        if let cores = IORegistryEntryCreateCFProperty(gpu, "gpu-core-count" as CFString, kCFAllocatorDefault, 0)?
+            .takeRetainedValue() as? Int {
+            parts.append("\(cores) GPU cores")
+        }
+    }
+    #endif
+    parts.append("\(info.physicalMemory >> 30) GB")
+    return parts.joined(separator: ", ")
 }
 
 private func systemDescriptor() -> BenchmarkReport.System {
