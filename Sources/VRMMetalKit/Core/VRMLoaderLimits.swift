@@ -46,6 +46,18 @@ public struct VRMLoaderLimits: Sendable, Equatable {
     /// Default `256`.
     public var maxCustomExpressions: Int
 
+    /// Maximum hair strand guide curves accepted from an embedded `ARKAVO_hair_strands` extension.
+    /// Default `4_096`.
+    public var maxHairStrandGuides: Int
+
+    /// Maximum total control points across all guides in an embedded `ARKAVO_hair_strands` extension.
+    /// Default `131_072`.
+    public var maxHairStrandControlPoints: Int
+
+    /// Maximum joint table entries (`jointNodeIndices`) in an embedded `ARKAVO_hair_strands` extension.
+    /// Default `1_024`.
+    public var maxHairStrandJoints: Int
+
     /// Balanced defaults suitable for standard VRM 0.x and VRM 1.0 avatars.
     public static let `default` = VRMLoaderLimits()
 
@@ -56,7 +68,10 @@ public struct VRMLoaderLimits: Sendable, Equatable {
         maxAnimationSamplers: 32_768,
         maxKeyframesPerSampler: 1_000_000,
         maxSpringBones: 8_192,
-        maxCustomExpressions: 2_048
+        maxCustomExpressions: 2_048,
+        maxHairStrandGuides: 16_384,
+        maxHairStrandControlPoints: 524_288,
+        maxHairStrandJoints: 4_096
     )
 
     /// Tighter quotas for untrusted, user-uploaded, or network-sourced content.
@@ -66,7 +81,10 @@ public struct VRMLoaderLimits: Sendable, Equatable {
         maxAnimationSamplers: 512,
         maxKeyframesPerSampler: 20_000,
         maxSpringBones: 256,
-        maxCustomExpressions: 64
+        maxCustomExpressions: 64,
+        maxHairStrandGuides: 1_024,
+        maxHairStrandControlPoints: 32_768,
+        maxHairStrandJoints: 256
     )
 
     /// Creates a loader-limits configuration with the specified quotas.
@@ -76,7 +94,10 @@ public struct VRMLoaderLimits: Sendable, Equatable {
         maxAnimationSamplers: Int = 4_096,
         maxKeyframesPerSampler: Int = 100_000,
         maxSpringBones: Int = 1_024,
-        maxCustomExpressions: Int = 256
+        maxCustomExpressions: Int = 256,
+        maxHairStrandGuides: Int = 4_096,
+        maxHairStrandControlPoints: Int = 131_072,
+        maxHairStrandJoints: Int = 1_024
     ) {
         self.maxAccessorElements = maxAccessorElements
         self.maxTotalBufferBytes = maxTotalBufferBytes
@@ -84,6 +105,9 @@ public struct VRMLoaderLimits: Sendable, Equatable {
         self.maxKeyframesPerSampler = maxKeyframesPerSampler
         self.maxSpringBones = maxSpringBones
         self.maxCustomExpressions = maxCustomExpressions
+        self.maxHairStrandGuides = maxHairStrandGuides
+        self.maxHairStrandControlPoints = maxHairStrandControlPoints
+        self.maxHairStrandJoints = maxHairStrandJoints
     }
 }
 

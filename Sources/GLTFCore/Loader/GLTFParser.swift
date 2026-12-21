@@ -482,26 +482,33 @@ public struct AnyCodable: Codable, @unchecked Sendable {
     public func encode(to encoder: Encoder) throws {
         var container = encoder.singleValueContainer()
 
-        switch value {
-        case is NSNull:
+        if value is NSNull {
             try container.encodeNil()
-        case let boolValue as Bool:
+        } else if type(of: value) == Bool.self, let boolValue = value as? Bool {
             try container.encode(boolValue)
-        case let intValue as Int:
+        } else if type(of: value) == Int.self, let intValue = value as? Int {
             try container.encode(intValue)
-        case let doubleValue as Double:
+        } else if type(of: value) == Double.self, let doubleValue = value as? Double {
             try container.encode(doubleValue)
-        case let floatValue as Float:
+        } else if type(of: value) == Float.self, let floatValue = value as? Float {
             try container.encode(floatValue)
-        case let stringValue as String:
+        } else if let number = value as? NSNumber {
+            if CFGetTypeID(number) == CFBooleanGetTypeID() {
+                try container.encode(number.boolValue)
+            } else if CFNumberIsFloatType(number) {
+                try container.encode(number.doubleValue)
+            } else {
+                try container.encode(number.int64Value)
+            }
+        } else if let stringValue = value as? String {
             try container.encode(stringValue)
-        case let dictValue as [String: Any]:
+        } else if let dictValue = value as? [String: Any] {
             let encodableDict = dictValue.mapValues { AnyCodable($0) }
             try container.encode(encodableDict)
-        case let arrayValue as [Any]:
+        } else if let arrayValue = value as? [Any] {
             let encodableArray = arrayValue.map { AnyCodable($0) }
             try container.encode(encodableArray)
-        default:
+        } else {
             // For unknown types, encode as nil
             try container.encodeNil()
         }

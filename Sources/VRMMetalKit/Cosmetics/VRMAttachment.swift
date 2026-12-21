@@ -254,7 +254,9 @@ extension VRMModel {
         _ asset: VRMCosmeticAsset,
         toNode anchorNode: VRMNode,
         anchorBone: VRMHumanoidBone?,
-        options: VRMAttachmentOptions
+        options: VRMAttachmentOptions,
+        beforeLimitCheckLocked: ((VRMAttachmentHandle) -> Void)? = nil,
+        onCommitLocked: ((VRMAttachmentInstance) -> Void)? = nil
     ) throws -> VRMAttachmentHandle {
         if asset.isSkinned && !options.rigidifySkinnedMeshes {
             throw VRMError.unsupportedSkinnedAttachment(
@@ -304,7 +306,13 @@ extension VRMModel {
 
         // Brief locked splice into side-scene list.
         try withLock {
-            try validateCumulativeLimitsLocked(adding: asset, limits: options.limits)
+            beforeLimitCheckLocked?(handle)
+            do {
+                try validateCumulativeLimitsLocked(adding: asset, limits: options.limits)
+            } catch {
+                _ = hiddenHostHairRecords.removeValue(forKey: handle)
+                throw error
+            }
 
             let parentHandle = attachments.first { existing in
                 existing.pivotNode === anchorNode || existing.nodes.contains { $0 === anchorNode }
@@ -341,6 +349,8 @@ extension VRMModel {
                     weightThreshold: options.bodyMaskWeightThreshold
                 )
             }
+
+            onCommitLocked?(instance)
 
             bumpTopologyRevisionLocked()
             if cloned.springBone != nil {
@@ -527,6 +537,11 @@ extension VRMModel {
                         restoredHairPhysics = true
                     }
                 }
+                if embeddedHairStrandSuppressors.remove(inst.handle) != nil {
+                    if syncEmbeddedHairStrandSuppressionLocked() {
+                        restoredHairVisibility = true
+                    }
+                }
                 inst.pivotNode.setParentOffline(nil)
                 for secRoot in inst.secondaryRoots {
                     secRoot.setParentOffline(nil)
@@ -569,6 +584,11 @@ extension VRMModel {
                     }
                     if !hairRecord.mutedSpringChainIndices.isEmpty {
                         restoredHairPhysics = true
+                    }
+                }
+                if embeddedHairStrandSuppressors.remove(inst.handle) != nil {
+                    if syncEmbeddedHairStrandSuppressionLocked() {
+                        restoredHairVisibility = true
                     }
                 }
                 inst.pivotNode.setParentOffline(nil)
@@ -664,84 +684,97 @@ extension VRMModel {
             opts.firstPersonFlag = .thirdPersonOnly
         }
 
-        // Pre-mute host hair chains before attaching only when matching host hair primitives
-        // will actually be hidden, so cumulative springBone limits count cosmetic hair in place
-        // of replaced base hair without freezing visible hair if the matcher finds nothing.
-        let candidateMutedChains: Set<Int> = (options.muteHostHairSpringBones && options.hideHostHair)
-            ? withLock {
-                let hasMatchingVisibleHair = meshes.contains { mesh in
-                    mesh.primitives.contains { prim in
-                        !prim.isHidden && (prim.materialIndex.flatMap { materials[safe: $0] }.map { matcher($0.name) } ?? false)
-                    }
+        var pendingHiddenPrims: [(meshIndex: Int, primitiveIndex: Int)] = []
+        var pendingMutedChains: Set<Int> = []
+
+        // Pre-compute matching host hair claims and provisionally mute matching chains inside
+        // the splice lock before cumulative SpringBone limits are checked, so replacement hair
+        // counts in place of base hair without any lock-gap race against concurrent detachAll().
+        let beforeLimitCheck: (VRMAttachmentHandle) -> Void = { handle in
+            pendingHiddenPrims.removeAll(keepingCapacity: true)
+            pendingMutedChains.removeAll(keepingCapacity: true)
+            guard options.hideHostHair else { return }
+            let alreadyOwned = self.hostHairOwnedPrimitiveKeysLocked()
+            for (meshIndex, mesh) in self.meshes.enumerated() {
+                for (primIndex, prim) in mesh.primitives.enumerated() {
+                    let key = "\(meshIndex):\(primIndex)"
+                    guard (!prim.isHidden || alreadyOwned.contains(key)),
+                          let matIdx = prim.materialIndex,
+                          let mat = self.materials[safe: matIdx],
+                          matcher(mat.name) else { continue }
+                    pendingHiddenPrims.append((meshIndex, primIndex))
                 }
-                return hasMatchingVisibleHair ? hostHairSpringChainIndicesLocked(materialMatcher: matcher) : []
             }
-            : []
-        let provisionalKey = VRMAttachmentHandle()
-        if !candidateMutedChains.isEmpty {
-            withLock {
-                hiddenHostHairRecords[provisionalKey] = HiddenHostHairRecord(
-                    hiddenPrimitives: [],
-                    mutedSpringChainIndices: candidateMutedChains
-                )
+            if options.muteHostHairSpringBones && !pendingHiddenPrims.isEmpty {
+                pendingMutedChains = self.hostHairSpringChainIndicesLocked(materialMatcher: matcher)
+                if !pendingMutedChains.isEmpty {
+                    self.hiddenHostHairRecords[handle] = HiddenHostHairRecord(
+                        hiddenPrimitives: [],
+                        mutedSpringChainIndices: pendingMutedChains
+                    )
+                }
             }
         }
 
-        let handle: VRMAttachmentHandle
-        do {
-            if asset.isSkinned {
-                handle = try attachSkinned(asset, options: opts)
-            } else {
-                handle = try attach(asset, to: .head, options: opts)
-            }
-        } catch {
-            withLock {
-                _ = hiddenHostHairRecords.removeValue(forKey: provisionalKey)
-            }
-            throw error
-        }
-
-        var changedVisibility = false
-        var changedPhysics = false
-        withLock {
-            _ = hiddenHostHairRecords.removeValue(forKey: provisionalKey)
-            var hiddenPrims: [(meshIndex: Int, primitiveIndex: Int)] = []
+        let onCommit: (VRMAttachmentInstance) -> Void = { instance in
+            var changedVisibility = false
+            var changedPhysics = false
             if options.hideHostHair {
-                for (meshIndex, mesh) in meshes.enumerated() {
-                    for (primIndex, prim) in mesh.primitives.enumerated() {
-                        guard !prim.isHidden,
-                              let matIdx = prim.materialIndex,
-                              let mat = materials[safe: matIdx],
-                              matcher(mat.name) else { continue }
+                for entry in pendingHiddenPrims {
+                    let prim = self.meshes[entry.meshIndex].primitives[entry.primitiveIndex]
+                    if !prim.isHidden {
                         prim.isHidden = true
-                        hiddenPrims.append((meshIndex, primIndex))
                         changedVisibility = true
                     }
                 }
-            }
-            let committedMutedChains: Set<Int> = hiddenPrims.isEmpty ? [] : candidateMutedChains
-            if !hiddenPrims.isEmpty {
-                hiddenHostHairRecords[handle] = HiddenHostHairRecord(
-                    hiddenPrimitives: hiddenPrims,
-                    mutedSpringChainIndices: committedMutedChains
-                )
-                if !committedMutedChains.isEmpty {
-                    changedPhysics = true
+                self.embeddedHairStrandSuppressors.insert(instance.handle)
+                if self.syncEmbeddedHairStrandSuppressionLocked() {
+                    changedVisibility = true
+                }
+                if !pendingHiddenPrims.isEmpty {
+                    self.hiddenHostHairRecords[instance.handle] = HiddenHostHairRecord(
+                        hiddenPrimitives: pendingHiddenPrims,
+                        mutedSpringChainIndices: pendingMutedChains
+                    )
+                    if !pendingMutedChains.isEmpty {
+                        changedPhysics = true
+                    }
+                } else {
+                    _ = self.hiddenHostHairRecords.removeValue(forKey: instance.handle)
                 }
             }
-            if let style = options.style,
-               let instance = attachments.first(where: { $0.handle == handle }) {
+            if let style = options.style {
                 instance.hairStyle = style
-                bumpMaterialRevisionLocked()
+                self.bumpMaterialRevisionLocked()
             }
-            if changedVisibility { bumpVisibilityRevisionLocked() }
-            if changedPhysics { bumpPhysicsRevisionLocked() }
+            if changedVisibility { self.bumpVisibilityRevisionLocked() }
+            if changedPhysics { self.bumpPhysicsRevisionLocked() }
         }
 
-        if changedVisibility {
-            finalizeModelLocalBounds()
+        if asset.isSkinned {
+            return try attachSkinnedInternal(
+                asset,
+                options: opts,
+                beforeLimitCheckLocked: beforeLimitCheck,
+                onCommitLocked: onCommit
+            )
+        } else {
+            let anchorNode: VRMNode = try withLock {
+                guard let nodeIndex = humanoid?.getBoneNode(.head),
+                      nodeIndex >= 0, nodeIndex < nodes.count else {
+                    throw VRMError.anchorBoneNotFound(bone: .head)
+                }
+                return nodes[nodeIndex]
+            }
+            return try attachRigid(
+                asset,
+                toNode: anchorNode,
+                anchorBone: .head,
+                options: opts,
+                beforeLimitCheckLocked: beforeLimitCheck,
+                onCommitLocked: onCommit
+            )
         }
-        return handle
     }
 
     /// Updates the live dye/gradient/sheen style on an equipped hair cosmetic without rebuilding geometry.
@@ -850,14 +883,19 @@ extension VRMModel {
         }
     }
 
-    internal func restoreHostHairRecordLocked(_ record: HiddenHostHairRecord) -> Bool {
-        // Only unhide primitives that are no longer hidden by another active hair cosmetic.
-        var stillHiddenByOther = Set<String>()
-        for other in hiddenHostHairRecords.values {
-            for entry in other.hiddenPrimitives {
-                stillHiddenByOther.insert("\(entry.meshIndex):\(entry.primitiveIndex)")
+    internal func hostHairOwnedPrimitiveKeysLocked() -> Set<String> {
+        var keys = Set<String>()
+        for record in hiddenHostHairRecords.values {
+            for entry in record.hiddenPrimitives {
+                keys.insert("\(entry.meshIndex):\(entry.primitiveIndex)")
             }
         }
+        return keys
+    }
+
+    internal func restoreHostHairRecordLocked(_ record: HiddenHostHairRecord) -> Bool {
+        // Only unhide primitives that are no longer hidden by another active hair cosmetic.
+        let stillHiddenByOther = hostHairOwnedPrimitiveKeysLocked()
         var changed = false
         for entry in record.hiddenPrimitives {
             let key = "\(entry.meshIndex):\(entry.primitiveIndex)"

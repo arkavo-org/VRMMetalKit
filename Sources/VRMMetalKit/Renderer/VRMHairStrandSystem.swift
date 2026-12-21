@@ -90,19 +90,26 @@ internal final class VRMHairStrandSystem {
     private let colorPixelFormat: MTLPixelFormat
     private let sampleCount: Int
     private let useAlphaToCoverage: Bool
+    private let allowMeshShaders: Bool
 
     private var skinComputePipeline: MTLComputePipelineState?
     private var strandMeshPipeline: MTLRenderPipelineState?
     private var strandShadowMeshPipeline: MTLRenderPipelineState?
     private var depthStencilState: MTLDepthStencilState?
+    private var reverseZDepthStencilState: MTLDepthStencilState?
     private var shadowDepthStencilState: MTLDepthStencilState?
 
     private var uploadedByHandle: [VRMHairStrandHandle: UploadedStrandBuffers] = [:]
     private var frameUniformsByHandle: [VRMHairStrandHandle: HairStrandFrameUniformsGPU] = [:]
+    private var skinnedHandlesThisFrame: Set<VRMHairStrandHandle> = []
 
     /// True when the active GPU supports Metal 3/4 object + mesh shader pipelines.
     var isMeshShaderSupported: Bool {
         strandMeshPipeline != nil && skinComputePipeline != nil
+    }
+
+    var uploadedInstanceCount: Int {
+        uploadedByHandle.count
     }
 
     init(
@@ -110,12 +117,14 @@ internal final class VRMHairStrandSystem {
         library: MTLLibrary?,
         colorPixelFormat: MTLPixelFormat,
         sampleCount: Int,
-        useAlphaToCoverage: Bool
+        useAlphaToCoverage: Bool,
+        allowMeshShaders: Bool = true
     ) {
         self.device = device
         self.colorPixelFormat = colorPixelFormat
         self.sampleCount = sampleCount
         self.useAlphaToCoverage = useAlphaToCoverage
+        self.allowMeshShaders = allowMeshShaders
         buildDepthStates()
         if let library {
             buildPipelines(library: library)
@@ -127,6 +136,11 @@ internal final class VRMHairStrandSystem {
         mainDesc.depthCompareFunction = .lessEqual
         mainDesc.isDepthWriteEnabled = true
         depthStencilState = device.makeDepthStencilState(descriptor: mainDesc)
+
+        let reverseZDesc = MTLDepthStencilDescriptor()
+        reverseZDesc.depthCompareFunction = .greaterEqual
+        reverseZDesc.isDepthWriteEnabled = true
+        reverseZDepthStencilState = device.makeDepthStencilState(descriptor: reverseZDesc)
 
         let shadowDesc = MTLDepthStencilDescriptor()
         shadowDesc.depthCompareFunction = .lessEqual
@@ -166,7 +180,7 @@ internal final class VRMHairStrandSystem {
             skinComputePipeline = try? device.makeComputePipelineState(function: skinFn)
         }
 
-        guard Self.supportsMeshShaderStrands(device: device) else {
+        guard allowMeshShaders, Self.supportsMeshShaderStrands(device: device) else {
             return
         }
 
@@ -303,6 +317,13 @@ internal final class VRMHairStrandSystem {
     func pruneDetached(activeHandles: Set<VRMHairStrandHandle>) {
         uploadedByHandle = uploadedByHandle.filter { activeHandles.contains($0.key) }
         frameUniformsByHandle = frameUniformsByHandle.filter { activeHandles.contains($0.key) }
+        skinnedHandlesThisFrame.formIntersection(activeHandles)
+    }
+
+    func clearAll() {
+        uploadedByHandle.removeAll()
+        frameUniformsByHandle.removeAll()
+        skinnedHandlesThisFrame.removeAll()
     }
 
     /// Skins every visible strand hairstyle's guide curves on the GPU using live skeleton + SpringBone matrices.
@@ -320,14 +341,16 @@ internal final class VRMHairStrandSystem {
         commandBuffer: MTLCommandBuffer,
         sharedEncoder: inout MTLComputeCommandEncoder?
     ) {
+        skinnedHandlesThisFrame.removeAll(keepingCapacity: true)
         guard isMeshShaderSupported, profile.enableMeshShaderStrands, profile.strandDensityScale > 0 else {
+            clearAll()
             return
         }
         let instances = model.hairStrandInstances
         let activeHandles = Set(instances.map(\.handle))
         pruneDetached(activeHandles: activeHandles)
 
-        let visible = instances.filter { !$0.isHidden }
+        let visible = instances.filter { !$0.isEffectivelyHidden && $0.anchorNode?.isEffectivelyHidden != true }
         guard !visible.isEmpty, let skinPipeline = skinComputePipeline else { return }
 
         if sharedEncoder == nil {
@@ -445,6 +468,7 @@ internal final class VRMHairStrandSystem {
             let tg = MTLSize(width: min(64, buffers.guideCount), height: 1, depth: 1)
             let groups = MTLSize(width: (buffers.guideCount + tg.width - 1) / tg.width, height: 1, depth: 1)
             encoder.dispatchThreadgroups(groups, threadsPerThreadgroup: tg)
+            skinnedHandlesThisFrame.insert(instance.handle)
         }
     }
 
@@ -454,14 +478,20 @@ internal final class VRMHairStrandSystem {
     func encodeShadowsLocked(
         encoder: MTLRenderCommandEncoder,
         model: VRMModel,
+        profile: VRMHairQualityProfile,
         shadowViewProjection: float4x4,
         frameSlot: Int
     ) -> Bool {
-        guard let shadowPipeline = strandShadowMeshPipeline,
+        guard isMeshShaderSupported,
+              profile.enableMeshShaderStrands,
+              profile.strandDensityScale > 0,
+              let shadowPipeline = strandShadowMeshPipeline,
               let shadowDepth = shadowDepthStencilState else { return false }
         let instances = model.hairStrandInstances
         var drewAny = false
-        for instance in instances where !instance.isHidden {
+        for instance in instances where !instance.isEffectivelyHidden
+            && instance.anchorNode?.isEffectivelyHidden != true
+            && skinnedHandlesThisFrame.contains(instance.handle) {
             guard let buffers = uploadedByHandle[instance.handle],
                   var frameU = frameUniformsByHandle[instance.handle] else { continue }
             let skinnedPointBuffer = buffers.skinnedPointBuffers[buffers.slotIndex(for: frameSlot)]
@@ -490,29 +520,36 @@ internal final class VRMHairStrandSystem {
     }
 
     /// Renders visible GPU strand hairstyles into the main render pass using Metal 4 mesh shaders.
-    /// Caller holds `model`'s lock.
+    /// Caller holds `model`'s lock. Returns the number of strand instances encoded.
+    @discardableResult
     func encodeMainPassLocked(
         encoder: MTLRenderCommandEncoder,
         model: VRMModel,
         profile: VRMHairQualityProfile,
+        cameraMode: VRMRenderer.VRMCameraMode,
+        useReverseZ: Bool,
         viewMatrix: float4x4,
         projectionMatrix: float4x4,
         shadowTexture: MTLTexture?,
         shadowViewProjection: float4x4,
         shadowTexelSize: Float,
         frameSlot: Int
-    ) {
+    ) -> Int {
         guard isMeshShaderSupported,
               profile.enableMeshShaderStrands,
               profile.strandDensityScale > 0,
               let pipeline = strandMeshPipeline,
-              let depthState = depthStencilState,
-              let shadowTexture else { return }
+              let depthState = useReverseZ ? reverseZDepthStencilState : depthStencilState,
+              let shadowTexture else { return 0 }
 
         let cameraPos = Uniforms.extractCameraWorldPosition(from: viewMatrix)
         let vp = simd_mul(projectionMatrix, viewMatrix)
         let instances = model.hairStrandInstances
-        for instance in instances where !instance.isHidden {
+        var encodedCount = 0
+        for instance in instances where !instance.isEffectivelyHidden
+            && instance.anchorNode?.isEffectivelyHidden != true
+            && skinnedHandlesThisFrame.contains(instance.handle)
+            && shouldRenderPrimitive(annotation: instance.firstPersonFlag, cameraMode: cameraMode) {
             guard let buffers = uploadedByHandle[instance.handle],
                   var frameU = frameUniformsByHandle[instance.handle] else { continue }
             let skinnedPointBuffer = buffers.skinnedPointBuffers[buffers.slotIndex(for: frameSlot)]
@@ -525,6 +562,7 @@ internal final class VRMHairStrandSystem {
 
             encoder.setRenderPipelineState(pipeline)
             encoder.setDepthStencilState(depthState)
+            encoder.setDepthBias(0, slopeScale: 0, clamp: 0)
             encoder.setCullMode(.none)
 
             encoder.setObjectBuffer(buffers.guideBuffer, offset: 0, index: 0)
@@ -543,6 +581,8 @@ internal final class VRMHairStrandSystem {
                 threadsPerObjectThreadgroup: MTLSize(width: 1, height: 1, depth: 1),
                 threadsPerMeshThreadgroup: MTLSize(width: 64, height: 1, depth: 1)
             )
+            encodedCount += 1
         }
+        return encodedCount
     }
 }

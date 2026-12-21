@@ -29,6 +29,7 @@ Use VRMMetalKit when you need a self-contained, Metal-native avatar runtime on m
 - ``VRMLoadingOptions``
 - ``VRMLoadingOptimization``
 - ``VRMLoaderLimits``
+- ``VRMLoadDiagnostic``
 - ``VRMLoadingProgress``
 - ``VRMLoadingPhase``
 - ``GLTFParser``
@@ -156,6 +157,20 @@ Use VRMMetalKit when you need a self-contained, Metal-native avatar runtime on m
 - ``VRMFaceLandmarks``
 - ``VRMFaceLandmarkRegion``
 - ``VRMUVRect``
+- ``VRMHairQuality``
+- ``VRMHairQualityProfile``
+- ``VRMHairShadingTier``
+- ``VRMHairStyle``
+- ``VRMHairFitMetadata``
+- ``VRMHairCosmeticOptions``
+- ``VRMHairStrandAsset``
+- ``VRMHairStrandGuide``
+- ``VRMHairStrandControlPoint``
+- ``VRMHairStrandSpace``
+- ``VRMHairStrandHandle``
+- ``VRMHairStrandInstance``
+- ``VRMHairStrandOptions``
+- ``VRMHairStrandGenerator``
 - ``VRMCosmeticError``
 
 ### Editors

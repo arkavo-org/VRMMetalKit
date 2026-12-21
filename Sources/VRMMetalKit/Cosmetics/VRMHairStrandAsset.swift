@@ -15,6 +15,7 @@
 //
 
 import Foundation
+import GLTFCore
 import simd
 
 /// One control vertex along a GPU hair guide curve.
@@ -38,6 +39,19 @@ public struct VRMHairStrandControlPoint: Codable, Equatable, Hashable, Sendable 
         self.radius = radius
         self.joints = joints
         self.weights = weights
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case position, radius, joints, weights
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let position = try c.decode(SIMD3<Float>.self, forKey: .position)
+        let radius = try c.decodeIfPresent(Float.self, forKey: .radius) ?? 0.0022
+        let joints = try c.decodeIfPresent(SIMD4<UInt32>.self, forKey: .joints) ?? .zero
+        let weights = try c.decodeIfPresent(SIMD4<Float>.self, forKey: .weights) ?? SIMD4<Float>(1, 0, 0, 0)
+        self.init(position: position, radius: radius, joints: joints, weights: weights)
     }
 }
 
@@ -82,6 +96,35 @@ public struct VRMHairStrandGuide: Codable, Equatable, Hashable, Sendable {
         self.widthMultiplier = widthMultiplier
         self.seed = seed
     }
+
+    enum CodingKeys: String, CodingKey {
+        case controlPoints, strandsInClump, clumpRadiusM, curlAmplitudeM
+        case curlFrequency, frizzAmplitudeM, colorTint, widthMultiplier, seed
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let controlPoints = try c.decode([VRMHairStrandControlPoint].self, forKey: .controlPoints)
+        let strandsInClump = try c.decodeIfPresent(Int.self, forKey: .strandsInClump) ?? 20
+        let clumpRadiusM = try c.decodeIfPresent(Float.self, forKey: .clumpRadiusM) ?? 0.016
+        let curlAmplitudeM = try c.decodeIfPresent(Float.self, forKey: .curlAmplitudeM) ?? 0.004
+        let curlFrequency = try c.decodeIfPresent(Float.self, forKey: .curlFrequency) ?? 1.5
+        let frizzAmplitudeM = try c.decodeIfPresent(Float.self, forKey: .frizzAmplitudeM) ?? 0.003
+        let colorTint = try c.decodeIfPresent(SIMD3<Float>.self, forKey: .colorTint) ?? SIMD3<Float>(1, 1, 1)
+        let widthMultiplier = try c.decodeIfPresent(Float.self, forKey: .widthMultiplier) ?? 1.0
+        let seed = try c.decodeIfPresent(UInt32.self, forKey: .seed) ?? 1
+        self.init(
+            controlPoints: controlPoints,
+            strandsInClump: strandsInClump,
+            clumpRadiusM: clumpRadiusM,
+            curlAmplitudeM: curlAmplitudeM,
+            curlFrequency: curlFrequency,
+            frizzAmplitudeM: frizzAmplitudeM,
+            colorTint: colorTint,
+            widthMultiplier: widthMultiplier,
+            seed: seed
+        )
+    }
 }
 
 /// Coordinate space of a ``VRMHairStrandAsset``'s guide control points.
@@ -97,6 +140,12 @@ public enum VRMHairStrandSpace: String, Codable, Equatable, Hashable, Sendable {
 public struct VRMHairStrandAsset: Codable, Equatable, Hashable, Sendable {
     public static let extensionName = "ARKAVO_hair_strands"
     public static let currentSchemaVersion = "0.1"
+
+    public static let defaultOmbreStyle = VRMHairStyle.ombre(
+        root: SIMD3<Float>(0.08, 0.05, 0.04),
+        mid: SIMD3<Float>(0.22, 0.13, 0.09),
+        tip: SIMD3<Float>(0.36, 0.22, 0.14)
+    )
 
     public var schemaVersion: String
     public var name: String
@@ -115,11 +164,7 @@ public struct VRMHairStrandAsset: Codable, Equatable, Hashable, Sendable {
         guides: [VRMHairStrandGuide],
         jointNodeIndices: [Int] = [],
         headFit: VRMHairFitMetadata? = VRMHairFitMetadata(),
-        defaultStyle: VRMHairStyle = VRMHairStyle.ombre(
-            root: SIMD3<Float>(0.08, 0.05, 0.04),
-            mid: SIMD3<Float>(0.22, 0.13, 0.09),
-            tip: SIMD3<Float>(0.36, 0.22, 0.14)
-        ),
+        defaultStyle: VRMHairStyle = VRMHairStrandAsset.defaultOmbreStyle,
         schemaVersion: String = VRMHairStrandAsset.currentSchemaVersion
     ) {
         self.schemaVersion = schemaVersion
@@ -131,12 +176,595 @@ public struct VRMHairStrandAsset: Codable, Equatable, Hashable, Sendable {
         self.defaultStyle = defaultStyle
     }
 
+    enum CodingKeys: String, CodingKey {
+        case schemaVersion, name, space, guides, jointNodeIndices, headFit, defaultStyle
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let schemaVersion = try c.decode(String.self, forKey: .schemaVersion)
+        let name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
+        let space = try c.decode(VRMHairStrandSpace.self, forKey: .space)
+        let guides = try c.decode([VRMHairStrandGuide].self, forKey: .guides)
+        let jointNodeIndices = try c.decodeIfPresent([Int].self, forKey: .jointNodeIndices) ?? []
+        let headFit = try c.decodeIfPresent(VRMHairFitMetadata.self, forKey: .headFit)
+        let defaultStyle = try c.decodeIfPresent(VRMHairStyle.self, forKey: .defaultStyle) ?? Self.defaultOmbreStyle
+        self.init(
+            name: name,
+            space: space,
+            guides: guides,
+            jointNodeIndices: jointNodeIndices,
+            headFit: headFit,
+            defaultStyle: defaultStyle,
+            schemaVersion: schemaVersion
+        )
+    }
+
     public var totalControlPoints: Int {
         guides.reduce(0) { $0 + $1.controlPoints.count }
     }
 
     public var maxStrandCount: Int {
         guides.reduce(0) { $0 + $1.strandsInClump }
+    }
+
+    internal enum ParseResult {
+        case absent
+        case valid(VRMHairStrandAsset)
+        case invalid(String)
+    }
+
+    /// Parses and validates an optional `extensions.ARKAVO_hair_strands` payload from a glTF root document.
+    /// Defaults `nodeCount` to `document.nodes?.count` when omitted. Returns `nil` when the extension is
+    /// absent or fails validation.
+    public static func parse(
+        from document: GLTFDocument,
+        nodeCount: Int? = nil,
+        limits: VRMLoaderLimits = .default
+    ) -> VRMHairStrandAsset? {
+        let effectiveNodeCount = nodeCount ?? document.nodes?.count
+        switch parseExtension(from: document, nodeCount: effectiveNodeCount, hostBufferBytes: 0, limits: limits) {
+        case .valid(let asset):
+            return asset
+        case .absent:
+            return nil
+        case .invalid(let reason):
+            vrmLog("[VRMHairStrandAsset] WARNING: Ignoring invalid \(extensionName) extension: \(reason)", level: .warning)
+            return nil
+        }
+    }
+
+    internal static func parseExtension(
+        from document: GLTFDocument,
+        nodeCount: Int?,
+        hostBufferBytes: Int = 0,
+        limits: VRMLoaderLimits
+    ) -> ParseResult {
+        guard let rawExtension = document.extensions?[extensionName] else {
+            return .absent
+        }
+        guard let dict = rawExtension as? [String: Any] else {
+            return .invalid("extension payload must be a JSON object")
+        }
+
+        guard let schemaVersion = dict["schemaVersion"] as? String else {
+            return .invalid("missing or non-string 'schemaVersion'")
+        }
+        guard schemaVersion == currentSchemaVersion else {
+            return .invalid("unsupported schemaVersion '\(schemaVersion)' (supported: '\(currentSchemaVersion)')")
+        }
+
+        let name: String
+        if let rawName = dict["name"] {
+            guard let s = rawName as? String else {
+                return .invalid("'name' must be a string")
+            }
+            name = s
+        } else {
+            name = ""
+        }
+
+        guard let spaceRaw = dict["space"] as? String,
+              let space = VRMHairStrandSpace(rawValue: spaceRaw) else {
+            return .invalid("missing or unsupported 'space' (expected 'headLocal' or 'modelBindSpace')")
+        }
+
+        var jointNodeIndices: [Int] = []
+        if let rawJoints = dict["jointNodeIndices"] {
+            guard let arr = rawJoints as? [Any] else {
+                return .invalid("'jointNodeIndices' must be an array of integers")
+            }
+            let maxJointEntries = max(0, limits.maxHairStrandJoints)
+            guard arr.count <= maxJointEntries else {
+                return .invalid("'jointNodeIndices' count \(arr.count) exceeds limit \(maxJointEntries)")
+            }
+            jointNodeIndices.reserveCapacity(arr.count)
+            for (idx, elem) in arr.enumerated() {
+                guard let nodeIdx = parseStrictInt(elem), nodeIdx >= 0 else {
+                    return .invalid("'jointNodeIndices[\(idx)]' must be a non-negative integer")
+                }
+                if let nodeCount, nodeIdx >= nodeCount {
+                    return .invalid("'jointNodeIndices[\(idx)]' (\(nodeIdx)) is out of range for \(nodeCount) model nodes")
+                }
+                jointNodeIndices.append(nodeIdx)
+            }
+        }
+
+        switch space {
+        case .modelBindSpace:
+            guard !jointNodeIndices.isEmpty else {
+                return .invalid("'modelBindSpace' requires at least one entry in 'jointNodeIndices'")
+            }
+        case .headLocal:
+            guard jointNodeIndices.isEmpty else {
+                return .invalid("'headLocal' must not specify non-empty 'jointNodeIndices'")
+            }
+        }
+
+        var headFit: VRMHairFitMetadata? = nil
+        if let rawFit = dict["headFit"], !(rawFit is NSNull) {
+            guard let fitDict = rawFit as? [String: Any] else {
+                return .invalid("'headFit' must be an object")
+            }
+            guard let radius = parseStrictFiniteFloat(fitDict["headRadiusM"]) else {
+                return .invalid("'headFit.headRadiusM' must be a finite number")
+            }
+            let centerOffset: SIMD3<Float>
+            if let rawOffset = fitDict["headCenterOffset"] {
+                guard let vec = parseFiniteSIMD3(rawOffset) else {
+                    return .invalid("'headFit.headCenterOffset' must be an array of 3 finite numbers")
+                }
+                centerOffset = vec
+            } else {
+                centerOffset = SIMD3<Float>(0, 0.085, 0)
+            }
+            let parsedFit = VRMHairFitMetadata(headRadiusM: radius, headCenterOffset: centerOffset)
+            guard parsedFit.isValid else {
+                return .invalid("'headFit' values out of valid range (headRadiusM must be in (0.02, 0.5))")
+            }
+            headFit = parsedFit
+        }
+
+        let defaultStyle: VRMHairStyle
+        if let rawStyle = dict["defaultStyle"] {
+            guard let styleDict = rawStyle as? [String: Any] else {
+                return .invalid("'defaultStyle' must be an object")
+            }
+            switch parseHairStyle(styleDict) {
+            case .success(let parsed):
+                defaultStyle = parsed
+            case .failure(let err):
+                return .invalid(err.message)
+            }
+        } else {
+            defaultStyle = defaultOmbreStyle
+        }
+
+        guard let rawGuides = dict["guides"] as? [Any] else {
+            return .invalid("missing or non-array 'guides'")
+        }
+        guard !rawGuides.isEmpty else {
+            return .invalid("'guides' must contain at least one guide curve")
+        }
+        guard rawGuides.count <= limits.maxHairStrandGuides else {
+            return .invalid("guide count \(rawGuides.count) exceeds limit \(limits.maxHairStrandGuides)")
+        }
+
+        var guides: [VRMHairStrandGuide] = []
+        guides.reserveCapacity(rawGuides.count)
+        var totalControlPoints = 0
+        let hasJointTable = !jointNodeIndices.isEmpty
+
+        for (guideIdx, rawGuide) in rawGuides.enumerated() {
+            guard let guideDict = rawGuide as? [String: Any] else {
+                return .invalid("guides[\(guideIdx)] must be an object")
+            }
+            guard let rawPoints = guideDict["controlPoints"] as? [Any] else {
+                return .invalid("guides[\(guideIdx)].controlPoints must be an array")
+            }
+            guard rawPoints.count >= 2 else {
+                return .invalid("guides[\(guideIdx)].controlPoints must contain at least 2 points (got \(rawPoints.count))")
+            }
+            let (nextTotal, overflow) = totalControlPoints.addingReportingOverflow(rawPoints.count)
+            if overflow || nextTotal > limits.maxHairStrandControlPoints {
+                return .invalid("total control point count exceeds limit \(limits.maxHairStrandControlPoints)")
+            }
+            totalControlPoints = nextTotal
+
+            let strandsInClump: Int
+            if let rawStrands = guideDict["strandsInClump"] {
+                guard let count = parseStrictInt(rawStrands), (1...32).contains(count) else {
+                    return .invalid("guides[\(guideIdx)].strandsInClump must be an integer in 1...32")
+                }
+                strandsInClump = count
+            } else {
+                strandsInClump = 20
+            }
+
+            let clumpRadiusM: Float
+            if let rawVal = guideDict["clumpRadiusM"] {
+                guard let v = parseStrictFiniteFloat(rawVal), v >= 0 else {
+                    return .invalid("guides[\(guideIdx)].clumpRadiusM must be a finite number >= 0")
+                }
+                clumpRadiusM = v
+            } else {
+                clumpRadiusM = 0.016
+            }
+
+            let curlAmplitudeM: Float
+            if let rawVal = guideDict["curlAmplitudeM"] {
+                guard let v = parseStrictFiniteFloat(rawVal), v >= 0 else {
+                    return .invalid("guides[\(guideIdx)].curlAmplitudeM must be a finite number >= 0")
+                }
+                curlAmplitudeM = v
+            } else {
+                curlAmplitudeM = 0.004
+            }
+
+            let curlFrequency: Float
+            if let rawVal = guideDict["curlFrequency"] {
+                guard let v = parseStrictFiniteFloat(rawVal), v >= 0 else {
+                    return .invalid("guides[\(guideIdx)].curlFrequency must be a finite number >= 0")
+                }
+                curlFrequency = v
+            } else {
+                curlFrequency = 1.5
+            }
+
+            let frizzAmplitudeM: Float
+            if let rawVal = guideDict["frizzAmplitudeM"] {
+                guard let v = parseStrictFiniteFloat(rawVal), v >= 0 else {
+                    return .invalid("guides[\(guideIdx)].frizzAmplitudeM must be a finite number >= 0")
+                }
+                frizzAmplitudeM = v
+            } else {
+                frizzAmplitudeM = 0.003
+            }
+
+            let colorTint: SIMD3<Float>
+            if let rawVal = guideDict["colorTint"] {
+                guard let vec = parseFiniteSIMD3(rawVal),
+                      vec.x >= 0, vec.y >= 0, vec.z >= 0 else {
+                    return .invalid("guides[\(guideIdx)].colorTint must be 3 non-negative finite numbers")
+                }
+                colorTint = vec
+            } else {
+                colorTint = SIMD3<Float>(1, 1, 1)
+            }
+
+            let widthMultiplier: Float
+            if let rawVal = guideDict["widthMultiplier"] {
+                guard let v = parseStrictFiniteFloat(rawVal), v > 0 else {
+                    return .invalid("guides[\(guideIdx)].widthMultiplier must be a finite number > 0")
+                }
+                widthMultiplier = v
+            } else {
+                widthMultiplier = 1.0
+            }
+
+            let seed: UInt32
+            if let rawVal = guideDict["seed"] {
+                guard let s = parseStrictUInt32(rawVal) else {
+                    return .invalid("guides[\(guideIdx)].seed must be an unsigned 32-bit integer")
+                }
+                seed = s
+            } else {
+                seed = 1
+            }
+
+            var controlPoints: [VRMHairStrandControlPoint] = []
+            controlPoints.reserveCapacity(rawPoints.count)
+
+            for (ptIdx, rawPoint) in rawPoints.enumerated() {
+                guard let ptDict = rawPoint as? [String: Any] else {
+                    return .invalid("guides[\(guideIdx)].controlPoints[\(ptIdx)] must be an object")
+                }
+                guard let position = parseFiniteSIMD3(ptDict["position"]) else {
+                    return .invalid("guides[\(guideIdx)].controlPoints[\(ptIdx)].position must be 3 finite numbers")
+                }
+
+                let radius: Float
+                if let rawRadius = ptDict["radius"] {
+                    guard let r = parseStrictFiniteFloat(rawRadius), r > 0 else {
+                        return .invalid("guides[\(guideIdx)].controlPoints[\(ptIdx)].radius must be a finite number > 0")
+                    }
+                    radius = r
+                } else {
+                    radius = 0.0022
+                }
+
+                let joints: SIMD4<UInt32>
+                if let rawJoints = ptDict["joints"] {
+                    guard let j = parseStrictSIMD4UInt32(rawJoints) else {
+                        return .invalid("guides[\(guideIdx)].controlPoints[\(ptIdx)].joints must be 4 unsigned 32-bit integers")
+                    }
+                    joints = j
+                } else if space == .modelBindSpace {
+                    return .invalid("guides[\(guideIdx)].controlPoints[\(ptIdx)] is missing 'joints' for skinned modelBindSpace asset")
+                } else {
+                    joints = .zero
+                }
+
+                let weights: SIMD4<Float>
+                if let rawWeights = ptDict["weights"] {
+                    guard let w = parseFiniteSIMD4(rawWeights) else {
+                        return .invalid("guides[\(guideIdx)].controlPoints[\(ptIdx)].weights must be 4 finite numbers")
+                    }
+                    guard w.x >= 0, w.y >= 0, w.z >= 0, w.w >= 0 else {
+                        return .invalid("guides[\(guideIdx)].controlPoints[\(ptIdx)].weights must be non-negative")
+                    }
+                    let sum = w.x + w.y + w.z + w.w
+                    guard sum.isFinite, abs(sum - 1.0) <= 0.02 else {
+                        return .invalid("guides[\(guideIdx)].controlPoints[\(ptIdx)].weights must sum to 1.0 (got \(sum))")
+                    }
+                    weights = w
+                } else if space == .modelBindSpace {
+                    return .invalid("guides[\(guideIdx)].controlPoints[\(ptIdx)] is missing 'weights' for skinned modelBindSpace asset")
+                } else {
+                    weights = SIMD4<Float>(1, 0, 0, 0)
+                }
+
+                if hasJointTable {
+                    let maxSlot = jointNodeIndices.count
+                    for lane in 0..<4 {
+                        let slot = Int(joints[lane])
+                        if slot >= maxSlot {
+                            return .invalid("guides[\(guideIdx)].controlPoints[\(ptIdx)].joints[\(lane)] (\(slot)) is out of range for jointNodeIndices.count = \(maxSlot)")
+                        }
+                    }
+                } else {
+                    for lane in 0..<4 where joints[lane] != 0 {
+                        return .invalid("guides[\(guideIdx)].controlPoints[\(ptIdx)].joints[\(lane)] (\(joints[lane])) must be 0 when jointNodeIndices is empty")
+                    }
+                }
+
+                controlPoints.append(VRMHairStrandControlPoint(
+                    position: position,
+                    radius: radius,
+                    joints: joints,
+                    weights: weights
+                ))
+            }
+
+            guides.append(VRMHairStrandGuide(
+                controlPoints: controlPoints,
+                strandsInClump: strandsInClump,
+                clumpRadiusM: clumpRadiusM,
+                curlAmplitudeM: curlAmplitudeM,
+                curlFrequency: curlFrequency,
+                frizzAmplitudeM: frizzAmplitudeM,
+                colorTint: colorTint,
+                widthMultiplier: widthMultiplier,
+                seed: seed
+            ))
+        }
+
+        // Validate estimated cumulative GPU buffer footprint before allowing upload.
+        let ringCount = max(1, VRMConstants.Rendering.maxBufferedFrames)
+        let guideBytes = guides.count.multipliedReportingOverflow(by: MemoryLayout<HairGuideDescriptorGPU>.stride)
+        let srcPointBytes = totalControlPoints.multipliedReportingOverflow(by: MemoryLayout<HairGuideControlPointGPU>.stride)
+        let skinnedPerFrame = totalControlPoints.multipliedReportingOverflow(by: MemoryLayout<HairSkinnedGuidePointGPU>.stride)
+        let skinnedTotal = skinnedPerFrame.partialValue.multipliedReportingOverflow(by: ringCount)
+        let jointPerFrame = max(1, jointNodeIndices.count).multipliedReportingOverflow(by: MemoryLayout<float4x4>.stride)
+        let jointTotal = jointPerFrame.partialValue.multipliedReportingOverflow(by: ringCount)
+        if guideBytes.overflow || srcPointBytes.overflow || skinnedPerFrame.overflow || skinnedTotal.overflow || jointPerFrame.overflow || jointTotal.overflow {
+            return .invalid("estimated GPU buffer footprint overflows integer bounds")
+        }
+        let estimatedTotal: Int
+        do {
+            estimatedTotal = try VRMModel.checkedSumBufferBytes(
+                [max(0, hostBufferBytes), guideBytes.partialValue, srcPointBytes.partialValue, skinnedTotal.partialValue, jointTotal.partialValue],
+                limit: limits.maxTotalBufferBytes
+            )
+        } catch {
+            return .invalid("estimated GPU buffer footprint exceeds maxTotalBufferBytes (\(limits.maxTotalBufferBytes))")
+        }
+        if estimatedTotal > limits.maxTotalBufferBytes {
+            return .invalid("estimated GPU buffer footprint (\(estimatedTotal) bytes) exceeds maxTotalBufferBytes (\(limits.maxTotalBufferBytes))")
+        }
+
+        return .valid(VRMHairStrandAsset(
+            name: name,
+            space: space,
+            guides: guides,
+            jointNodeIndices: jointNodeIndices,
+            headFit: headFit,
+            defaultStyle: defaultStyle,
+            schemaVersion: schemaVersion
+        ))
+    }
+
+    private struct StyleParseError: Error {
+        let message: String
+    }
+
+    private static func parseHairStyle(_ dict: [String: Any]) -> Result<VRMHairStyle, StyleParseError> {
+        var style = defaultOmbreStyle
+        if let raw = dict["gradientEnabled"] {
+            guard let b = parseStrictBool(raw) else {
+                return .failure(StyleParseError(message: "'defaultStyle.gradientEnabled' must be a boolean"))
+            }
+            style.gradientEnabled = b
+        }
+        if let raw = dict["rootColor"] {
+            guard let v = parseFiniteSIMD3(raw), v.x >= 0, v.y >= 0, v.z >= 0 else {
+                return .failure(StyleParseError(message: "'defaultStyle.rootColor' must be 3 non-negative finite numbers"))
+            }
+            style.rootColor = v
+        }
+        if let raw = dict["midColor"] {
+            guard let v = parseFiniteSIMD3(raw), v.x >= 0, v.y >= 0, v.z >= 0 else {
+                return .failure(StyleParseError(message: "'defaultStyle.midColor' must be 3 non-negative finite numbers"))
+            }
+            style.midColor = v
+        }
+        if let raw = dict["tipColor"] {
+            guard let v = parseFiniteSIMD3(raw), v.x >= 0, v.y >= 0, v.z >= 0 else {
+                return .failure(StyleParseError(message: "'defaultStyle.tipColor' must be 3 non-negative finite numbers"))
+            }
+            style.tipColor = v
+        }
+        if let raw = dict["highlightTint"] {
+            guard let v = parseFiniteSIMD3(raw), v.x >= 0, v.y >= 0, v.z >= 0 else {
+                return .failure(StyleParseError(message: "'defaultStyle.highlightTint' must be 3 non-negative finite numbers"))
+            }
+            style.highlightTint = v
+        }
+        if let raw = dict["tintStrength"] {
+            guard let v = parseStrictFiniteFloat(raw), v >= 0, v <= 1 else {
+                return .failure(StyleParseError(message: "'defaultStyle.tintStrength' must be a finite number in 0...1"))
+            }
+            style.tintStrength = v
+        }
+        if let raw = dict["rootExtent"] {
+            guard let v = parseStrictFiniteFloat(raw), v >= 0, v <= 1 else {
+                return .failure(StyleParseError(message: "'defaultStyle.rootExtent' must be a finite number in 0...1"))
+            }
+            style.rootExtent = v
+        }
+        if let raw = dict["tipStart"] {
+            guard let v = parseStrictFiniteFloat(raw), v >= 0, v <= 1 else {
+                return .failure(StyleParseError(message: "'defaultStyle.tipStart' must be a finite number in 0...1"))
+            }
+            style.tipStart = v
+        }
+        if let raw = dict["sheenMultiplier"] {
+            guard let v = parseStrictFiniteFloat(raw), v >= 0, v <= 2 else {
+                return .failure(StyleParseError(message: "'defaultStyle.sheenMultiplier' must be a finite number in 0...2"))
+            }
+            style.sheenMultiplier = v
+        }
+        return .success(style)
+    }
+
+    private static func isBooleanValue(_ value: Any) -> Bool {
+        if type(of: value) == Bool.self { return true }
+        if let n = value as? NSNumber {
+            return CFGetTypeID(n) == CFBooleanGetTypeID()
+        }
+        return false
+    }
+
+    private static func parseStrictBool(_ value: Any?) -> Bool? {
+        guard let value else { return nil }
+        if type(of: value) == Bool.self, let b = value as? Bool { return b }
+        if let n = value as? NSNumber, CFGetTypeID(n) == CFBooleanGetTypeID() {
+            return n.boolValue
+        }
+        return nil
+    }
+
+    private static func parseStrictFiniteFloat(_ value: Any?) -> Float? {
+        guard let value, !isBooleanValue(value) else { return nil }
+        let f: Float
+        if let v = value as? Float {
+            f = v
+        } else if let v = value as? Double {
+            guard v.isFinite else { return nil }
+            f = Float(v)
+        } else if let v = value as? Int {
+            f = Float(v)
+        } else if let v = value as? Int64 {
+            f = Float(v)
+        } else if let v = value as? UInt32 {
+            f = Float(v)
+        } else if let v = value as? UInt64 {
+            f = Float(v)
+        } else if let n = value as? NSNumber {
+            let d = n.doubleValue
+            guard d.isFinite else { return nil }
+            f = Float(d)
+        } else {
+            return nil
+        }
+        return f.isFinite ? f : nil
+    }
+
+    private static func parseStrictInt(_ value: Any?) -> Int? {
+        guard let value, !isBooleanValue(value) else { return nil }
+        if let i = value as? Int { return i }
+        if let i = value as? Int64 { return Int(exactly: i) }
+        if let i = value as? Int32 { return Int(i) }
+        if let u = value as? UInt32 { return Int(exactly: u) }
+        if let u = value as? UInt64 { return Int(exactly: u) }
+        if let d = value as? Double {
+            guard d.isFinite, d.rounded(.towardZero) == d,
+                  d >= -9_007_199_254_740_992.0, d <= 9_007_199_254_740_992.0 else { return nil }
+            return Int(d)
+        }
+        if let f = value as? Float {
+            guard f.isFinite, f.rounded(.towardZero) == f,
+                  f >= -16_777_216.0, f <= 16_777_216.0 else { return nil }
+            return Int(f)
+        }
+        if let n = value as? NSNumber {
+            let d = n.doubleValue
+            guard d.isFinite, d.rounded(.towardZero) == d,
+                  d >= -9_007_199_254_740_992.0, d <= 9_007_199_254_740_992.0 else { return nil }
+            return Int(d)
+        }
+        return nil
+    }
+
+    private static func parseStrictUInt32(_ value: Any?) -> UInt32? {
+        guard let value, !isBooleanValue(value) else { return nil }
+        if let u = value as? UInt32 { return u }
+        if let i = value as? Int { return UInt32(exactly: i) }
+        if let i = value as? Int64 { return UInt32(exactly: i) }
+        if let u = value as? UInt64 { return UInt32(exactly: u) }
+        if let d = value as? Double {
+            guard d.isFinite, d.rounded(.towardZero) == d,
+                  d >= 0, d <= Double(UInt32.max) else { return nil }
+            return UInt32(d)
+        }
+        if let n = value as? NSNumber {
+            let d = n.doubleValue
+            guard d.isFinite, d.rounded(.towardZero) == d,
+                  d >= 0, d <= Double(UInt32.max) else { return nil }
+            return UInt32(d)
+        }
+        return nil
+    }
+
+    private static func parseFiniteSIMD3(_ value: Any?) -> SIMD3<Float>? {
+        if let vec = value as? SIMD3<Float> {
+            return (vec.x.isFinite && vec.y.isFinite && vec.z.isFinite) ? vec : nil
+        }
+        guard let arr = value as? [Any], arr.count == 3,
+              let x = parseStrictFiniteFloat(arr[0]),
+              let y = parseStrictFiniteFloat(arr[1]),
+              let z = parseStrictFiniteFloat(arr[2]) else {
+            return nil
+        }
+        return SIMD3<Float>(x, y, z)
+    }
+
+    private static func parseFiniteSIMD4(_ value: Any?) -> SIMD4<Float>? {
+        if let vec = value as? SIMD4<Float> {
+            return (vec.x.isFinite && vec.y.isFinite && vec.z.isFinite && vec.w.isFinite) ? vec : nil
+        }
+        guard let arr = value as? [Any], arr.count == 4,
+              let x = parseStrictFiniteFloat(arr[0]),
+              let y = parseStrictFiniteFloat(arr[1]),
+              let z = parseStrictFiniteFloat(arr[2]),
+              let w = parseStrictFiniteFloat(arr[3]) else {
+            return nil
+        }
+        return SIMD4<Float>(x, y, z, w)
+    }
+
+    private static func parseStrictSIMD4UInt32(_ value: Any?) -> SIMD4<UInt32>? {
+        if let vec = value as? SIMD4<UInt32> {
+            return vec
+        }
+        guard let arr = value as? [Any], arr.count == 4,
+              let x = parseStrictUInt32(arr[0]),
+              let y = parseStrictUInt32(arr[1]),
+              let z = parseStrictUInt32(arr[2]),
+              let w = parseStrictUInt32(arr[3]) else {
+            return nil
+        }
+        return SIMD4<UInt32>(x, y, z, w)
     }
 }
 
@@ -159,19 +787,23 @@ public struct VRMHairStrandOptions: Sendable {
     public var style: VRMHairStyle?
     /// Local transform offset applied relative to the head anchor for `.headLocal` assets.
     public var transform: VRMAttachmentTransform
+    /// First-person camera visibility policy (defaults to `.thirdPersonOnly`, matching head-mounted hair cosmetics).
+    public var firstPersonFlag: VRMFirstPersonFlag
 
     public init(
         hideHostHair: Bool = true,
         muteHostHairSpringBones: Bool = false,
         hostHairMaterialMatcher: (@Sendable (String?) -> Bool)? = nil,
         style: VRMHairStyle? = nil,
-        transform: VRMAttachmentTransform = .identity
+        transform: VRMAttachmentTransform = .identity,
+        firstPersonFlag: VRMFirstPersonFlag = .thirdPersonOnly
     ) {
         self.hideHostHair = hideHostHair
         self.muteHostHairSpringBones = muteHostHairSpringBones
         self.hostHairMaterialMatcher = hostHairMaterialMatcher
         self.style = style
         self.transform = transform
+        self.firstPersonFlag = firstPersonFlag
     }
 }
 
@@ -181,6 +813,16 @@ public final class VRMHairStrandInstance: @unchecked Sendable {
     public let asset: VRMHairStrandAsset
     public internal(set) var style: VRMHairStyle
     public internal(set) var isHidden: Bool = false
+    /// First-person camera visibility policy for this strand hairstyle.
+    public internal(set) var firstPersonFlag: VRMFirstPersonFlag
+    /// `true` when this instance was mounted automatically from the VRM's embedded
+    /// `ARKAVO_hair_strands` extension rather than attached manually.
+    public let isEmbedded: Bool
+    /// `true` while an explicit cosmetic hairstyle or strand override with `hideHostHair == true`
+    /// temporarily suppresses this embedded strand instance.
+    public internal(set) var isSuppressedByOverride: Bool = false
+    /// `true` when this instance should not be skinned or rendered (`isHidden || isSuppressedByOverride`).
+    public var isEffectivelyHidden: Bool { isHidden || isSuppressedByOverride }
     public internal(set) var transform: VRMAttachmentTransform
     /// Resolved uniform scale adapting `.headLocal` guides to the host's cranium radius.
     public let fitScale: Float
@@ -205,11 +847,14 @@ public final class VRMHairStrandInstance: @unchecked Sendable {
         hostHeadCenterLocal: SIMD3<Float>,
         jointNodes: [VRMNode],
         jointInverseBindMatrices: [float4x4],
-        anchorNode: VRMNode?
+        anchorNode: VRMNode?,
+        firstPersonFlag: VRMFirstPersonFlag = .thirdPersonOnly,
+        isEmbedded: Bool = false
     ) {
         self.handle = handle
         self.asset = asset
         self.style = style
+        self.firstPersonFlag = firstPersonFlag
         self.transform = transform
         self.fitScale = fitScale
         self.fitTranslation = fitTranslation
@@ -217,6 +862,7 @@ public final class VRMHairStrandInstance: @unchecked Sendable {
         self.jointNodes = jointNodes
         self.jointInverseBindMatrices = jointInverseBindMatrices
         self.anchorNode = anchorNode
+        self.isEmbedded = isEmbedded
     }
 }
 
@@ -229,12 +875,125 @@ extension VRMModel {
         _ asset: VRMHairStrandAsset,
         options: VRMHairStrandOptions = VRMHairStrandOptions()
     ) -> VRMHairStrandHandle {
-        let handle = VRMHairStrandHandle()
-        let matcher = options.hostHairMaterialMatcher ?? VRMHairCosmeticOptions.defaultMatchesHostHairMaterial
         var changedVisibility = false
+        let handle = withLock {
+            mountHairStrandsLocked(
+                asset,
+                options: options,
+                isEmbedded: false,
+                precomputedIBMs: nil,
+                changedVisibility: &changedVisibility
+            )
+        }
+        if changedVisibility {
+            finalizeModelLocalBounds()
+        }
+        return handle
+    }
 
+    internal func loadEmbeddedHairStrands(
+        from document: GLTFDocument,
+        limits: VRMLoaderLimits
+    ) {
+        guard document.extensions?[VRMHairStrandAsset.extensionName] != nil else {
+            return
+        }
+        if isVRM0 {
+            recordEmbeddedHairStrandDiagnostic("ARKAVO_hair_strands requires VRM 1.0 (VRMC_vrm); VRM 0.x coordinate space is not supported")
+            return
+        }
+        let (nodeCount, hostBytes) = withLock { (nodes.count, estimatedHostBufferBytes) }
+        switch VRMHairStrandAsset.parseExtension(
+            from: document,
+            nodeCount: nodeCount,
+            hostBufferBytes: hostBytes,
+            limits: limits
+        ) {
+        case .absent:
+            return
+        case .invalid(let reason):
+            recordEmbeddedHairStrandDiagnostic(reason)
+            return
+        case .valid(let asset):
+            var diagnostic: String?
+            withLock {
+                if embeddedHairStrandHandle != nil { return }
+                switch validateAndPrecomputeEmbeddedBindingsLocked(asset) {
+                case .failure(let err):
+                    diagnostic = err.message
+                case .success(let precomputedIBMs):
+                    var changedVisibility = false
+                    let options = VRMHairStrandOptions(
+                        hideHostHair: false,
+                        muteHostHairSpringBones: false
+                    )
+                    let handle = mountHairStrandsLocked(
+                        asset,
+                        options: options,
+                        isEmbedded: true,
+                        precomputedIBMs: precomputedIBMs,
+                        changedVisibility: &changedVisibility
+                    )
+                    embeddedHairStrandHandle = handle
+                    _ = syncEmbeddedHairStrandSuppressionLocked()
+                }
+            }
+            if let diagnostic {
+                recordEmbeddedHairStrandDiagnostic(diagnostic)
+            }
+        }
+    }
+
+    private struct BindingValidationError: Error {
+        let message: String
+    }
+
+    private func recordEmbeddedHairStrandDiagnostic(_ reason: String) {
+        let diag = VRMLoadDiagnostic(extensionName: VRMHairStrandAsset.extensionName, message: reason)
         withLock {
-            let headNode = humanoid?.getBoneNode(.head).flatMap { nodes[safe: $0] }
+            loadDiagnostics.append(diag)
+        }
+        vrmLog("[VRMModel] WARNING: Ignoring optional \(VRMHairStrandAsset.extensionName) extension: \(reason)", level: .warning)
+    }
+
+    private static func isMatrixFinite(_ m: float4x4) -> Bool {
+        for c in 0..<4 {
+            let col = m[c]
+            if !col.x.isFinite || !col.y.isFinite || !col.z.isFinite || !col.w.isFinite {
+                return false
+            }
+        }
+        return true
+    }
+
+    private static func validatedInverseBindMatrix(of bindWorld: float4x4) -> float4x4? {
+        guard isMatrixFinite(bindWorld) else { return nil }
+        let det = simd_determinant(bindWorld)
+        guard det.isFinite, det != 0 else { return nil }
+        let inv = simd_inverse(bindWorld)
+        guard isMatrixFinite(inv) else { return nil }
+        let product = simd_mul(bindWorld, inv)
+        guard isMatrixFinite(product) else { return nil }
+        let identity = matrix_identity_float4x4
+        for c in 0..<4 {
+            let diff = simd_abs(product[c] - identity[c])
+            if max(max(diff.x, diff.y), max(diff.z, diff.w)) > 1e-2 {
+                return nil
+            }
+        }
+        return inv
+    }
+
+    private func validateAndPrecomputeEmbeddedBindingsLocked(
+        _ asset: VRMHairStrandAsset
+    ) -> Result<[float4x4], BindingValidationError> {
+        if asset.space == .headLocal {
+            guard let headIdx = humanoid?.getBoneNode(.head),
+                  nodes[safe: headIdx] != nil else {
+                return .failure(BindingValidationError(
+                    message: "headLocal strand guides require a valid humanoid 'head' bone node"
+                ))
+            }
             var boneToNode: [VRMHumanoidBone: VRMNode] = [:]
             var bindWorlds: [ObjectIdentifier: float4x4] = [:]
             if let humanoid {
@@ -244,82 +1003,218 @@ extension VRMModel {
                     bindWorlds[ObjectIdentifier(node)] = VRMSkeletonRemapper.bindWorldMatrix(of: node)
                 }
             }
-
-            var fitScale: Float = 1.0
-            var fitTranslation: SIMD3<Float> = .zero
-            let hostFit = estimateHostHeadFitLocked(boneToNode: boneToNode, bindWorlds: bindWorlds)
-            let hostHeadCenterLocal = hostFit?.center ?? SIMD3<Float>(0, 0.10, -0.014)
-            if asset.space == .headLocal,
-               let fit = asset.headFit, fit.headRadiusM > 0.02,
-               let hostFit {
-                fitScale = max(0.45, min(2.0, hostFit.radius / fit.headRadiusM))
-                fitTranslation = hostFit.center - fit.headCenterOffset * fitScale
-            }
-
-            var jointNodes: [VRMNode] = []
-            var ibms: [float4x4] = []
-            if asset.space == .modelBindSpace && !asset.jointNodeIndices.isEmpty {
-                jointNodes.reserveCapacity(asset.jointNodeIndices.count)
-                ibms.reserveCapacity(asset.jointNodeIndices.count)
-                for nodeIdx in asset.jointNodeIndices {
-                    if let node = nodes[safe: nodeIdx] {
-                        jointNodes.append(node)
-                        let bindWorld = VRMSkeletonRemapper.bindWorldMatrix(of: node)
-                        ibms.append(simd_inverse(bindWorld))
-                    } else if let headNode {
-                        jointNodes.append(headNode)
-                        ibms.append(simd_inverse(VRMSkeletonRemapper.bindWorldMatrix(of: headNode)))
-                    }
+            if let fit = asset.headFit, fit.headRadiusM > 0.02,
+               let hostFit = estimateHostHeadFitLocked(boneToNode: boneToNode, bindWorlds: bindWorlds) {
+                let fitScale = max(0.45, min(2.0, hostFit.radius / fit.headRadiusM))
+                let fitTranslation = hostFit.center - fit.headCenterOffset * fitScale
+                guard fitScale.isFinite,
+                      fitTranslation.x.isFinite, fitTranslation.y.isFinite, fitTranslation.z.isFinite else {
+                    return .failure(BindingValidationError(
+                        message: "headLocal headFit produced non-finite fit transform"
+                    ))
                 }
             }
-
-            let instance = VRMHairStrandInstance(
-                handle: handle,
-                asset: asset,
-                style: options.style ?? asset.defaultStyle,
-                transform: options.transform,
-                fitScale: fitScale,
-                fitTranslation: fitTranslation,
-                hostHeadCenterLocal: hostHeadCenterLocal,
-                jointNodes: jointNodes,
-                jointInverseBindMatrices: ibms,
-                anchorNode: headNode
-            )
-            hairStrandInstances.append(instance)
-
-            var hiddenPrims: [(meshIndex: Int, primitiveIndex: Int)] = []
-            if options.hideHostHair {
-                for (meshIndex, mesh) in meshes.enumerated() {
-                    for (primIndex, prim) in mesh.primitives.enumerated() {
-                        guard !prim.isHidden,
-                              let matIdx = prim.materialIndex,
-                              let mat = materials[safe: matIdx],
-                              matcher(mat.name) else { continue }
-                        prim.isHidden = true
-                        hiddenPrims.append((meshIndex, primIndex))
-                        changedVisibility = true
-                    }
-                }
-            }
-            var mutedChains: Set<Int> = []
-            if options.muteHostHairSpringBones && !hiddenPrims.isEmpty {
-                mutedChains = hostHairSpringChainIndicesLocked(materialMatcher: matcher)
-            }
-            if !hiddenPrims.isEmpty {
-                let recordKey = VRMAttachmentHandle(id: handle.id)
-                hiddenHostHairRecords[recordKey] = HiddenHostHairRecord(
-                    hiddenPrimitives: hiddenPrims,
-                    mutedSpringChainIndices: mutedChains
-                )
-                if !mutedChains.isEmpty { bumpPhysicsRevisionLocked() }
-            }
-            bumpTopologyRevisionLocked()
-            if changedVisibility { bumpVisibilityRevisionLocked() }
+            return .success([])
         }
 
+        var cachedInvByNodeIndex: [Int: float4x4] = [:]
+        var ibms: [float4x4] = []
+        ibms.reserveCapacity(asset.jointNodeIndices.count)
+        for (slot, nodeIdx) in asset.jointNodeIndices.enumerated() {
+            guard let node = nodes[safe: nodeIdx] else {
+                return .failure(BindingValidationError(
+                    message: "jointNodeIndices[\(slot)] (\(nodeIdx)) is out of range for \(nodes.count) model nodes"
+                ))
+            }
+            if let cached = cachedInvByNodeIndex[nodeIdx] {
+                ibms.append(cached)
+            } else {
+                let bindWorld = VRMSkeletonRemapper.bindWorldMatrix(of: node)
+                guard let inv = Self.validatedInverseBindMatrix(of: bindWorld) else {
+                    return .failure(BindingValidationError(
+                        message: "jointNodeIndices[\(slot)] (node \(nodeIdx)) has a singular or non-invertible bind-pose transform"
+                    ))
+                }
+                cachedInvByNodeIndex[nodeIdx] = inv
+                ibms.append(inv)
+            }
+        }
+        return .success(ibms)
+    }
+
+    @discardableResult
+    internal func mountEmbeddedHairStrands(
+        _ asset: VRMHairStrandAsset,
+        style: VRMHairStyle? = nil,
+        transform: VRMAttachmentTransform = .identity,
+        firstPersonFlag: VRMFirstPersonFlag = .thirdPersonOnly,
+        precomputedIBMs: [float4x4]? = nil
+    ) -> VRMHairStrandHandle? {
+        var changedVisibility = false
+        let handle = withLock { () -> VRMHairStrandHandle in
+            if let existing = embeddedHairStrandHandle {
+                return existing
+            }
+            let options = VRMHairStrandOptions(
+                hideHostHair: false,
+                muteHostHairSpringBones: false,
+                style: style,
+                transform: transform,
+                firstPersonFlag: firstPersonFlag
+            )
+            let mounted = mountHairStrandsLocked(
+                asset,
+                options: options,
+                isEmbedded: true,
+                precomputedIBMs: precomputedIBMs,
+                changedVisibility: &changedVisibility
+            )
+            embeddedHairStrandHandle = mounted
+            if syncEmbeddedHairStrandSuppressionLocked() {
+                changedVisibility = true
+            }
+            return mounted
+        }
         if changedVisibility {
             finalizeModelLocalBounds()
         }
+        return handle
+    }
+
+    internal func syncEmbeddedHairStrandSuppressionLocked() -> Bool {
+        guard let embeddedHandle = embeddedHairStrandHandle,
+              let embedded = hairStrandInstances.first(where: { $0.handle == embeddedHandle }) else {
+            return false
+        }
+        let shouldSuppress = !embeddedHairStrandSuppressors.isEmpty
+        if embedded.isSuppressedByOverride != shouldSuppress {
+            embedded.isSuppressedByOverride = shouldSuppress
+            return true
+        }
+        return false
+    }
+
+    private func mountHairStrandsLocked(
+        _ asset: VRMHairStrandAsset,
+        options: VRMHairStrandOptions,
+        isEmbedded: Bool,
+        precomputedIBMs: [float4x4]?,
+        changedVisibility: inout Bool
+    ) -> VRMHairStrandHandle {
+        let handle = VRMHairStrandHandle()
+        let matcher = options.hostHairMaterialMatcher ?? VRMHairCosmeticOptions.defaultMatchesHostHairMaterial
+
+        let headNode = humanoid?.getBoneNode(.head).flatMap { nodes[safe: $0] }
+        var boneToNode: [VRMHumanoidBone: VRMNode] = [:]
+        var bindWorlds: [ObjectIdentifier: float4x4] = [:]
+        if let humanoid {
+            for (bone, entry) in humanoid.humanBones where entry.node >= 0 && entry.node < nodes.count {
+                let node = nodes[entry.node]
+                boneToNode[bone] = node
+                bindWorlds[ObjectIdentifier(node)] = VRMSkeletonRemapper.bindWorldMatrix(of: node)
+            }
+        }
+
+        var fitScale: Float = 1.0
+        var fitTranslation: SIMD3<Float> = .zero
+        let hostFit = estimateHostHeadFitLocked(boneToNode: boneToNode, bindWorlds: bindWorlds)
+        let hostHeadCenterLocal = hostFit?.center ?? SIMD3<Float>(0, 0.10, -0.014)
+        if asset.space == .headLocal,
+           let fit = asset.headFit, fit.headRadiusM > 0.02,
+           let hostFit {
+            fitScale = max(0.45, min(2.0, hostFit.radius / fit.headRadiusM))
+            fitTranslation = hostFit.center - fit.headCenterOffset * fitScale
+        }
+
+        var jointNodes: [VRMNode] = []
+        var ibms: [float4x4] = []
+        if asset.space == .modelBindSpace && !asset.jointNodeIndices.isEmpty {
+            jointNodes.reserveCapacity(asset.jointNodeIndices.count)
+            ibms.reserveCapacity(asset.jointNodeIndices.count)
+            if let precomputedIBMs, precomputedIBMs.count == asset.jointNodeIndices.count {
+                for (slot, nodeIdx) in asset.jointNodeIndices.enumerated() {
+                    jointNodes.append(nodes[nodeIdx])
+                    ibms.append(precomputedIBMs[slot])
+                }
+            } else {
+                var cachedIBM: [Int: float4x4] = [:]
+                let fallbackHeadIBM = headNode.flatMap {
+                    Self.validatedInverseBindMatrix(of: VRMSkeletonRemapper.bindWorldMatrix(of: $0))
+                } ?? matrix_identity_float4x4
+                for nodeIdx in asset.jointNodeIndices {
+                    if let node = nodes[safe: nodeIdx] {
+                        jointNodes.append(node)
+                        if let cached = cachedIBM[nodeIdx] {
+                            ibms.append(cached)
+                        } else {
+                            let inv = Self.validatedInverseBindMatrix(
+                                of: VRMSkeletonRemapper.bindWorldMatrix(of: node)
+                            ) ?? matrix_identity_float4x4
+                            cachedIBM[nodeIdx] = inv
+                            ibms.append(inv)
+                        }
+                    } else if let headNode {
+                        jointNodes.append(headNode)
+                        ibms.append(fallbackHeadIBM)
+                    }
+                }
+            }
+        }
+
+        let instance = VRMHairStrandInstance(
+            handle: handle,
+            asset: asset,
+            style: options.style ?? asset.defaultStyle,
+            transform: options.transform,
+            fitScale: fitScale,
+            fitTranslation: fitTranslation,
+            hostHeadCenterLocal: hostHeadCenterLocal,
+            jointNodes: jointNodes,
+            jointInverseBindMatrices: ibms,
+            anchorNode: headNode,
+            firstPersonFlag: options.firstPersonFlag,
+            isEmbedded: isEmbedded
+        )
+        hairStrandInstances.append(instance)
+
+        let recordKey = VRMAttachmentHandle(id: handle.id)
+        var hiddenPrims: [(meshIndex: Int, primitiveIndex: Int)] = []
+        if options.hideHostHair {
+            let alreadyOwned = hostHairOwnedPrimitiveKeysLocked()
+            for (meshIndex, mesh) in meshes.enumerated() {
+                for (primIndex, prim) in mesh.primitives.enumerated() {
+                    let key = "\(meshIndex):\(primIndex)"
+                    guard (!prim.isHidden || alreadyOwned.contains(key)),
+                          let matIdx = prim.materialIndex,
+                          let mat = materials[safe: matIdx],
+                          matcher(mat.name) else { continue }
+                    if !prim.isHidden {
+                        prim.isHidden = true
+                        changedVisibility = true
+                    }
+                    hiddenPrims.append((meshIndex, primIndex))
+                }
+            }
+            if !isEmbedded {
+                embeddedHairStrandSuppressors.insert(recordKey)
+                if syncEmbeddedHairStrandSuppressionLocked() {
+                    changedVisibility = true
+                }
+            }
+        }
+        var mutedChains: Set<Int> = []
+        if options.muteHostHairSpringBones && !hiddenPrims.isEmpty {
+            mutedChains = hostHairSpringChainIndicesLocked(materialMatcher: matcher)
+        }
+        if !hiddenPrims.isEmpty {
+            hiddenHostHairRecords[recordKey] = HiddenHostHairRecord(
+                hiddenPrimitives: hiddenPrims,
+                mutedSpringChainIndices: mutedChains
+            )
+            if !mutedChains.isEmpty { bumpPhysicsRevisionLocked() }
+        }
+        bumpTopologyRevisionLocked()
+        if changedVisibility { bumpVisibilityRevisionLocked() }
         return handle
     }
 
@@ -331,15 +1226,25 @@ extension VRMModel {
             let before = hairStrandInstances.count
             hairStrandInstances.removeAll { $0.handle == handle }
             guard hairStrandInstances.count != before else { return false }
+            if embeddedHairStrandHandle == handle {
+                embeddedHairStrandHandle = nil
+            }
             let recordKey = VRMAttachmentHandle(id: handle.id)
+            if embeddedHairStrandSuppressors.remove(recordKey) != nil {
+                if syncEmbeddedHairStrandSuppressionLocked() {
+                    restoredVisibility = true
+                }
+            }
             if let record = hiddenHostHairRecords.removeValue(forKey: recordKey) {
                 if restoreHostHairRecordLocked(record) {
                     restoredVisibility = true
-                    bumpVisibilityRevisionLocked()
                 }
                 if !record.mutedSpringChainIndices.isEmpty {
                     bumpPhysicsRevisionLocked()
                 }
+            }
+            if restoredVisibility {
+                bumpVisibilityRevisionLocked()
             }
             bumpTopologyRevisionLocked()
             return true

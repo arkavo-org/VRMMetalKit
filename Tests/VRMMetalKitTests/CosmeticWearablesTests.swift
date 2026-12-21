@@ -801,6 +801,405 @@ final class CosmeticWearablesTests: XCTestCase {
         XCTAssertEqual(VRMSkeletonRemapper.heuristicBone(forNodeName: "leftThumbDistal"), .leftThumbDistal)
     }
 
+    func testTokenAwareRingFingerAndFringeHeuristics() {
+        // Hair fringe, springs, strings, earrings, and hair-scoped secondary bones must not map to fingers.
+        let nonFingerNames = [
+            "Hair_Fringe_L_1",
+            "Hair_Fringe_R_1",
+            "Hair_Fringe_L_2",
+            "Hair_Fringe_R_3",
+            "HairFringe_L_1",
+            "HairFringeL1",
+            "FrontFringe_R_1",
+            "Fringe_L_1",
+            "J_Sec_Hair_Fringe_L_1",
+            "J_Sec_Hair_Fringe_R_1",
+            "J_Sec_L_Ring1",
+            "Spring_L_1",
+            "HairSpring_R_2",
+            "String_L_1",
+            "Drawstring_R_1",
+            "Earring_L_1",
+            "EarRing_R_1",
+            "Ringlet_L_1",
+            "Hair_Ring_L_1",
+            "Hair_Middle_L_1",
+            "mixamorig:LeftHandRing4",
+            "Bip01_L_Ring4",
+            "Left_Ring",
+            "LeftHandRing1End",
+            "LeftHandRing1Twist",
+            "LeftHandRing1IK",
+            "Ring1_roll.L",
+            "LeftHandIndex2End",
+        ]
+        for name in nonFingerNames {
+            XCTAssertNil(
+                VRMSkeletonRemapper.heuristicBone(forNodeName: name),
+                "Expected '\(name)' to remain unmapped"
+            )
+        }
+
+        // Common ring-finger and thumb/index/middle/little spellings must continue to map accurately.
+        let fingerCases: [(String, VRMHumanoidBone)] = [
+            ("leftRingProximal", .leftRingProximal),
+            ("leftRingIntermediate", .leftRingIntermediate),
+            ("leftRingDistal", .leftRingDistal),
+            ("rightRingProximal", .rightRingProximal),
+            ("rightRingIntermediate", .rightRingIntermediate),
+            ("rightRingDistal", .rightRingDistal),
+            ("J_Bip_L_Ring1", .leftRingProximal),
+            ("J_Bip_L_Ring2", .leftRingIntermediate),
+            ("J_Bip_L_Ring3", .leftRingDistal),
+            ("J_Bip_R_Ring1", .rightRingProximal),
+            ("J_Bip_R_Ring2", .rightRingIntermediate),
+            ("J_Bip_R_Ring3", .rightRingDistal),
+            ("mixamorig:LeftHandRing1", .leftRingProximal),
+            ("mixamorig:LeftHandRing2", .leftRingIntermediate),
+            ("mixamorig:LeftHandRing3", .leftRingDistal),
+            ("mixamorig:RightHandRing1", .rightRingProximal),
+            ("mixamorig:RightHandRing2", .rightRingIntermediate),
+            ("mixamorig:RightHandRing3", .rightRingDistal),
+            ("f_ring.01.L", .leftRingProximal),
+            ("f_ring.02.L", .leftRingIntermediate),
+            ("f_ring.03.R", .rightRingDistal),
+            ("ring_01_l", .leftRingProximal),
+            ("ring_02_r", .rightRingIntermediate),
+            ("ring_03_l", .leftRingDistal),
+            ("Finger_Ring_01_L", .leftRingProximal),
+            ("Finger_Ring_02_R", .rightRingIntermediate),
+            ("Ring1.L", .leftRingProximal),
+            ("Ring_L_1", .leftRingProximal),
+            ("Ring_R_2", .rightRingIntermediate),
+            ("Left_Ring_Proximal", .leftRingProximal),
+            ("Right_Ring_Mid", .rightRingIntermediate),
+            ("RingFinger1_L", .leftRingProximal),
+            ("lefthandring1", .leftRingProximal),
+            ("leftring2", .leftRingIntermediate),
+            ("ringdistal.R", .rightRingDistal),
+            ("ringfingerdistal.L", .leftRingDistal),
+            ("Bip01_L_Ring2", .leftRingIntermediate),
+            ("thumb_metacarpal.L", .leftThumbMetacarpal),
+            ("thumb_proximal.L", .leftThumbProximal),
+            ("thumb_distal.R", .rightThumbDistal),
+            ("J_Bip_L_Thumb1", .leftThumbMetacarpal),
+            ("J_Bip_L_Thumb2", .leftThumbProximal),
+            ("J_Bip_L_Thumb3", .leftThumbDistal),
+        ]
+        for (name, expected) in fingerCases {
+            XCTAssertEqual(
+                VRMSkeletonRemapper.heuristicBone(forNodeName: name),
+                expected,
+                "Expected '\(name)' to map to \(expected.rawValue)"
+            )
+        }
+    }
+
+    func testSkinnedHairFringeAndExplicitSpringSecondaryNodesStayUnderHeadWhenArmsBend() async throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("Metal not available")
+        }
+
+        // Build a host avatar with head, arms, hands, ring fingers, and a host secondary bone.
+        let gltf = try JSONDecoder().decode(GLTFDocument.self, from: Data(#"{"asset":{"version":"2.0"}}"#.utf8))
+        let humanoid = VRMHumanoid()
+        humanoid.humanBones[.hips] = .init(node: 0)
+        humanoid.humanBones[.spine] = .init(node: 1)
+        humanoid.humanBones[.head] = .init(node: 2)
+        humanoid.humanBones[.leftUpperArm] = .init(node: 3)
+        humanoid.humanBones[.leftHand] = .init(node: 4)
+        humanoid.humanBones[.leftRingProximal] = .init(node: 5)
+        humanoid.humanBones[.rightUpperArm] = .init(node: 6)
+        humanoid.humanBones[.rightHand] = .init(node: 7)
+        humanoid.humanBones[.rightRingProximal] = .init(node: 8)
+
+        let host = VRMModel(specVersion: .v1_0, meta: VRMMeta(licenseUrl: "https://vrm.dev/licenses/1.0/"), humanoid: humanoid, gltf: gltf)
+        host.device = device
+
+        let hips = VRMNode(index: 0, name: "Hips", translation: SIMD3<Float>(0, 0.9, 0))
+        let spine = VRMNode(index: 1, name: "Spine", translation: SIMD3<Float>(0, 0.35, 0))
+        let head = VRMNode(index: 2, name: "Head", translation: SIMD3<Float>(0, 0.25, 0))
+        let lArm = VRMNode(index: 3, name: "LeftUpperArm", translation: SIMD3<Float>(0.18, 0.15, 0))
+        let lHand = VRMNode(index: 4, name: "LeftHand", translation: SIMD3<Float>(0.45, 0, 0))
+        let lRing = VRMNode(index: 5, name: "LeftRingProximal", translation: SIMD3<Float>(0.08, 0, 0))
+        let rArm = VRMNode(index: 6, name: "RightUpperArm", translation: SIMD3<Float>(-0.18, 0.15, 0))
+        let rHand = VRMNode(index: 7, name: "RightHand", translation: SIMD3<Float>(-0.45, 0, 0))
+        let rRing = VRMNode(index: 8, name: "RightRingProximal", translation: SIMD3<Float>(-0.08, 0, 0))
+        let hostSecondary = VRMNode(index: 9, name: "Ambiguous_Lock", translation: SIMD3<Float>(0, 0.05, 0.08))
+        let hostFringeCollision = VRMNode(index: 10, name: "Hair.Fringe.L.1", translation: SIMD3<Float>(0, 0.06, 0.09))
+
+        spine.setParentOffline(hips); hips.children.append(spine)
+        head.setParentOffline(spine); spine.children.append(head)
+        lArm.setParentOffline(spine); spine.children.append(lArm)
+        lHand.setParentOffline(lArm); lArm.children.append(lHand)
+        lRing.setParentOffline(lHand); lHand.children.append(lRing)
+        rArm.setParentOffline(spine); spine.children.append(rArm)
+        rHand.setParentOffline(rArm); rArm.children.append(rHand)
+        rRing.setParentOffline(rHand); rHand.children.append(rRing)
+        hostSecondary.setParentOffline(head); head.children.append(hostSecondary)
+        hostFringeCollision.setParentOffline(head); head.children.append(hostFringeCollision)
+
+        host.nodes = [hips, spine, head, lArm, lHand, lRing, rArm, rHand, rRing, hostSecondary, hostFringeCollision]
+        host.buildNodeLookupTable()
+        host.updateNodeTransforms()
+
+        func makeFringeHairGLB(secondaryJointNames: (String, String), includeSpringBone: Bool) throws -> Data {
+            let positions: [Float] = [
+                -0.06, 0.06, 0.09,
+                 0.06, 0.06, 0.09,
+                 0.00, 0.00, 0.10,
+            ]
+            let normals: [Float] = [0, 0, 1, 0, 0, 1, 0, 0, 1]
+            let uvs: [Float] = [0, 0, 1, 0, 0.5, 1]
+            let joints: [UInt16] = [1, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0]
+            let weights: [Float] = [1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0]
+            let indices: [UInt16] = [0, 1, 2]
+
+            let ibms: [float4x4] = [
+                matrix_identity_float4x4,
+                float4x4(translation: SIMD3<Float>(0.05, -0.04, -0.09)),
+                float4x4(translation: SIMD3<Float>(-0.05, -0.04, -0.09)),
+            ]
+            var ibmFloats: [Float] = []
+            for m in ibms {
+                for c in 0..<4 {
+                    ibmFloats.append(contentsOf: [m[c].x, m[c].y, m[c].z, m[c].w])
+                }
+            }
+
+            var bin = Data()
+            func appendBytes<T>(_ arr: [T]) -> (offset: Int, length: Int) {
+                while bin.count % 4 != 0 { bin.append(0) }
+                let offset = bin.count
+                arr.withUnsafeBytes { bin.append(contentsOf: $0) }
+                return (offset, arr.count * MemoryLayout<T>.stride)
+            }
+            let posV = appendBytes(positions)
+            let nrmV = appendBytes(normals)
+            let uvV = appendBytes(uvs)
+            let jntV = appendBytes(joints)
+            let wgtV = appendBytes(weights)
+            let idxV = appendBytes(indices)
+            let ibmV = appendBytes(ibmFloats)
+
+            var json: [String: Any] = [
+                "asset": ["version": "2.0"],
+                "scene": 0,
+                "scenes": [["nodes": [0, 3]]],
+                "nodes": [
+                    ["name": "Head", "translation": [0, 0, 0], "children": [1, 2]],
+                    ["name": secondaryJointNames.0, "translation": [-0.05, 0.04, 0.09]],
+                    ["name": secondaryJointNames.1, "translation": [0.05, 0.04, 0.09]],
+                    ["name": "FringeMesh", "mesh": 0, "skin": 0],
+                ],
+                "skins": [["joints": [0, 1, 2], "inverseBindMatrices": 6]],
+                "meshes": [[
+                    "name": "Fringe",
+                    "primitives": [[
+                        "attributes": [
+                            "POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2,
+                            "JOINTS_0": 3, "WEIGHTS_0": 4,
+                        ],
+                        "indices": 5,
+                        "material": 0,
+                    ]],
+                ]],
+                "materials": [["name": "Fringe_HAIR", "pbrMetallicRoughness": ["baseColorFactor": [0.2, 0.2, 0.3, 1.0]]]],
+                "buffers": [["byteLength": bin.count]],
+                "bufferViews": [
+                    ["buffer": 0, "byteOffset": posV.offset, "byteLength": posV.length],
+                    ["buffer": 0, "byteOffset": nrmV.offset, "byteLength": nrmV.length],
+                    ["buffer": 0, "byteOffset": uvV.offset, "byteLength": uvV.length],
+                    ["buffer": 0, "byteOffset": jntV.offset, "byteLength": jntV.length],
+                    ["buffer": 0, "byteOffset": wgtV.offset, "byteLength": wgtV.length],
+                    ["buffer": 0, "byteOffset": idxV.offset, "byteLength": idxV.length],
+                    ["buffer": 0, "byteOffset": ibmV.offset, "byteLength": ibmV.length],
+                ],
+                "accessors": [
+                    ["bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3",
+                     "min": [-0.06, 0.0, 0.09], "max": [0.06, 0.06, 0.10]],
+                    ["bufferView": 1, "componentType": 5126, "count": 3, "type": "VEC3"],
+                    ["bufferView": 2, "componentType": 5126, "count": 3, "type": "VEC2"],
+                    ["bufferView": 3, "componentType": 5123, "count": 3, "type": "VEC4"],
+                    ["bufferView": 4, "componentType": 5126, "count": 3, "type": "VEC4"],
+                    ["bufferView": 5, "componentType": 5123, "count": 3, "type": "SCALAR"],
+                    ["bufferView": 6, "componentType": 5126, "count": 3, "type": "MAT4"],
+                ],
+            ]
+
+            if includeSpringBone {
+                json["extensionsUsed"] = ["VRMC_springBone"]
+                json["extensions"] = [
+                    "VRMC_springBone": [
+                        "specVersion": "1.0",
+                        "springs": [
+                            ["name": "FringeL", "joints": [["node": 1, "stiffness": 0.6, "dragForce": 0.4]]],
+                            ["name": "FringeR", "joints": [["node": 2, "stiffness": 0.6, "dragForce": 0.4]]],
+                        ],
+                    ],
+                ]
+            }
+            return try packGLB(json: json, bin: bin)
+        }
+
+        // Case 1: Hair_Fringe_L_1 / Hair_Fringe_R_1 WITHOUT SpringBone metadata or J_Sec_ prefix.
+        let fringeGLB = try makeFringeHairGLB(secondaryJointNames: ("Hair_Fringe_L_1", "Hair_Fringe_R_1"), includeSpringBone: false)
+        let fringeAsset = try await VRMCosmeticAsset.load(from: fringeGLB, device: device)
+        let fringeHandle = try host.attachSkinned(fringeAsset)
+        let fringeInst = try XCTUnwrap(host.attachment(for: fringeHandle))
+        let fringeSkin = try XCTUnwrap(fringeInst.skins.first)
+
+        XCTAssertTrue(fringeSkin.joints[0] === head, "Head joint must map to host Head")
+        XCTAssertFalse(fringeSkin.joints[1] === lRing, "Hair_Fringe_L_1 must not map to host leftRingProximal")
+        XCTAssertFalse(fringeSkin.joints[1] === hostFringeCollision, "Hair_Fringe_L_1 must not be stolen by host node Hair.Fringe.L.1")
+        XCTAssertFalse(fringeSkin.joints[2] === rRing, "Hair_Fringe_R_1 must not map to host rightRingProximal")
+        XCTAssertTrue(fringeSkin.joints[1].parent === head, "Hair_Fringe_L_1 must stay parented under host Head")
+        XCTAssertTrue(fringeSkin.joints[2].parent === head, "Hair_Fringe_R_1 must stay parented under host Head")
+
+        let fringeLBefore = fringeSkin.joints[1].worldPosition
+        let fringeRBefore = fringeSkin.joints[2].worldPosition
+
+        // Bend both arms and ring fingers strongly; fringe joints must not budge.
+        lArm.rotation = simd_quatf(angle: -Float.pi * 0.45, axis: SIMD3<Float>(0, 0, 1))
+        rArm.rotation = simd_quatf(angle: Float.pi * 0.45, axis: SIMD3<Float>(0, 0, 1))
+        lRing.rotation = simd_quatf(angle: Float.pi * 0.5, axis: SIMD3<Float>(0, 1, 0))
+        rRing.rotation = simd_quatf(angle: -Float.pi * 0.5, axis: SIMD3<Float>(0, 1, 0))
+        lArm.updateLocalMatrix(); rArm.updateLocalMatrix()
+        lRing.updateLocalMatrix(); rRing.updateLocalMatrix()
+        host.updateNodeTransforms()
+
+        XCTAssertLessThan(simd_distance(fringeSkin.joints[1].worldPosition, fringeLBefore), 1e-5)
+        XCTAssertLessThan(simd_distance(fringeSkin.joints[2].worldPosition, fringeRBefore), 1e-5)
+
+        // Rotating the head must move the fringe joints along with the head.
+        head.rotation = simd_quatf(angle: Float.pi * 0.25, axis: SIMD3<Float>(0, 1, 0))
+        head.updateLocalMatrix()
+        host.updateNodeTransforms()
+        XCTAssertGreaterThan(simd_distance(fringeSkin.joints[1].worldPosition, fringeLBefore), 0.02)
+        XCTAssertGreaterThan(simd_distance(fringeSkin.joints[2].worldPosition, fringeRBefore), 0.02)
+
+        host.detach(fringeHandle)
+        head.rotation = simd_quatf(ix: 0, iy: 0, iz: 0, r: 1)
+        head.updateLocalMatrix()
+        host.updateNodeTransforms()
+
+        // Case 2: Explicitly declared SpringBone joints with ambiguous humanoid or host-matching names
+        // must stay unmapped under host Head instead of binding to host ring finger or host secondary node.
+        let ambiguousGLB = try makeFringeHairGLB(secondaryJointNames: ("Ring_L_1", "Ambiguous_Lock"), includeSpringBone: true)
+        let ambiguousAsset = try await VRMCosmeticAsset.load(from: ambiguousGLB, device: device)
+        let ambiguousHandle = try host.attachSkinned(ambiguousAsset)
+        let ambiguousInst = try XCTUnwrap(host.attachment(for: ambiguousHandle))
+        let ambiguousSkin = try XCTUnwrap(ambiguousInst.skins.first)
+
+        XCTAssertTrue(ambiguousSkin.joints[0] === head)
+        XCTAssertFalse(ambiguousSkin.joints[1] === lRing, "Explicit SpringBone joint 'Ring_L_1' must not be stolen by leftRingProximal")
+        XCTAssertFalse(ambiguousSkin.joints[2] === hostSecondary, "Explicit SpringBone joint must not be stolen by same-named host node")
+        XCTAssertTrue(ambiguousSkin.joints[1].parent === head)
+        XCTAssertTrue(ambiguousSkin.joints[2].parent === head)
+        host.detach(ambiguousHandle)
+
+        // Case 3: Unmapped intermediary pivot (Head -> HairPivot -> Hair_Fringe_L_1 -> Hair_Fringe_L_2)
+        // AND structural finger-ancestry guard (Head -> Veil_Ring_R_2 must stay unmapped under Head).
+        let pivotPositions: [Float] = [-0.05, 0.05, 0.09, 0.05, 0.05, 0.09, 0.0, 0.0, 0.10]
+        let pivotNormals: [Float] = [0, 0, 1, 0, 0, 1, 0, 0, 1]
+        let pivotUVs: [Float] = [0, 0, 1, 0, 0.5, 1]
+        let pivotJoints: [UInt16] = [1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0]
+        let pivotWeights: [Float] = [1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0]
+        let pivotIndices: [UInt16] = [0, 1, 2]
+        let pivotIBMs: [float4x4] = [
+            matrix_identity_float4x4,
+            float4x4(translation: SIMD3<Float>(0.04, -0.04, -0.09)),
+            float4x4(translation: SIMD3<Float>(0.04, 0.02, -0.09)),
+            float4x4(translation: SIMD3<Float>(-0.04, -0.04, -0.09)),
+        ]
+        var pIBMFloats: [Float] = []
+        for m in pivotIBMs {
+            for c in 0..<4 {
+                pIBMFloats.append(contentsOf: [m[c].x, m[c].y, m[c].z, m[c].w])
+            }
+        }
+        var pBin = Data()
+        func appendP<T>(_ arr: [T]) -> (offset: Int, length: Int) {
+            while pBin.count % 4 != 0 { pBin.append(0) }
+            let offset = pBin.count
+            arr.withUnsafeBytes { pBin.append(contentsOf: $0) }
+            return (offset, arr.count * MemoryLayout<T>.stride)
+        }
+        let pPosV = appendP(pivotPositions)
+        let pNrmV = appendP(pivotNormals)
+        let pUvV = appendP(pivotUVs)
+        let pJntV = appendP(pivotJoints)
+        let pWgtV = appendP(pivotWeights)
+        let pIdxV = appendP(pivotIndices)
+        let pIbmV = appendP(pIBMFloats)
+        let pivotGLB = try packGLB(json: [
+            "asset": ["version": "2.0"],
+            "scene": 0,
+            "scenes": [["nodes": [0, 5]]],
+            "nodes": [
+                ["name": "Head", "translation": [0, 0, 0], "children": [1, 4]],
+                ["name": "HairPivot", "translation": [0, 0.02, 0.04], "children": [2]],
+                ["name": "Hair_Fringe_L_1", "translation": [-0.04, 0.02, 0.05], "children": [3]],
+                ["name": "Hair_Fringe_L_2", "translation": [0.0, -0.06, 0.0]],
+                ["name": "Veil_Ring_R_2", "translation": [0.04, 0.04, 0.09]],
+                ["name": "PivotFringeMesh", "mesh": 0, "skin": 0],
+            ],
+            "skins": [["joints": [0, 2, 3, 4], "inverseBindMatrices": 6]],
+            "meshes": [[
+                "name": "PivotFringe",
+                "primitives": [[
+                    "attributes": [
+                        "POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2,
+                        "JOINTS_0": 3, "WEIGHTS_0": 4,
+                    ],
+                    "indices": 5,
+                    "material": 0,
+                ]],
+            ]],
+            "materials": [["name": "Pivot_HAIR", "pbrMetallicRoughness": ["baseColorFactor": [0.2, 0.2, 0.3, 1.0]]]],
+            "buffers": [["byteLength": pBin.count]],
+            "bufferViews": [
+                ["buffer": 0, "byteOffset": pPosV.offset, "byteLength": pPosV.length],
+                ["buffer": 0, "byteOffset": pNrmV.offset, "byteLength": pNrmV.length],
+                ["buffer": 0, "byteOffset": pUvV.offset, "byteLength": pUvV.length],
+                ["buffer": 0, "byteOffset": pJntV.offset, "byteLength": pJntV.length],
+                ["buffer": 0, "byteOffset": pWgtV.offset, "byteLength": pWgtV.length],
+                ["buffer": 0, "byteOffset": pIdxV.offset, "byteLength": pIdxV.length],
+                ["buffer": 0, "byteOffset": pIbmV.offset, "byteLength": pIbmV.length],
+            ],
+            "accessors": [
+                ["bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3",
+                 "min": [-0.05, 0.0, 0.09], "max": [0.05, 0.05, 0.10]],
+                ["bufferView": 1, "componentType": 5126, "count": 3, "type": "VEC3"],
+                ["bufferView": 2, "componentType": 5126, "count": 3, "type": "VEC2"],
+                ["bufferView": 3, "componentType": 5123, "count": 3, "type": "VEC4"],
+                ["bufferView": 4, "componentType": 5126, "count": 3, "type": "VEC4"],
+                ["bufferView": 5, "componentType": 5123, "count": 3, "type": "SCALAR"],
+                ["bufferView": 6, "componentType": 5126, "count": 4, "type": "MAT4"],
+            ],
+        ], bin: pBin)
+
+        let pivotAsset = try await VRMCosmeticAsset.load(from: pivotGLB, device: device)
+        let pivotHandle = try host.attachSkinned(pivotAsset)
+        let pivotInst = try XCTUnwrap(host.attachment(for: pivotHandle))
+        let pivotSkin = try XCTUnwrap(pivotInst.skins.first)
+
+        let hairPivotNode = try XCTUnwrap(pivotInst.nodes.first(where: { $0.name == "HairPivot" }))
+        XCTAssertTrue(hairPivotNode.parent === head, "Intermediary HairPivot must reparent under host Head")
+        XCTAssertTrue(pivotSkin.joints[1].parent === hairPivotNode, "Hair_Fringe_L_1 must keep its authored HairPivot parent")
+        XCTAssertTrue(pivotSkin.joints[2].parent === pivotSkin.joints[1], "Hair_Fringe_L_2 must keep its authored fringe parent")
+        XCTAssertFalse(pivotSkin.joints[3] === rRing, "Veil_Ring_R_2 under Head must not map to rightRingIntermediate")
+        XCTAssertTrue(pivotSkin.joints[3].parent === head, "Veil_Ring_R_2 must remain under host Head")
+
+        let pivotFringeBefore = pivotSkin.joints[2].worldPosition
+        head.rotation = simd_quatf(angle: Float.pi * 0.25, axis: SIMD3<Float>(0, 1, 0))
+        head.updateLocalMatrix()
+        host.updateNodeTransforms()
+        XCTAssertGreaterThan(simd_distance(pivotSkin.joints[2].worldPosition, pivotFringeBefore), 0.02,
+                             "Intermediary-parented fringe joints must follow live host Head motion")
+        host.detach(pivotHandle)
+    }
+
     func testSkinnedAccessoryPreservesMorphNamesAndFallbacks() async throws {
         guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal not available") }
         let host = try makeSkinnedHostModel(device: device)
