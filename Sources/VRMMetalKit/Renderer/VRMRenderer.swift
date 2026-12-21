@@ -2541,6 +2541,10 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
     /// after the compute phase and before the render phase.
     nonisolated(unsafe) static var testHookBetweenCompositePhases: (([VRMRenderer]) -> Void)?
 
+    /// Test hook: when `true`, a composite containing this renderer behaves as if Metal
+    /// could not create its render encoder.
+    var testHookFailCompositeRenderEncoder = false
+
     /// Renders multiple avatars into a single shared render pass on `commandBuffer`,
     /// encoding every avatar's SpringBone, morph, and (opt-in) pre-skinning compute work into
     /// one `MTLComputeCommandEncoder` followed by one `MTLRenderCommandEncoder`.
@@ -2628,7 +2632,8 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
             }
         }
 
-        guard let sharedRenderEncoder = commandBuffer.makeRenderCommandEncoder(descriptor: renderPassDescriptor) else {
+        guard !ordered.contains(where: \.testHookFailCompositeRenderEncoder),
+              let sharedRenderEncoder = commandBuffer.makeRenderCommandEncoder(descriptor: renderPassDescriptor) else {
             // The compute pass is already encoded and will run when the caller
             // commits, so release each held in-flight slot only after the GPU is done.
             for r in ordered {
@@ -2853,11 +2858,11 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
     }
 
     /// Test hook: called on the encoding thread just before it waits for an in-flight slot.
-    nonisolated(unsafe) static var testHookBeforeInflightWait: ((VRMRenderer) -> Void)?
+    var testHookBeforeInflightWait: (() -> Void)?
 
     /// Waits until the GPU has retired a frame, freeing a uniform buffer in the ring.
     private func waitForInflightSlot() {
-        Self.testHookBeforeInflightWait?(self)
+        testHookBeforeInflightWait?()
         _ = inflightSemaphore.wait(timeout: .distantFuture)
     }
 

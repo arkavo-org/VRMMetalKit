@@ -27,7 +27,6 @@ final class CompositeModelLockTests: XCTestCase {
 
     override func tearDown() {
         VRMRenderer.testHookBetweenCompositePhases = nil
-        VRMRenderer.testHookBeforeInflightWait = nil
         super.tearDown()
     }
 
@@ -69,9 +68,12 @@ final class CompositeModelLockTests: XCTestCase {
 
         var waits: [ObjectIdentifier] = []
         var freeAtWait: [Bool] = []
-        VRMRenderer.testHookBeforeInflightWait = { renderer in
-            waits.append(ObjectIdentifier(renderer))
-            freeAtWait.append(models.allSatisfy(Self.lockIsFree))
+        for renderer in renderers {
+            let id = ObjectIdentifier(renderer)
+            renderer.testHookBeforeInflightWait = {
+                waits.append(id)
+                freeAtWait.append(models.allSatisfy(Self.lockIsFree))
+            }
         }
 
         let (color, depth, pass) = try makeTargets(device: device)
@@ -85,6 +87,60 @@ final class CompositeModelLockTests: XCTestCase {
 
         XCTAssertEqual(waits, renderers.map(ObjectIdentifier.init), "Each renderer waits for exactly one slot")
         XCTAssertEqual(freeAtWait, [true, true], "No model lock may be held during a wait")
+    }
+
+    func testAnotherThreadCanLockModelsWhileCompositeIsBlockedOnTheGPU() async throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal not available") }
+        let a = try await makeRenderer(device: device)
+        let b = try await makeRenderer(device: device)
+        let models = [try XCTUnwrap(a.model), try XCTUnwrap(b.model)]
+        let queue = try XCTUnwrap(device.makeCommandQueue())
+        nonisolated(unsafe) let targets = try makeTargets(device: device)
+        nonisolated(unsafe) let cb = try XCTUnwrap(queue.makeCommandBuffer())
+
+        // Leave b without a free slot, as if the GPU still had all of its frames.
+        XCTAssertEqual(Self.takeSlots(b), VRMRenderer.maxBufferedFrames)
+        let reachedWait = expectation(description: "composite waits for b's slot")
+        b.testHookBeforeInflightWait = { reachedWait.fulfill() }
+        let returned = expectation(description: "composite returned")
+        DispatchQueue.global().async {
+            VRMRenderer.drawComposite(renderers: [a, b], to: targets.0, depth: targets.1,
+                                      commandBuffer: cb, renderPassDescriptor: targets.2)
+            returned.fulfill()
+        }
+        await fulfillment(of: [reachedWait], timeout: 30)
+
+        for model in models {
+            XCTAssertTrue(Self.canLock(model, within: 5), "A blocked composite must not hold a model lock")
+        }
+
+        for _ in 0..<VRMRenderer.maxBufferedFrames { b.inflightSemaphore.signal() }
+        await fulfillment(of: [returned], timeout: 30)
+        cb.commit()
+        await cb.completed()
+        XCTAssertNil(cb.error)
+        for renderer in [a, b] {
+            XCTAssertEqual(Self.availableSlots(renderer), VRMRenderer.maxBufferedFrames)
+        }
+    }
+
+    func testSkippedRendererReturnsItsSlot() async throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal not available") }
+        let a = try await makeRenderer(device: device)
+        let broken = try await makeRenderer(device: device)
+        broken.opaquePipelineState = nil
+        XCTAssertFalse(broken.pipelinesReadyForDraw())
+        try await assertSlotsBalance([a, broken])
+    }
+
+    func testRenderEncoderFailureReturnsEverySlot() async throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal not available") }
+        let a = try await makeRenderer(device: device)
+        let b = try await makeRenderer(device: device)
+        b.testHookFailCompositeRenderEncoder = true
+        try await assertSlotsBalance([a, b])
+        b.testHookFailCompositeRenderEncoder = false
+        try await assertSlotsBalance([a, b])
     }
 
     func testCompositeReturnsEveryInFlightSlot() async throws {
@@ -132,13 +188,24 @@ final class CompositeModelLockTests: XCTestCase {
     }
 
     private static func availableSlots(_ renderer: VRMRenderer) -> Int {
+        let taken = takeSlots(renderer)
+        for _ in 0..<taken { renderer.inflightSemaphore.signal() }
+        return taken
+    }
+
+    private static func takeSlots(_ renderer: VRMRenderer) -> Int {
         var taken = 0
         while taken <= VRMRenderer.maxBufferedFrames,
               renderer.inflightSemaphore.wait(timeout: .now() + (taken < VRMRenderer.maxBufferedFrames ? 5 : 0)) == .success {
             taken += 1
         }
-        for _ in 0..<taken { renderer.inflightSemaphore.signal() }
         return taken
+    }
+
+    private static func canLock(_ model: VRMModel, within seconds: TimeInterval) -> Bool {
+        let acquired = model.lock.lock(before: Date(timeIntervalSinceNow: seconds))
+        if acquired { model.lock.unlock() }
+        return acquired
     }
 
     private static func lockIsFree(_ model: VRMModel) -> Bool {
