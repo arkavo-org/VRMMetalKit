@@ -12,6 +12,7 @@ maintainer-level context.
 ## Contents
 
 - `adr/` — Architecture Decision Records
+- `ARKAVO_HAIR_STRANDS.md` — `ARKAVO_hair_strands` wire format, validation, and cosmetic override precedence
 - `ARKitIntegration.md`, `SHADERS.md`, `SpringBonePhysicsGuide.md`, etc. — subsystem deep-dives
 - `*_REPORT.md` — performance and test-coverage snapshots
 - `*_PLAN.md` — internal implementation plans

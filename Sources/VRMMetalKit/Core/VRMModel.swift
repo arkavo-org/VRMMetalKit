@@ -20,6 +20,19 @@ import simd
 import Metal
 import Synchronization
 
+/// Non-fatal diagnostic recorded while loading an optional glTF or VRM extension payload.
+public struct VRMLoadDiagnostic: Equatable, Hashable, Sendable {
+    /// glTF/VRM extension name associated with the diagnostic (for example `"ARKAVO_hair_strands"`).
+    public let extensionName: String
+    /// Human-readable description of why the optional payload was skipped or adjusted.
+    public let message: String
+
+    public init(extensionName: String, message: String) {
+        self.extensionName = extensionName
+        self.message = message
+    }
+}
+
 /// A loaded VRM avatar with GPU-resident geometry, materials, and runtime state.
 ///
 /// `VRMModel` is the central type produced by ``load(from:device:options:)``
@@ -377,8 +390,18 @@ public final class VRMModel: VRMSceneContent, @unchecked Sendable {
     /// and ``attachSkinned(_:options:)``.
     public internal(set) var attachments: [VRMAttachmentInstance] = []
 
-    /// Live mounted Ultra-tier GPU strand hairstyles managed by ``attachHairStrands(_:options:)``.
+    /// Live mounted Ultra-tier GPU strand hairstyles managed by ``attachHairStrands(_:options:)``
+    /// and embedded `ARKAVO_hair_strands` extension payloads.
     public internal(set) var hairStrandInstances: [VRMHairStrandInstance] = []
+
+    /// Handle of the GPU strand hairstyle automatically mounted from the VRM's optional
+    /// `extensions.ARKAVO_hair_strands` payload, if present and valid.
+    public internal(set) var embeddedHairStrandHandle: VRMHairStrandHandle?
+
+    /// Non-fatal diagnostics recorded while loading optional extension payloads on this model.
+    public internal(set) var loadDiagnostics: [VRMLoadDiagnostic] = []
+
+    internal var embeddedHairStrandSuppressors: Set<VRMAttachmentHandle> = []
 
     internal var attachmentMorphRevision: UInt64 = 0
 
@@ -1110,6 +1133,10 @@ public final class VRMModel: VRMSceneContent, @unchecked Sendable {
             await context?.updatePhase(.initializingPhysics, progress: 1.0)
         }
 
+        // Parse, validate, and mount optional embedded ARKAVO_hair_strands guides once the
+        // final node graph, humanoid, and SpringBone setup are available.
+        model.loadEmbeddedHairStrands(from: document, limits: limits)
+
         // All meshes/primitives are now populated; pre-compute the model AABB so
         // subsequent reads from any thread hit the cached value (#153).
         model.finalizeModelLocalBounds()
@@ -1609,12 +1636,19 @@ public final class VRMModel: VRMSceneContent, @unchecked Sendable {
             clonedMaterials.append(VRMMaterial(cloning: material, remapTexture: remapTexture))
         }
 
+        // Reconstruct base visibility on cloned instances by removing transient hiding applied
+        // by equipped cosmetics or strand replacements on the source blueprint.
+        let cosmeticHiddenPrimKeys = hostHairOwnedPrimitiveKeysLocked()
+
         var clonedMeshes: [VRMMesh] = []
         clonedMeshes.reserveCapacity(meshes.count)
-        for mesh in meshes {
+        for (meshIndex, mesh) in meshes.enumerated() {
             let copy = VRMMesh(name: mesh.name)
-            copy.primitives = mesh.primitives.map { prim in
+            copy.primitives = mesh.primitives.enumerated().map { primIndex, prim in
                 let p = prim.cloneSharingGPUBuffers()
+                if cosmeticHiddenPrimKeys.contains("\(meshIndex):\(primIndex)") {
+                    p.isHidden = false
+                }
                 if p.firstPersonHiddenFlags.isEmpty {
                     p.firstPersonHiddenFlagsBuffer = prim.firstPersonHiddenFlagsBuffer
                 }
@@ -1676,6 +1710,7 @@ public final class VRMModel: VRMSceneContent, @unchecked Sendable {
         clone.meshes = clonedMeshes
         clone.nodes = clonedNodes
         clone.skins = clonedSkins
+        clone.loadDiagnostics = loadDiagnostics
         clone.buildNodeLookupTable()
         clone.updateNodeTransformsHierarchyOnly()
         clone.finalizeModelLocalBounds()
@@ -1691,6 +1726,20 @@ public final class VRMModel: VRMSceneContent, @unchecked Sendable {
                         ? (springBoneColliderAugmentationRequested ? .synthesize : .omit)
                         : .keep
                 )
+            }
+        }
+
+        if let embeddedHandle = embeddedHairStrandHandle,
+           let embeddedInstance = hairStrandInstances.first(where: { $0.handle == embeddedHandle }) {
+            let mountedHandle = clone.mountEmbeddedHairStrands(
+                embeddedInstance.asset,
+                style: embeddedInstance.style,
+                transform: embeddedInstance.transform,
+                firstPersonFlag: embeddedInstance.firstPersonFlag,
+                precomputedIBMs: embeddedInstance.jointInverseBindMatrices
+            )
+            if let mountedHandle, embeddedInstance.isHidden {
+                _ = clone.setHairStrandsHidden(true, for: mountedHandle)
             }
         }
 

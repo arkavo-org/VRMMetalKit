@@ -29,15 +29,18 @@ public enum VRMSkeletonRemapper {
         guard !lower.isEmpty else { return nil }
 
         let tokens = lower.split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init)
+        let wordTokens = splitWordTokens(stripped)
         let compact = tokens.joined()
 
         // Strictly exclude VRoid secondary physics bones (e.g. J_Sec_L_Arm_01) and rig helpers.
         if lower.hasPrefix("j_sec") || lower.contains("_sec_")
-            || (tokens.count >= 2 && tokens[0] == "j" && tokens[1] == "sec") {
+            || (tokens.count >= 2 && tokens[0] == "j" && tokens[1] == "sec")
+            || (wordTokens.count >= 2 && wordTokens[0] == "j" && wordTokens[1] == "sec") {
             return nil
         }
-        let excludedHelpers: Set<String> = ["end", "nub", "ik", "fk"]
-        if tokens.contains(where: { excludedHelpers.contains($0) }) {
+        let excludedHelpers: Set<String> = ["end", "nub", "twist", "roll", "ik", "fk"]
+        if tokens.contains(where: { excludedHelpers.contains($0) })
+            || wordTokens.contains(where: { excludedHelpers.contains($0) }) {
             return nil
         }
         if compact.hasSuffix("headtop") || compact.hasSuffix("nub") {
@@ -60,7 +63,7 @@ public enum VRMSkeletonRemapper {
             if compact.contains("eye") && !compact.contains("brow") && !compact.contains("lash") && !compact.contains("lid") {
                 return isLeft ? .leftEye : .rightEye
             }
-            if let finger = resolveFingerBone(compact: compact, tokens: tokens, isLeft: isLeft) {
+            if let finger = resolveFingerBone(wordTokens: wordTokens, isLeft: isLeft) {
                 return finger
             }
         }
@@ -70,10 +73,75 @@ public enum VRMSkeletonRemapper {
     }
 
     internal static func isSecondaryBoneName(_ name: String) -> Bool {
-        let lower = stripNamespace(name).lowercased()
+        let stripped = stripNamespace(name)
+        let lower = stripped.lowercased()
         let tokens = lower.split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init)
+        let wordTokens = splitWordTokens(stripped)
         return lower.hasPrefix("j_sec") || lower.contains("_sec_")
             || (tokens.count >= 2 && tokens[0] == "j" && tokens[1] == "sec")
+            || (wordTokens.count >= 2 && wordTokens[0] == "j" && wordTokens[1] == "sec")
+    }
+
+    internal static func isSecondaryHairOrApparelName(_ name: String) -> Bool {
+        let wordTokens = splitWordTokens(stripNamespace(name))
+        return wordTokens.contains(where: { nonFingerContextTokens.contains($0) })
+    }
+
+    internal static func isFingerBone(_ bone: VRMHumanoidBone) -> Bool {
+        switch bone {
+        case .leftThumbMetacarpal, .leftThumbProximal, .leftThumbDistal,
+             .leftIndexProximal, .leftIndexIntermediate, .leftIndexDistal,
+             .leftMiddleProximal, .leftMiddleIntermediate, .leftMiddleDistal,
+             .leftRingProximal, .leftRingIntermediate, .leftRingDistal,
+             .leftLittleProximal, .leftLittleIntermediate, .leftLittleDistal,
+             .rightThumbMetacarpal, .rightThumbProximal, .rightThumbDistal,
+             .rightIndexProximal, .rightIndexIntermediate, .rightIndexDistal,
+             .rightMiddleProximal, .rightMiddleIntermediate, .rightMiddleDistal,
+             .rightRingProximal, .rightRingIntermediate, .rightRingDistal,
+             .rightLittleProximal, .rightLittleIntermediate, .rightLittleDistal:
+            return true
+        default:
+            return false
+        }
+    }
+
+    internal static func isSameSideArmOrFingerAncestor(_ ancestor: VRMHumanoidBone, forFinger finger: VRMHumanoidBone) -> Bool {
+        let isLeftFinger: Bool
+        switch finger {
+        case .leftThumbMetacarpal, .leftThumbProximal, .leftThumbDistal,
+             .leftIndexProximal, .leftIndexIntermediate, .leftIndexDistal,
+             .leftMiddleProximal, .leftMiddleIntermediate, .leftMiddleDistal,
+             .leftRingProximal, .leftRingIntermediate, .leftRingDistal,
+             .leftLittleProximal, .leftLittleIntermediate, .leftLittleDistal:
+            isLeftFinger = true
+        default:
+            isLeftFinger = false
+        }
+        if isLeftFinger {
+            switch ancestor {
+            case .leftShoulder, .leftUpperArm, .leftLowerArm, .leftHand,
+                 .leftThumbMetacarpal, .leftThumbProximal, .leftThumbDistal,
+                 .leftIndexProximal, .leftIndexIntermediate, .leftIndexDistal,
+                 .leftMiddleProximal, .leftMiddleIntermediate, .leftMiddleDistal,
+                 .leftRingProximal, .leftRingIntermediate, .leftRingDistal,
+                 .leftLittleProximal, .leftLittleIntermediate, .leftLittleDistal:
+                return true
+            default:
+                return false
+            }
+        } else {
+            switch ancestor {
+            case .rightShoulder, .rightUpperArm, .rightLowerArm, .rightHand,
+                 .rightThumbMetacarpal, .rightThumbProximal, .rightThumbDistal,
+                 .rightIndexProximal, .rightIndexIntermediate, .rightIndexDistal,
+                 .rightMiddleProximal, .rightMiddleIntermediate, .rightMiddleDistal,
+                 .rightRingProximal, .rightRingIntermediate, .rightRingDistal,
+                 .rightLittleProximal, .rightLittleIntermediate, .rightLittleDistal:
+                return true
+            default:
+                return false
+            }
+        }
     }
 
     private static func stripNamespace(_ name: String) -> String {
@@ -84,6 +152,41 @@ public enum VRMSkeletonRemapper {
         if let colon = result.lastIndex(of: ":") {
             result = String(result[result.index(after: colon)...])
         }
+        return result
+    }
+
+    /// Splits a namespace-stripped node name into lowercase word and number tokens along
+    /// delimiter, camelCase, and letter/digit boundaries.
+    private static func splitWordTokens(_ stripped: String) -> [String] {
+        let chars = Array(stripped)
+        var result: [String] = []
+        var current: [Character] = []
+
+        func flush() {
+            if !current.isEmpty {
+                result.append(String(current).lowercased())
+                current.removeAll(keepingCapacity: true)
+            }
+        }
+
+        for i in chars.indices {
+            let ch = chars[i]
+            guard ch.isLetter || ch.isNumber else {
+                flush()
+                continue
+            }
+            if let prev = current.last {
+                let splitLetterDigit = prev.isLetter != ch.isLetter
+                let splitCamel = prev.isLowercase && ch.isUppercase
+                let splitAcronymEnd = prev.isUppercase && ch.isUppercase
+                    && (i + 1 < chars.count) && chars[i + 1].isLowercase
+                if splitLetterDigit || splitCamel || splitAcronymEnd {
+                    flush()
+                }
+            }
+            current.append(ch)
+        }
+        flush()
         return result
     }
 
@@ -105,62 +208,182 @@ public enum VRMSkeletonRemapper {
             || tokens.contains("r")
     }
 
+    private enum FingerKind {
+        case thumb, index, middle, ring, little
+    }
+
+    private enum NamedPhalanx {
+        case metacarpal
+        case proximal
+        case intermediate
+        case distal
+    }
+
+    private static let nonFingerContextTokens: Set<String> = [
+        "hair", "fringe", "bang", "bangs", "ponytail", "twintail", "braid", "ahoge",
+        "skirt", "coat", "cape", "dress", "ribbon", "cloth", "collar", "sleeve",
+        "scarf", "tie", "bow", "tassel", "strap", "lace", "chain", "spring",
+        "ear", "earring", "tail", "wing", "string", "drawstring", "ringlet",
+    ]
+
+    private static func matchFingerKind(_ token: String) -> FingerKind? {
+        switch token {
+        case "thumb": return .thumb
+        case "index": return .index
+        case "middle": return .middle
+        case "ring": return .ring
+        case "little", "pinky": return .little
+        default: return nil
+        }
+    }
+
+    private static func matchNamedPhalanx(_ token: String) -> NamedPhalanx? {
+        switch token {
+        case "metacarpal": return .metacarpal
+        case "proximal": return .proximal
+        case "intermediate", "mid": return .intermediate
+        case "distal": return .distal
+        default: return nil
+        }
+    }
+
     private static func resolveFingerBone(
-        compact: String,
-        tokens: [String],
+        wordTokens: [String],
         isLeft: Bool
     ) -> VRMHumanoidBone? {
-        let phalanx: Int // 1 = proximal/metacarpal, 2 = intermediate/proximal(thumb), 3 = distal
-        if compact.contains("distal") || compact.hasSuffix("3") || tokens.last == "3" {
-            phalanx = 3
-        } else if compact.contains("intermediate") || compact.contains("mid") && !compact.contains("middle")
-            || compact.hasSuffix("2") || tokens.last == "2" {
-            phalanx = 2
-        } else if compact.contains("metacarpal") || compact.contains("proximal")
-            || compact.hasSuffix("1") || tokens.last == "1" {
-            phalanx = 1
-        } else {
+        guard !wordTokens.isEmpty else { return nil }
+        if wordTokens.contains(where: { nonFingerContextTokens.contains($0) }) {
             return nil
         }
 
-        if compact.contains("thumb") {
-            if compact.contains("metacarpal") || phalanx == 1 {
-                return isLeft ? .leftThumbMetacarpal : .rightThumbMetacarpal
-            } else if compact.contains("proximal") || phalanx == 2 {
-                return isLeft ? .leftThumbProximal : .rightThumbProximal
-            } else {
-                return isLeft ? .leftThumbDistal : .rightThumbDistal
+        var matchedFinger: (kind: FingerKind, tokenIndex: Int)?
+        var namedPhalanx: NamedPhalanx?
+
+        let gluedPrefixes = ["left", "right", "hand", "finger"]
+        let gluedPhalanxSuffixes: [(String, NamedPhalanx)] = [
+            ("metacarpal", .metacarpal),
+            ("intermediate", .intermediate),
+            ("proximal", .proximal),
+            ("distal", .distal),
+            ("mid", .intermediate),
+        ]
+
+        for (idx, rawToken) in wordTokens.enumerated() {
+            if let phalanx = matchNamedPhalanx(rawToken) {
+                namedPhalanx = phalanx
+                continue
+            }
+            if let directKind = matchFingerKind(rawToken) {
+                matchedFinger = (directKind, idx)
+                continue
+            }
+
+            // Handle all-lowercase compound finger names (e.g. "lefthandring", "ringfinger", "ringdistal")
+            // without matching arbitrary substrings like "fringe", "spring", or "earring".
+            var core = rawToken
+            var strippedAny = true
+            while strippedAny {
+                strippedAny = false
+                for prefix in gluedPrefixes where core.hasPrefix(prefix) && core.count > prefix.count {
+                    core.removeFirst(prefix.count)
+                    strippedAny = true
+                }
+            }
+            var suffixPhalanx: NamedPhalanx?
+            if matchFingerKind(core) == nil {
+                for (suffix, phalanx) in gluedPhalanxSuffixes where core.hasSuffix(suffix) && core.count > suffix.count {
+                    core.removeLast(suffix.count)
+                    suffixPhalanx = phalanx
+                    break
+                }
+            }
+            if core.hasSuffix("finger") && core.count > "finger".count {
+                core.removeLast("finger".count)
+            }
+            if let kind = matchFingerKind(core) {
+                matchedFinger = (kind, idx)
+                if let suffixPhalanx {
+                    namedPhalanx = suffixPhalanx
+                }
             }
         }
-        if compact.contains("index") {
-            switch phalanx {
+
+        guard let (fingerKind, fingerIndex) = matchedFinger else {
+            return nil
+        }
+
+        var numericPhalanx: Int?
+        if namedPhalanx == nil {
+            for tok in wordTokens[(fingerIndex + 1)...] where tok.allSatisfy(\.isNumber) {
+                guard tok.count <= 2, let value = Int(tok), (1...3).contains(value) else {
+                    return nil
+                }
+                numericPhalanx = value
+                break
+            }
+        }
+
+        guard namedPhalanx != nil || numericPhalanx != nil else {
+            return nil
+        }
+
+        switch fingerKind {
+        case .thumb:
+            if let namedPhalanx {
+                switch namedPhalanx {
+                case .metacarpal:
+                    return isLeft ? .leftThumbMetacarpal : .rightThumbMetacarpal
+                case .proximal, .intermediate:
+                    return isLeft ? .leftThumbProximal : .rightThumbProximal
+                case .distal:
+                    return isLeft ? .leftThumbDistal : .rightThumbDistal
+                }
+            }
+            switch numericPhalanx {
+            case 1: return isLeft ? .leftThumbMetacarpal : .rightThumbMetacarpal
+            case 2: return isLeft ? .leftThumbProximal : .rightThumbProximal
+            default: return isLeft ? .leftThumbDistal : .rightThumbDistal
+            }
+
+        case .index:
+            switch resolvedThreeBonePhalanx(named: namedPhalanx, numeric: numericPhalanx) {
             case 1: return isLeft ? .leftIndexProximal : .rightIndexProximal
             case 2: return isLeft ? .leftIndexIntermediate : .rightIndexIntermediate
             default: return isLeft ? .leftIndexDistal : .rightIndexDistal
             }
-        }
-        if compact.contains("middle") {
-            switch phalanx {
+
+        case .middle:
+            switch resolvedThreeBonePhalanx(named: namedPhalanx, numeric: numericPhalanx) {
             case 1: return isLeft ? .leftMiddleProximal : .rightMiddleProximal
             case 2: return isLeft ? .leftMiddleIntermediate : .rightMiddleIntermediate
             default: return isLeft ? .leftMiddleDistal : .rightMiddleDistal
             }
-        }
-        if compact.contains("ring") {
-            switch phalanx {
+
+        case .ring:
+            switch resolvedThreeBonePhalanx(named: namedPhalanx, numeric: numericPhalanx) {
             case 1: return isLeft ? .leftRingProximal : .rightRingProximal
             case 2: return isLeft ? .leftRingIntermediate : .rightRingIntermediate
             default: return isLeft ? .leftRingDistal : .rightRingDistal
             }
-        }
-        if compact.contains("little") || compact.contains("pinky") {
-            switch phalanx {
+
+        case .little:
+            switch resolvedThreeBonePhalanx(named: namedPhalanx, numeric: numericPhalanx) {
             case 1: return isLeft ? .leftLittleProximal : .rightLittleProximal
             case 2: return isLeft ? .leftLittleIntermediate : .rightLittleIntermediate
             default: return isLeft ? .leftLittleDistal : .rightLittleDistal
             }
         }
-        return nil
+    }
+
+    private static func resolvedThreeBonePhalanx(named: NamedPhalanx?, numeric: Int?) -> Int {
+        if let named {
+            switch named {
+            case .metacarpal, .proximal: return 1
+            case .intermediate: return 2
+            case .distal: return 3
+            }
+        }
+        return numeric ?? 1
     }
 
     /// Computes a node's immutable bind-pose world matrix from `initialTranslation`,
@@ -240,6 +463,15 @@ extension VRMModel {
         _ asset: VRMCosmeticAsset,
         options: VRMAttachmentOptions = VRMAttachmentOptions()
     ) throws -> VRMAttachmentHandle {
+        try attachSkinnedInternal(asset, options: options, beforeLimitCheckLocked: nil, onCommitLocked: nil)
+    }
+
+    internal func attachSkinnedInternal(
+        _ asset: VRMCosmeticAsset,
+        options: VRMAttachmentOptions,
+        beforeLimitCheckLocked: ((VRMAttachmentHandle) -> Void)?,
+        onCommitLocked: ((VRMAttachmentInstance) -> Void)?
+    ) throws -> VRMAttachmentHandle {
         // Snapshot immutable host skeleton metadata under a brief lock.
         struct HostBoneSnapshot {
             let boneToNode: [VRMHumanoidBone: VRMNode]
@@ -255,6 +487,21 @@ extension VRMModel {
             var normalizedNameToNode: [String: VRMNode] = [:]
             var bindWorlds: [ObjectIdentifier: float4x4] = [:]
 
+            var hostSpringNodeIDs = Set<ObjectIdentifier>()
+            if let hostSB = springBone {
+                var stack: [VRMNode] = []
+                for spring in hostSB.springs {
+                    for j in spring.joints where j.node >= 0 && j.node < nodes.count {
+                        stack.append(nodes[j.node])
+                    }
+                }
+                while let current = stack.popLast() {
+                    if hostSpringNodeIDs.insert(ObjectIdentifier(current)).inserted {
+                        stack.append(contentsOf: current.children)
+                    }
+                }
+            }
+
             if let humanoid {
                 for (bone, entry) in humanoid.humanBones where entry.node >= 0 && entry.node < nodes.count {
                     let node = nodes[entry.node]
@@ -263,7 +510,10 @@ extension VRMModel {
                 }
             }
             for node in nodes {
-                if let name = node.name {
+                // Exclude host SpringBone secondary joints from normalized name fallback so
+                // cosmetics never hijack the host's own hair/skirt physics chains.
+                if hostSpringNodeIDs.contains(ObjectIdentifier(node)) { continue }
+                if let name = node.name, !VRMSkeletonRemapper.isSecondaryBoneName(name) {
                     let key = name.lowercased()
                         .replacingOccurrences(of: "_", with: "")
                         .replacingOccurrences(of: ".", with: "")
@@ -312,6 +562,30 @@ extension VRMModel {
             }
         }
 
+        // Guard explicitly declared SpringBone secondary joints (and their non-humanoid
+        // subtrees) before heuristic or host-name inference so ambiguous bone names stay
+        // bound to their authored parent and SpringBone chains.
+        var explicitSecondaryNodeIDs = Set<ObjectIdentifier>()
+        if let sb = cloned.springBone {
+            var visited = Set<ObjectIdentifier>()
+            var stack: [VRMNode] = []
+            for spring in sb.springs {
+                for joint in spring.joints where joint.node >= 0 && joint.node < cloned.nodes.count {
+                    stack.append(cloned.nodes[joint.node])
+                }
+            }
+            while let current = stack.popLast() {
+                let id = ObjectIdentifier(current)
+                guard visited.insert(id).inserted else { continue }
+                if assetIndexToBone[current.index] == nil {
+                    explicitSecondaryNodeIDs.insert(id)
+                }
+                for child in current.children where assetIndexToBone[child.index] == nil {
+                    stack.append(child)
+                }
+            }
+        }
+
         // Resolve each cloned asset node to a target host node (when mapped).
         var mappedHostNodeByAssetNode: [ObjectIdentifier: VRMNode] = [:]
         var mappedBoneByAssetNode: [ObjectIdentifier: VRMHumanoidBone] = [:]
@@ -325,13 +599,45 @@ extension VRMModel {
             return computed
         }
 
+        // Order cloned nodes topologically (parents before children) so structural
+        // ancestry checks can inspect already-resolved parent mappings.
+        var orderedNodes: [VRMNode] = []
+        orderedNodes.reserveCapacity(cloned.nodes.count)
+        var visitedOrder = Set<ObjectIdentifier>()
+        func visitTopo(_ node: VRMNode) {
+            let id = ObjectIdentifier(node)
+            guard visitedOrder.insert(id).inserted else { return }
+            if let parent = node.parent {
+                visitTopo(parent)
+            }
+            orderedNodes.append(node)
+        }
         for node in cloned.nodes {
+            visitTopo(node)
+        }
+
+        func nearestMappedBoneAncestor(of node: VRMNode) -> VRMHumanoidBone? {
+            var cursor = node.parent
+            while let current = cursor {
+                if let bone = mappedBoneByAssetNode[ObjectIdentifier(current)] {
+                    return bone
+                }
+                cursor = current.parent
+            }
+            return nil
+        }
+
+        for node in orderedNodes {
             let nodeID = ObjectIdentifier(node)
             // 1. Authoritative asset.humanoid mapping.
             if let bone = assetIndexToBone[node.index],
                let hostNode = hostSnapshot.boneToNode[bone] {
                 mappedHostNodeByAssetNode[nodeID] = hostNode
                 mappedBoneByAssetNode[nodeID] = bone
+                continue
+            }
+            // Never infer humanoid or host-name bindings for explicitly declared secondary nodes.
+            if explicitSecondaryNodeIDs.contains(nodeID) {
                 continue
             }
             guard let name = node.name, !name.isEmpty else { continue }
@@ -342,11 +648,21 @@ extension VRMModel {
             // 2. Extended heuristicBone (torso, limbs, fingers, eyes; J_Sec_* excluded).
             if let bone = VRMSkeletonRemapper.heuristicBone(forNodeName: name),
                let hostNode = hostSnapshot.boneToNode[bone] {
+                // Structural guard: only accept heuristic finger mappings when the node either
+                // has no mapped ancestor or descends from the same-side arm/hand/finger chain.
+                if VRMSkeletonRemapper.isFingerBone(bone),
+                   let ancestorBone = nearestMappedBoneAncestor(of: node),
+                   !VRMSkeletonRemapper.isSameSideArmOrFingerAncestor(ancestorBone, forFinger: bone) {
+                    continue
+                }
                 mappedHostNodeByAssetNode[nodeID] = hostNode
                 mappedBoneByAssetNode[nodeID] = bone
                 continue
             }
-            // 3. Direct normalized host bone name match.
+            // 3. Direct normalized host bone name match (skip secondary hair/apparel names).
+            if VRMSkeletonRemapper.isSecondaryHairOrApparelName(name) {
+                continue
+            }
             let norm = name.lowercased()
                 .replacingOccurrences(of: "_", with: "")
                 .replacingOccurrences(of: ".", with: "")
@@ -563,20 +879,42 @@ extension VRMModel {
             }
         }
 
+        // Identify ancestors of any mapped humanoid node so intermediary unmapped
+        // container roots (e.g. Armature) are never hijacked as secondary roots.
+        var ancestorsOfMappedNodes = Set<ObjectIdentifier>()
+        for node in cloned.nodes where mappedHostNodeByAssetNode[ObjectIdentifier(node)] != nil {
+            var cursor = node.parent
+            while let current = cursor {
+                if !ancestorsOfMappedNodes.insert(ObjectIdentifier(current)).inserted { break }
+                cursor = current.parent
+            }
+        }
+
+        // For each unmapped skin or SpringBone joint, walk upward through intermediary
+        // unmapped transform nodes (e.g. Head -> HairPivot -> Hair_Fringe_L_1) BEFORE
+        // mutating any parent links, so children never walk into already-reparented host nodes.
+        let clonedNodeIDs = Set(cloned.nodes.map(ObjectIdentifier.init))
+        var pendingSecondaryRoots: [(root: VRMNode, newParent: VRMNode)] = []
         for node in cloned.nodes {
             let id = ObjectIdentifier(node)
             guard unmappedJointIDs.contains(id) else { continue }
-            // Check if this node's parent is mapped or nil (i.e. it is a secondary root).
-            let parentIsMappedOrNil: Bool
-            if let p = node.parent {
-                parentIsMappedOrNil = mappedHostNodeByAssetNode[ObjectIdentifier(p)] != nil
-            } else {
-                parentIsMappedOrNil = true
+            var rootCandidate = node
+            var walkVisited = Set<ObjectIdentifier>([id])
+            while let p = rootCandidate.parent {
+                let pID = ObjectIdentifier(p)
+                guard clonedNodeIDs.contains(pID), walkVisited.insert(pID).inserted else { break }
+                if mappedHostNodeByAssetNode[pID] != nil || ancestorsOfMappedNodes.contains(pID) {
+                    break
+                }
+                rootCandidate = p
             }
-            guard parentIsMappedOrNil else { continue }
-            guard secondaryRootSet.insert(id).inserted else { continue }
+            let rootID = ObjectIdentifier(rootCandidate)
+            guard secondaryRootSet.insert(rootID).inserted else { continue }
+            let newParent = nearestMappedHostAncestor(of: rootCandidate) ?? pivotNode
+            pendingSecondaryRoots.append((root: rootCandidate, newParent: newParent))
+        }
 
-            let newParent = nearestMappedHostAncestor(of: node) ?? pivotNode
+        for (rootCandidate, newParent) in pendingSecondaryRoots {
             let newParentBind: float4x4
             if newParent === pivotNode {
                 newParentBind = hostSnapshot.anchorRootNode.map { hostBindWorld(for: $0) } ?? matrix_identity_float4x4
@@ -585,12 +923,12 @@ extension VRMModel {
             }
 
             // Detach from cloned parent's children list and attach offline to host parent.
-            if let oldParent = node.parent {
-                oldParent.children.removeAll { $0 === node }
+            if let oldParent = rootCandidate.parent {
+                oldParent.children.removeAll { $0 === rootCandidate }
             }
-            node.setParentOffline(newParent)
-            secondaryRoots.append(node)
-            collectSecondarySubtreeBind(root: node, parentTargetBind: newParentBind, isRoot: true)
+            rootCandidate.setParentOffline(newParent)
+            secondaryRoots.append(rootCandidate)
+            collectSecondarySubtreeBind(root: rootCandidate, parentTargetBind: newParentBind, isRoot: true)
         }
 
         // Remap every cloned skin's joints and compute adapted inverse bind matrices:
@@ -665,7 +1003,14 @@ extension VRMModel {
             : nil
 
         try withLock {
-            try validateCumulativeLimitsLocked(adding: asset, limits: options.limits)
+            beforeLimitCheckLocked?(handle)
+            do {
+                try validateCumulativeLimitsLocked(adding: asset, limits: options.limits)
+            } catch {
+                // Roll back any provisional pre-limit state registered for this handle.
+                _ = hiddenHostHairRecords.removeValue(forKey: handle)
+                throw error
+            }
 
             let instance = VRMAttachmentInstance(
                 handle: handle,
@@ -698,6 +1043,8 @@ extension VRMModel {
                     weightThreshold: options.bodyMaskWeightThreshold
                 )
             }
+
+            onCommitLocked?(instance)
 
             bumpTopologyRevisionLocked()
             if !cloned.skins.isEmpty {

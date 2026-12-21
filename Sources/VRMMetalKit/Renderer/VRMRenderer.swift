@@ -256,6 +256,20 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
         ensureHairStrandSystemIfNeeded()?.isMeshShaderSupported ?? false
     }
 
+    internal var forceDisableMeshShaderStrands: Bool = false {
+        didSet {
+            if forceDisableMeshShaderStrands != oldValue {
+                hairStrandSystem = nil
+            }
+        }
+    }
+
+    internal var uploadedHairStrandInstanceCount: Int {
+        hairStrandSystem?.uploadedInstanceCount ?? 0
+    }
+
+    internal private(set) var lastEncodedHairStrandCount: Int = 0
+
     /// Runtime opacity of the ground contact shadow, clamped to `0...1` when drawn
     /// (seeded from ``RendererConfig/contactShadowOpacity``). Takes effect when
     /// ``RendererConfig/enableContactShadows`` is `true`.
@@ -1855,7 +1869,8 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
             library: library,
             colorPixelFormat: config.colorPixelFormat,
             sampleCount: config.sampleCount,
-            useAlphaToCoverage: config.alphaToCoverageForMASK || hairProfile.enableAlphaToCoverage
+            useAlphaToCoverage: config.alphaToCoverageForMASK || hairProfile.enableAlphaToCoverage,
+            allowMeshShaders: !forceDisableMeshShaderStrands
         )
         hairStrandSystem = system
         return system
@@ -1883,11 +1898,14 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
         if emptyFloat3Buffer == nil {
             emptyFloat3Buffer = device.makeBuffer(length: MemoryLayout<SIMD3<Float>>.stride, options: .storageModeShared)
         }
-        let strandSys = hairProfile.enableMeshShaderStrands ? ensureHairStrandSystemIfNeeded() : nil
+        let strandSys = (hairProfile.enableMeshShaderStrands && hairProfile.strandDensityScale > 0)
+            ? ensureHairStrandSystemIfNeeded()
+            : nil
+        let activeHairProfile = hairProfile
         pass.encodeLocked(
             commandBuffer: commandBuffer,
             model: model,
-            profile: hairProfile,
+            profile: activeHairProfile,
             keyLightDirection: storedLightDirections.0,
             useDQS: config.dualQuaternionSkinning,
             cameraMode: cameraMode == .firstPerson ? 1 : 0,
@@ -1904,6 +1922,7 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
                     sys.encodeShadowsLocked(
                         encoder: shadowEncoder,
                         model: model,
+                        profile: activeHairProfile,
                         shadowViewProjection: shadowVP,
                         frameSlot: slot
                     )
@@ -1964,6 +1983,9 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
         contactShadowMeshCache = nil
         hairHighlightMaterialsKey = nil
         hairProfileMaterialsKey = nil
+        if syncedModelID != ObjectIdentifier(model) {
+            hairStrandSystem?.clearAll()
+        }
         if hairQuality != .off || hairProfile != .off {
             applyHairProfileRuntimeSettings(invalidateCache: false)
         }
@@ -3187,7 +3209,7 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
                 activePreSkinnedBuffers.removeAll(keepingCapacity: true)
             }
 
-            if hairProfile.enableMeshShaderStrands && !model.hairStrandInstances.isEmpty {
+            if hairProfile.enableMeshShaderStrands && hairProfile.strandDensityScale > 0 && !model.hairStrandInstances.isEmpty {
                 var strandUniforms = uniforms
                 strandUniforms.lightDirection = storedLightDirections.0
                 strandUniforms.light1Direction = storedLightDirections.1
@@ -3226,6 +3248,8 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
                         )
                     }
                 }
+            } else if let strandSys = hairStrandSystem {
+                strandSys.clearAll()
             }
 
             if !encodeIntoExternalCompute {
@@ -3823,10 +3847,15 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
 
         refreshHairHighlightMaterials(model: model)
         refreshHairProfileMaterials(model: model)
+        lastEncodedHairStrandCount = 0
         var encodedUltraHairStrands = false
         let shouldDrawUltraHairStrands = hairProfile.enableMeshShaderStrands
             && hairProfile.strandDensityScale > 0
-            && !model.hairStrandInstances.isEmpty
+            && model.hairStrandInstances.contains(where: {
+                !$0.isEffectivelyHidden
+                    && $0.anchorNode?.isEffectivelyHidden != true
+                    && shouldRenderPrimitive(annotation: $0.firstPersonFlag, cameraMode: cameraMode)
+            })
         for index in 0..<itemsToRender.count {
             let item = itemsToRender[index]
             if shouldDrawUltraHairStrands && !encodedUltraHairStrands && item.renderOrder >= 3 {
@@ -5668,10 +5697,12 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
     ) {
         guard let strandSys = ensureHairStrandSystemIfNeeded(),
               let shadowTex = ensureHairShadowPassIfNeeded()?.effectiveShadowTexture else { return }
-        strandSys.encodeMainPassLocked(
+        let encodedCount = strandSys.encodeMainPassLocked(
             encoder: encoder,
             model: model,
             profile: hairProfile,
+            cameraMode: cameraMode,
+            useReverseZ: useReverseZ,
             viewMatrix: viewMatrix,
             projectionMatrix: projectionMatrix,
             shadowTexture: shadowTex,
@@ -5679,6 +5710,7 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
             shadowTexelSize: hairShadowPass?.activeShadowTexelSize ?? 0,
             frameSlot: currentUniformBufferIndex
         )
+        lastEncodedHairStrandCount = encodedCount
         // Clear fragment texture slot 0 so subsequent textureless MToon draws (e.g. MASK A2C
         // fallback pipelines where baseColorTexture stays live) never inherit the depth shadow map.
         encoder.setFragmentTexture(nil, index: ResourceIndices.baseColorTexture)
