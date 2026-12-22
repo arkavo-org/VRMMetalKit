@@ -62,7 +62,7 @@ final class SpringBoneReferenceIntegrationTests: XCTestCase {
         XCTAssertEqual(MemoryLayout<ReferenceChainDescGPU>.offset(of: \.airflow), 336)
         XCTAssertEqual(MemoryLayout<ReferenceChainDescGPU>.offset(of: \.windScale), 352)
 
-        XCTAssertEqual(MemoryLayout<ReferenceJointDescGPU>.stride, 256)
+        XCTAssertEqual(MemoryLayout<ReferenceJointDescGPU>.stride, 288)
         XCTAssertEqual(MemoryLayout<ReferenceJointDescGPU>.alignment, 16)
 
         XCTAssertEqual(MemoryLayout<ReferenceColliderGPU>.stride, 48)

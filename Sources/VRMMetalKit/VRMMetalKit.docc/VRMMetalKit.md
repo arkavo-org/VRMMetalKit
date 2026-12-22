@@ -247,6 +247,8 @@ Use VRMMetalKit when you need a self-contained, Metal-native avatar runtime on m
 - ``VRMSpringBone``
 - ``VRMSpring``
 - ``VRMSpringJoint``
+- ``VRMSpringBoneLimit``
+- ``VRMSpringTipTravelLimit``
 - ``VRMCollider``
 - ``VRMColliderGroup``
 - ``VRMColliderShape``

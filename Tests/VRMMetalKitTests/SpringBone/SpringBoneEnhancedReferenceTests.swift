@@ -682,7 +682,7 @@ final class SpringBoneEnhancedReferenceTests: XCTestCase {
         // Two adjacent skirt chains at x = -0.06 and x = +0.06 hanging from y = 0.8 to y = 0.6.
         // A vertical synthetic capsule sits right between them at x = 0, z = -0.01 (r = 0.025):
         // both endpoints are 60 mm away (clear), while the horizontal skirt chord cuts right through it.
-        func runRingChord(policy: VRMSpringBoneCollisionPolicy) throws -> (leftRoot: SIMD3<Float>, leftTip: SIMD3<Float>, rightRoot: SIMD3<Float>, rightTip: SIMD3<Float>) {
+        func runRingChord(policy: VRMSpringBoneCollisionPolicy, travelCap: Float? = nil) throws -> (leftRoot: SIMD3<Float>, leftTip: SIMD3<Float>, rightRoot: SIMD3<Float>, rightTip: SIMD3<Float>) {
             let model = try VRMBuilder().setSkeleton(.defaultHumanoid).build()
             model.device = device
             for n in model.nodes where n.parent == nil { n.updateWorldTransform() }
@@ -710,6 +710,9 @@ final class SpringBoneEnhancedReferenceTests: XCTestCase {
                 j0.gravityPower = 0.0
                 j0.hitRadius = 0.01
                 var sp = VRMSpring(name: name)
+                sp.tipTravelLimit = travelCap.map {
+                    VRMSpringTipTravelLimit(maxDisplacementMeters: $0, chainLengthMeters: 0.2)
+                }
                 sp.joints = [j0, VRMSpringJoint(node: tIdx)]
                 return sp
             }
@@ -774,6 +777,11 @@ final class SpringBoneEnhancedReferenceTests: XCTestCase {
         XCTAssertGreaterThan(enh.leftTip.z, 0.02, "Left skirt tip must clear the capsule via ring-chord pass")
         XCTAssertGreaterThan(enh.rightTip.z, 0.02, "Right skirt tip must clear the capsule via ring-chord pass")
         XCTAssertEqual(enh.leftTip.z, enh.rightTip.z, accuracy: 1e-4, "Symmetric chord push must be race-free and symmetric")
+
+        // The chord pass moves tips after the main step, so it has to respect the chain travel cap too.
+        let capped = try runRingChord(policy: .enhanced, travelCap: 0.01)
+        XCTAssertEqual(simd_distance(capped.leftTip, [-0.06, 0.6, 0]), 0.01, accuracy: 2e-4)
+        XCTAssertEqual(simd_distance(capped.rightTip, [0.06, 0.6, 0]), 0.01, accuracy: 2e-4)
     }
 
     func testCrossLevelRingNeighborsAreSanitizedAndNeverReadUninitializedMemory() throws {

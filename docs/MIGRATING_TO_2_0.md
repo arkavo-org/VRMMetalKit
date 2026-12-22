@@ -161,6 +161,8 @@ For Muse, pass locomotion in metres per second, drive the wind phase once per fr
   ```swift
   SphereCollider(center: c, radius: r, groupMask: 1 << 3)   // was groupIndex: 3
   ```
+- Limits stored in the file now apply at load: `VRMC_springBone_limit` through `VRMSpringJoint.limit`, and VRMAuthorKit's `extras.springTravelLimits` through `VRMSpring.tipTravelLimit`. Entries in `springBoneChainTravelLimits` replace the second.
+- VRM 1.0 joints that omit `dragForce` load with the specification default of 0.5. They loaded with 0.4 before. VRM 0.x is unchanged.
 - New: `VRMRenderer.commitSpringBoneChanges(warmupNewChainSteps:limits:)`, `VRMModelEditor.replaceSpringBone`, `VRMCosmeticColliderBinding`.
 
 ## ARKit, audio and VMC

@@ -139,6 +139,14 @@ Set ``VRMRenderer/characterVelocity`` to the character's world-space locomotion 
 
 Hosts that drive their own locomotion wind curve can opt out via `renderer.springBoneLocomotionAirflowMode = .disabled` (keeping acceleration inertia and ambient wind), or tune the curve with `.custom(VRMSpringBoneLocomotionAirflow(...))`. Raw `.vrm1Reference` playback ignores ambient wind, `characterVelocity`, locomotion airflow, and `dragMultiplier`.
 
+## Limits stored in the file
+
+The loader reads joint limits from `VRMC_springBone_limit` 1.0 into ``VRMSpringJoint/limit``. Cone, hinge and spherical limits all work, with or without a rotation. Angles are in radians, and an angle of zero allows no swing in that direction. The solver applies the limit after inertia and after each collision. It takes precedence over ``VRMSpringJoint/angleLimit``, which holds the older `VRMC_springBone_extended_collider.angleLimit` value.
+
+VRMAuthorKit can also cap how far the end of a chain moves from its rest position. The loader reads `travelLimitM` and `lengthM` from `extras.springTravelLimits` into ``VRMSpring/tipTravelLimit`` when the spring name, first node and last node match. A `travelLimitM` of zero means no cap. To hold a chain still, give each joint a cone limit of zero. The cap covers the whole chain and scales with the avatar. Joints nearer the root get a smaller share, in proportion to their distance along the chain. If a joint limit and the cap can't both be met, the cap wins. The cap also wins over colliders, so a tight cap can let a leg or arm pass through cloth.
+
+Limits work the same way on attached cosmetics. Data the loader can't use is ignored and listed in ``VRMModel/loadDiagnostics`` or ``VRMCosmeticAsset/loadDiagnostics``.
+
 ## Per-chain travel limits and solver position trace
 
 For offline tuning and bounded secondary motion, configure per-chain travel limits via ``VRMRenderer/springBoneChainTravelLimits`` (or ``VRMRenderer/setSpringBoneTravelLimit(_:forChainNamed:)``) using ``VRMSpringBoneChainTravelLimit``:
@@ -148,6 +156,8 @@ For offline tuning and bounded secondary motion, configure per-chain travel limi
 renderer.springBoneChainTravelLimits[0] = .angle(degrees: 12)
 renderer.springBoneChainTravelLimits[1] = .displacement(meters: 0.015)
 ```
+
+An entry here replaces the chain's authored `tipTravelLimit`. Assign an empty `VRMSpringBoneChainTravelLimit()` to remove the authored cap, or remove the entry to restore it. Joint limits from the file still apply. `maxDisplacementMeters` applies to each segment, so a chain with several joints can move further than that at its end.
 
 Both cadences enforce the tightest authored or runtime limit after collisions and length projection. Linear caps use the live scaled radius. Downstream cones follow the solved parent orientation.
 
@@ -218,6 +228,7 @@ the net change, including span, ring and travel constraints.
 - ``VRMSpringBoneLocomotionAirflowMode``
 - ``VRMSpringBoneWarmupDisplacement``
 - ``VRMSpringBoneChainTravelLimit``
+- ``VRMSpringTipTravelLimit``
 - ``VRMSpringBoneChainSolverSnapshot``
 - ``VRMSpringBoneSolverTraceSample``
 - ``VRMSpringBoneReferenceSegmentTrace``

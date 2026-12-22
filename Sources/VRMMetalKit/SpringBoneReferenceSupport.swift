@@ -71,6 +71,47 @@ struct ReferenceJointDescGPU: Sendable {
     var maxDisplacement: Float = 0
     var initialLocalMatrix: float4x4
     var childRelativePrefix: float4x4
+    var limitRotation: SIMD4<Float> = [0, 0, 0, 1]
+    var limitAngles: SIMD2<Float> = .zero
+    var limitType: UInt32 = 0
+    var tipTravelFraction: Float = 0
+}
+
+extension VRMSpringBoneLimit {
+    /// Matches the `kRefLimit*` constants in `SpringBoneReference.metal`.
+    var gpuType: UInt32 {
+        switch self {
+        case .cone: return 1
+        case .hinge: return 2
+        case .spherical: return 3
+        }
+    }
+
+    /// Angles clamped to the ranges in the specification: pitch, cone and hinge to π, yaw to π/2.
+    var gpuAngles: SIMD2<Float> {
+        func clamped(_ angle: Float, _ limit: Float) -> Float { angle.isNaN ? limit : min(max(angle, 0), limit) }
+        switch self {
+        case .cone(let angle, _), .hinge(let angle, _): return [clamped(angle, .pi), 0]
+        case .spherical(let pitch, let yaw, _): return [clamped(pitch, .pi), clamped(yaw, .pi / 2)]
+        }
+    }
+
+    /// Rotation from the limit's space to the joint's rest space. The default
+    /// orientation takes +Y to `boneAxis` by the shortest path, or by a half turn
+    /// about X when the bone points along -Y.
+    func gpuRotation(boneAxis: SIMD3<Float>) -> SIMD4<Float> {
+        let rotation: simd_quatf
+        switch self {
+        case .cone(_, let r), .hinge(_, let r), .spherical(_, _, let r): rotation = r
+        }
+        let toAxis = SIMD4<Float>(boneAxis.z, 0, -boneAxis.x, boneAxis.y + 1)
+        let align = simd_length(toAxis) > 1e-6
+            ? simd_quatf(vector: simd_normalize(toAxis))
+            : simd_quatf(ix: 1, iy: 0, iz: 0, r: 0)
+        let length = simd_length(rotation.vector)
+        guard length.isFinite, length > 1e-6 else { return align.vector }
+        return (align * simd_quatf(vector: rotation.vector / length)).vector
+    }
 }
 
 struct ReferenceColliderGPU: Sendable {
@@ -189,6 +230,7 @@ final class SpringBoneReferenceState: @unchecked Sendable {
     struct JointLimitMeta {
         let layoutChainIndex: Int
         let authoredAngleLimit: Float
+        let authoredTipTravelFraction: Float
     }
 
     struct RestPoseNodeSnapshot {
@@ -888,14 +930,17 @@ extension SpringBoneComputeSystem {
                     traceTailCursor += 1 + colliderCount
                 }
 
+                let authoredAngle = joint.limit == nil ? joint.angleLimit : 0
+                let authoredTipTravel = chain.tipTravelLimit?.lengthFraction ?? 0
                 let limit = chainTravelLimits[chainIdx]
                 let effectiveAngle = limit?.effectiveAngleLimit(
-                    boneLength: 0, authoredAngleLimit: joint.angleLimit
-                ) ?? joint.angleLimit
+                    boneLength: 0, authoredAngleLimit: authoredAngle
+                ) ?? authoredAngle
 
                 jointLimitMeta.append(SpringBoneReferenceState.JointLimitMeta(
                     layoutChainIndex: chainIdx,
-                    authoredAngleLimit: joint.angleLimit
+                    authoredAngleLimit: authoredAngle,
+                    authoredTipTravelFraction: authoredTipTravel
                 ))
 
                 jointDescs.append(ReferenceJointDescGPU(
@@ -914,7 +959,11 @@ extension SpringBoneComputeSystem {
                     traceTailOffset: traceTailOffset,
                     maxDisplacement: limit?.maxDisplacementMeters ?? 0,
                     initialLocalMatrix: initLocalMat,
-                    childRelativePrefix: childRelativePrefix
+                    childRelativePrefix: childRelativePrefix,
+                    limitRotation: joint.limit?.gpuRotation(boneAxis: boneAxis) ?? [0, 0, 0, 1],
+                    limitAngles: joint.limit?.gpuAngles ?? .zero,
+                    limitType: joint.limit?.gpuType ?? 0,
+                    tipTravelFraction: limit == nil ? authoredTipTravel : 0
                 ))
 
                 boneCursor += 1
@@ -1868,6 +1917,7 @@ extension SpringBoneComputeSystem {
                 boneLength: 0, authoredAngleLimit: meta.authoredAngleLimit
             ) ?? meta.authoredAngleLimit
             updated[i].maxDisplacement = limit?.maxDisplacementMeters ?? 0
+            updated[i].tipTravelFraction = limit == nil ? meta.authoredTipTravelFraction : 0
         }
         let jointBytes = MemoryLayout<ReferenceJointDescGPU>.stride * updated.count
         referenceState.jointDescsBuffer = device.makeBuffer(
