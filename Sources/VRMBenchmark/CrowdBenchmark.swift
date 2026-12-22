@@ -79,6 +79,11 @@ func runCrowdBenchmark(opts: BenchmarkOptions, device: MTLDevice,
         }
     }
 
+    // Every avatar has the same rig, so one retargeted clip serves all of them.
+    let clip = try opts.vrmaPath.map {
+        try VRMAnimationLoader.loadVRMA(from: URL(fileURLWithPath: $0), model: first)
+    }
+
     var avatars: [VRMCrowdRenderer.Avatar] = []
     for (i, model) in models.enumerated() {
         let renderer = VRMRenderer(device: device, config: config)
@@ -113,9 +118,9 @@ func runCrowdBenchmark(opts: BenchmarkOptions, device: MTLDevice,
         renderer.projectionMatrix = projection
 
         let player: AnimationPlayer?
-        if let path = opts.vrmaPath {
+        if let clip {
             let animation = AnimationPlayer()
-            animation.load(try VRMAnimationLoader.loadVRMA(from: URL(fileURLWithPath: path), model: model))
+            animation.load(clip)
             animation.play()
             animation.seek(to: Float(i) * 0.3)
             animation.lookAtController = renderer.lookAtController

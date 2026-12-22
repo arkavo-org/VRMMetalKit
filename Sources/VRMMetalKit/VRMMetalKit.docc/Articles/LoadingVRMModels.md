@@ -4,7 +4,7 @@ Pick the right loader entry point, drive a progress bar, cancel mid-load, and ha
 
 ## Overview
 
-VRMMetalKit exposes two loader surfaces. ``VRMMetalKit/VRMMetalKit/loadModel(from:device:)-(URL,_)`` and its `Data` overload are the convenience facade — one line, default options, no progress hook. ``VRMModel/load(from:device:options:)`` is the underlying entry point; reach for it when you need a progress callback, cancellation, or one of the ``VRMLoadingOptimization`` presets (for example, ``VRMLoadingOptimization/maximumPerformance`` for batch avatar previews).
+VRMMetalKit exposes two loader surfaces. ``VRMMetalKit/VRMMetalKit/loadModel(from:device:)-(URL,_)`` and its `Data` overload are the convenience facade — one line, default options, no progress hook. ``VRMModel/load(from:device:options:)`` is the underlying entry point; reach for it when you need a progress callback, cancellation, or one of the ``VRMLoadingOptimization`` presets (for example, ``VRMLoadingOptimization/maximumPerformance`` for crowds).
 
 Version detection is transparent. The loader parses the `VRMC_vrm` extension on VRM 1.0 files and the legacy `VRM` extension on VRM 0.x files in the same code path, so the same call site works for both. Material parameter conversion for 0.x is also handled internally — see <doc:MigratingFromVRM0> for the gotchas (MASK demotion, shade-texture aliasing, linearstep vs. smoothstep).
 
@@ -51,6 +51,14 @@ let model = try await loadTask.value
 ```
 
 The ``VRMLoadingProgress`` value passed in carries both per-phase fields (``VRMLoadingProgress/currentPhase``, ``VRMLoadingProgress/phaseProgress``) and an aggregated ``VRMLoadingProgress/overallProgress`` weighted by ``VRMLoadingPhase/weight``. Textures dominate the budget at 34% of the total.
+
+## Choosing an optimization preset
+
+Start with ``VRMLoadingOptimization/default``. It decodes several textures at once, then several meshes at once, and keeps full texture quality.
+
+``VRMLoadingOptimization/maximumPerformance`` also compresses color textures to BC7. That lowers GPU memory and texture bandwidth, but the encoding runs on the CPU during the load, so the load can take longer. Devices that cannot sample BC formats keep uncompressed textures. Measure both on your own models with `VRMBenchmark avatar.vrm --mode load --loading default` and `VRMBenchmark avatar.vrm --mode load --loading max`.
+
+To show one avatar many times, load a single ``VRMAsset`` and make instances from it. Parse each animation once as well: an `AnimationClip` can drive any number of players whose models share the same bone mapping and rest pose.
 
 ## Version detection
 

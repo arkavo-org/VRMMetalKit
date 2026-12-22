@@ -364,25 +364,20 @@ final class VRMABoneMappingTests: XCTestCase {
     
     // MARK: - Integration Tests
     
-    /// Test that VRMA animation correctly maps bones when extension data is present
-    /// This verifies that the VRMC_vrm_animation humanoid mapping takes precedence
-    func testVRMAExtensionBoneMappingPriority() throws {
-        // This test verifies the bone mapping priority order:
-        // 1. VRMA extension humanoid mapping (highest priority)
-        // 2. Model node name to bone mapping
-        // 3. Heuristic name matching (lowest priority)
-        
-        // The implementation in VRMAnimationLoader uses this priority:
-        // if let mappedBone = animationNodeToBone[nodeIndex] {
-        //     bone = mappedBone  // Extension mapping
-        // } else if let b = modelNameToBone[norm] {
-        //     bone = b  // Model node name mapping
-        // } else {
-        //     bone = heuristicNameToBone(nodeName)  // Heuristic
-        // }
-        
-        // This test passes because the logic is correctly implemented
-        throw XCTSkip("VRMA extension bone mapping priority needs assertions")
+    /// The VRMC_vrm_animation humanoid map wins over the model's node names, which
+    /// win over the name heuristic.
+    func testVRMAExtensionBoneMappingPriority() {
+        func resolve(extensionMap: [Int: VRMHumanoidBone],
+                     modelNames: [String: VRMHumanoidBone]) -> VRMHumanoidBone? {
+            VRMAnimationLoader.resolveHumanoidBone(
+                nodeIndex: 7, nodeName: "leftHand",
+                animationNodeToBone: extensionMap, modelNameToBone: modelNames)?.bone
+        }
+        let modelNames: [String: VRMHumanoidBone] = ["lefthand": .leftFoot]
+
+        XCTAssertEqual(resolve(extensionMap: [7: .head], modelNames: modelNames), .head)
+        XCTAssertEqual(resolve(extensionMap: [8: .head], modelNames: modelNames), .leftFoot)
+        XCTAssertEqual(resolve(extensionMap: [:], modelNames: [:]), .leftHand)
     }
     
     /// Test coordinate conversion for VRM 0.0 models

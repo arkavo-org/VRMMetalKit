@@ -161,6 +161,9 @@ public struct BenchmarkReport: Codable, Equatable, Sendable {
 
     public struct System: Codable, Equatable, Sendable {
         public let os: String
+        /// Identifies the hardware. `VRMBenchmark` writes the model, chip,
+        /// core counts and memory size.
+        /// Older reports hold a network host name, which never matches.
         public let host: String
 
         public init(os: String, host: String) {
@@ -317,7 +320,7 @@ public struct BenchmarkComparison: Equatable, Sendable {
             BenchmarkComparison(deltas: [], invalidReason: reason)
         }
         guard baseline.system == current.system else {
-            return invalid("Different host or OS. Record a reference on this machine from a known-good revision.")
+            return invalid("Different host or OS (baseline: \(baseline.system.host), \(baseline.system.os); current: \(current.system.host), \(current.system.os)). Record a reference on this machine from a known-good revision.")
         }
         guard BenchmarkReport.workloadsMatch(baseline: baseline, current: current) else {
             return invalid("Use the same mode, inputs, machine, sample counts and renderer settings.")

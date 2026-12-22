@@ -1695,10 +1695,16 @@ public final class VRMNode {
     }
 
     /// Local-space translation. Mutated by animation, constraints, and physics.
+    ///
+    /// Writing ``translation``, ``rotation`` or ``scale`` leaves ``localMatrix`` and
+    /// ``worldMatrix`` unchanged until you call ``updateWorldTransform()``. To read
+    /// ``localMatrix`` alone after a write, call ``updateLocalMatrix()`` first.
+    /// Deferring lets a batch of writes cost one matrix rebuild.
     public var translation: SIMD3<Float> = [0, 0, 0] { didSet { localMatrixDirty = true } }
     /// Local-space rotation. Mutated by animation, look-at, constraints, and physics.
+    /// Writes are deferred; see ``translation``.
     public var rotation: simd_quatf = simd_quatf(ix: 0, iy: 0, iz: 0, r: 1) { didSet { localMatrixDirty = true } }
-    /// Local-space scale.
+    /// Local-space scale. Writes are deferred; see ``translation``.
     public var scale: SIMD3<Float> = [1, 1, 1] { didSet { localMatrixDirty = true } }
 
     /// Bind-pose translation captured at load time. Used by ``resetToBindPose()`` and retargeting.

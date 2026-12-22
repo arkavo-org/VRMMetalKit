@@ -1,0 +1,49 @@
+{
+  "schemaVersion": "0.1",
+  "name": "SpringDrivenLock",
+  "space": "modelBindSpace",
+  "jointNodeIndices": [2, 15, 16],
+  "defaultStyle": {
+    "gradientEnabled": true,
+    "rootColor": [0.04, 0.03, 0.08],
+    "midColor": [0.12, 0.09, 0.24],
+    "tipColor": [0.24, 0.18, 0.42],
+    "highlightTint": [0.95, 0.96, 1.0],
+    "tintStrength": 0.9,
+    "rootExtent": 0.28,
+    "tipStart": 0.65,
+    "sheenMultiplier": 1.0
+  },
+  "guides": [
+    {
+      "controlPoints": [
+        {
+          "position": [0.0, 1.6, 0.08],
+          "radius": 0.0022,
+          "joints": [0, 0, 0, 0],
+          "weights": [1.0, 0.0, 0.0, 0.0]
+        },
+        {
+          "position": [0.0, 1.52, 0.1],
+          "radius": 0.002,
+          "joints": [1, 0, 0, 0],
+          "weights": [0.78, 0.22, 0.0, 0.0]
+        },
+        {
+          "position": [0.0, 1.42, 0.11],
+          "radius": 0.0016,
+          "joints": [2, 1, 0, 0],
+          "weights": [0.78, 0.22, 0.0, 0.0]
+        }
+      ],
+      "strandsInClump": 20,
+      "clumpRadiusM": 0.02,
+      "curlAmplitudeM": 0.004,
+      "curlFrequency": 1.4,
+      "frizzAmplitudeM": 0.002,
+      "colorTint": [1.0, 1.0, 1.0],
+      "widthMultiplier": 1.0,
+      "seed": 202
+    }
+  ]
+}

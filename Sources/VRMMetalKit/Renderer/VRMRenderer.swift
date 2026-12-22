@@ -2541,6 +2541,10 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
     /// after the compute phase and before the render phase.
     nonisolated(unsafe) static var testHookBetweenCompositePhases: (([VRMRenderer]) -> Void)?
 
+    /// Test hook: when `true`, a composite containing this renderer behaves as if Metal
+    /// could not create its render encoder.
+    var testHookFailCompositeRenderEncoder = false
+
     /// Renders multiple avatars into a single shared render pass on `commandBuffer`,
     /// encoding every avatar's SpringBone, morph, and (opt-in) pre-skinning compute work into
     /// one `MTLComputeCommandEncoder` followed by one `MTLRenderCommandEncoder`.
@@ -2548,7 +2552,8 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
     /// Compared with one `drawOffscreen` pass per avatar (`.load`/`.store` between
     /// them), this avoids `N - 1` intermediate MSAA color/depth stores and loads.
     /// Avatars are drawn far-to-near by hips view-space depth so translucent parts
-    /// of different avatars blend back to front.
+    /// of different avatars blend back to front. A renderer listed more than once
+    /// is drawn once.
     ///
     /// Like ``drawOffscreen(to:depth:commandBuffer:renderPassDescriptor:)``, the
     /// attachments, load actions and store actions come from `renderPassDescriptor`
@@ -2560,7 +2565,9 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
         commandBuffer: MTLCommandBuffer,
         renderPassDescriptor: MTLRenderPassDescriptor
     ) {
-        let active = renderers.filter { $0.model != nil }
+        // One frame per renderer: drawing it twice would release its in-flight slot twice.
+        var seen = Set<ObjectIdentifier>()
+        let active = renderers.filter { $0.model != nil && seen.insert(ObjectIdentifier($0)).inserted }
         guard !active.isEmpty else { return }
 
         if active.count == 1 {
@@ -2571,6 +2578,13 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
                 renderPassDescriptor: renderPassDescriptor
             )
             return
+        }
+
+        // Wait for the GPU before locking. The wait lasts as long as the GPU is behind,
+        // and animation threads would stall on the model locks for all of it (#215).
+        for r in active where !r.compositorHeldSlot {
+            r.waitForInflightSlot()
+            r.compositorHeldSlot = true
         }
 
         // Hold every model's lock from the compute phase (palettes, morphs, physics)
@@ -2596,7 +2610,6 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
         withUnsafeMutablePointer(to: &sharedComputeEncoder) { sharedPtr in
             for r in ordered {
                 r.compositorDeferCompletion = true
-                r.compositorHeldSlot = false
                 r.compositorSkipSimulation = false
                 r.compositePopulateMaterialSlots = false
                 r.compositorViewIndex = 0
@@ -2619,7 +2632,8 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
             }
         }
 
-        guard let sharedRenderEncoder = commandBuffer.makeRenderCommandEncoder(descriptor: renderPassDescriptor) else {
+        guard !ordered.contains(where: \.testHookFailCompositeRenderEncoder),
+              let sharedRenderEncoder = commandBuffer.makeRenderCommandEncoder(descriptor: renderPassDescriptor) else {
             // The compute pass is already encoded and will run when the caller
             // commits, so release each held in-flight slot only after the GPU is done.
             for r in ordered {
@@ -2843,6 +2857,15 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
         Set(preSkinnedBufferRings.flatMap { $0.keys.map(\.streamID) }).count
     }
 
+    /// Test hook: called on the encoding thread just before it waits for an in-flight slot.
+    var testHookBeforeInflightWait: (() -> Void)?
+
+    /// Waits until the GPU has retired a frame, freeing a uniform buffer in the ring.
+    private func waitForInflightSlot() {
+        testHookBeforeInflightWait?()
+        _ = inflightSemaphore.wait(timeout: .distantFuture)
+    }
+
     private func drawCore(viewport: ViewportSource, commandBuffer: MTLCommandBuffer, mode: DrawExecutionMode) {
         // DEBUG: Confirm we're in drawCore
         if frameCounter <= 2 || frameCounter % 60 == 0 {
@@ -2852,9 +2875,8 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
 
         let simulate = !compositorSkipSimulation
         drawUVAnimationTime = Float(uvAnimationTime)
-        if simulate {
-            // Wait for a free uniform buffer (triple buffering sync)
-            _ = inflightSemaphore.wait(timeout: .distantFuture)
+        if simulate && !compositorHeldSlot {
+            waitForInflightSlot()
             if compositorDeferCompletion {
                 compositorHeldSlot = true
             }

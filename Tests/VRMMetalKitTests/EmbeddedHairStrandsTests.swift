@@ -640,21 +640,19 @@ final class EmbeddedHairStrandsTests: XCTestCase {
         }
     }
 
-    private func extractDocumentedFixture(marker: String) throws -> Data {
-        let docURL = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .appendingPathComponent("docs/ARKAVO_HAIR_STRANDS.md")
-        let markdown = try String(contentsOf: docURL, encoding: .utf8)
-        let token = "<!-- fixture:\(marker) -->"
-        guard let markerRange = markdown.range(of: token),
-              let fenceStart = markdown.range(of: "```json\n", range: markerRange.upperBound..<markdown.endIndex),
-              let fenceEnd = markdown.range(of: "\n```", range: fenceStart.upperBound..<markdown.endIndex) else {
-            XCTFail("Could not locate fixture '\(marker)' in docs/ARKAVO_HAIR_STRANDS.md")
-            return Data()
-        }
-        return Data(markdown[fenceStart.upperBound..<fenceEnd.lowerBound].utf8)
+    /// A copy of an example from `docs/ARKAVO_HAIR_STRANDS.md`. Bundled because Xcode Cloud
+    /// runs tests on a machine without the repository.
+    private func bundledFixture(_ name: String) throws -> Data {
+        let url = try XCTUnwrap(Bundle.module.url(forResource: name, withExtension: "json",
+                                                  subdirectory: "TestData/HairStrands"))
+        return try Data(contentsOf: url)
+    }
+
+    private func documentedFixture(_ name: String, in markdown: String) throws -> Data {
+        let marker = try XCTUnwrap(markdown.range(of: "<!-- fixture:\(name) -->"))
+        let start = try XCTUnwrap(markdown.range(of: "```json\n", range: marker.upperBound..<markdown.endIndex))
+        let end = try XCTUnwrap(markdown.range(of: "\n```", range: start.upperBound..<markdown.endIndex))
+        return Data(markdown[start.upperBound..<end.lowerBound].utf8)
     }
 
     // MARK: - 1. URL, In-Memory Data, Document Loading, Instancing & Mount-Once Semantics
@@ -1289,10 +1287,28 @@ final class EmbeddedHairStrandsTests: XCTestCase {
 
     // MARK: - 5. Documented Minimal Fixtures & Stacked Cosmetic Override Precedence
 
+    func testBundledFixturesMatchTheDocumentation() throws {
+        let docURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("docs/ARKAVO_HAIR_STRANDS.md")
+        guard FileManager.default.fileExists(atPath: docURL.path) else {
+            throw XCTSkip("docs/ARKAVO_HAIR_STRANDS.md needs a repository checkout")
+        }
+        let markdown = try String(contentsOf: docURL, encoding: .utf8)
+        for name in ["headLocal", "modelBindSpace"] {
+            let documented = try JSONSerialization.jsonObject(with: documentedFixture(name, in: markdown)) as? NSDictionary
+            let bundled = try JSONSerialization.jsonObject(with: bundledFixture(name)) as? NSDictionary
+            XCTAssertNotNil(documented)
+            XCTAssertEqual(bundled, documented,
+                           "Copy the \(name) example into TestData/HairStrands/\(name).json")
+        }
+    }
+
     func testDocumentedMinimalFixturesAndStackedCosmeticOverridePrecedence() async throws {
-        // Consume the exact documented fixtures directly from docs/ARKAVO_HAIR_STRANDS.md.
-        let headLocalFixtureData = try extractDocumentedFixture(marker: "headLocal")
-        let modelBindFixtureData = try extractDocumentedFixture(marker: "modelBindSpace")
+        let headLocalFixtureData = try bundledFixture("headLocal")
+        let modelBindFixtureData = try bundledFixture("modelBindSpace")
 
         let decodedHeadLocal = try JSONDecoder().decode(VRMHairStrandAsset.self, from: headLocalFixtureData)
         let decodedModelBind = try JSONDecoder().decode(VRMHairStrandAsset.self, from: modelBindFixtureData)

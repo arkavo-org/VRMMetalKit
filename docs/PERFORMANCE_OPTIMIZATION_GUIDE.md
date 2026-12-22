@@ -1,23 +1,19 @@
 # VRMMetalKit Performance Optimization Guide
 
-This guide explains how to use the performance optimizations in VRMMetalKit to achieve sub-2-second loading for 20MB VRM files.
+This guide explains how to load VRM files quickly and keep rendering fast.
 
 ## Quick Start
 
-### Maximum Performance (Recommended)
+### Fast loads at full quality (recommended)
 
 ```swift
 import VRMMetalKit
 
-// Load with all optimizations enabled
-let options = VRMLoadingOptions(optimizations: .maximumPerformance)
-
-let model = try await VRMModel.load(
-    from: modelURL,
-    device: metalDevice,
-    options: options
-)
+let model = try await VRMModel.load(from: modelURL, device: metalDevice)
 ```
+
+This uses `.default`, which decodes several textures at once, then several meshes
+at once.
 
 ### With Progress Tracking
 
@@ -32,7 +28,7 @@ let options = VRMLoadingOptions(
         }
     },
     progressUpdateInterval: 0.1,  // Update every 100ms
-    optimizations: .maximumPerformance
+    optimizations: .default
 )
 
 let model = try await VRMModel.load(from: modelURL, options: options)
@@ -40,19 +36,23 @@ let model = try await VRMModel.load(from: modelURL, options: options)
 
 ## Optimization Levels
 
-### 1. `.default` - Basic Optimizations
+### 1. `.default` - Fast loads, full texture quality
 ```swift
 let options = VRMLoadingOptions.default
-// Includes: .skipVerboseLogging, .parallelTextureDecoding
+// Includes: .skipVerboseLogging, .parallelTextureLoading, .parallelMeshLoading
 ```
-**Best for**: Development, debugging, small models (<5MB)
+**Best for**: Most apps
 
-### 2. `.maximumPerformance` - All Optimizations
+### 2. `.maximumPerformance` - Smaller textures on the GPU
 ```swift
 let options = VRMLoadingOptions(optimizations: .maximumPerformance)
-// Includes all available optimizations
+// Adds: .aggressiveTextureCompression, .preloadBuffers, .parallelMaterialLoading
 ```
-**Best for**: Production, large models (>10MB), VR/AR applications
+**Best for**: Crowds and scenes limited by texture bandwidth or GPU memory
+
+BC7 encoding runs on the CPU during the load, so this preset can load more
+slowly than `.default`. AvatarSample A took 64.9 ms instead of 58.2 ms on an M4
+Max. Devices that cannot sample BC formats keep uncompressed textures.
 
 ### 3. Custom Optimization Mix
 ```swift
@@ -97,20 +97,6 @@ let options = VRMLoadingOptions(
 - **Use when**: Loading from disk (not memory)
 - **Note**: Adds a small upfront cost for large benefit
 
-### `.skipSecondaryUVs`
-- **Status**: Reserved, currently no effect. The mesh loader only reads
-  `TEXCOORD_0`, so there is no secondary-UV cost to skip yet.
-- **Warning**: Do not rely on this flag until it is wired up.
-
-### `.parallelTextureDecoding`
-- **Status**: Reserved, currently no effect. Included in `.default` for
-  forward compatibility; texture decoding parallelism today comes from
-  `.parallelTextureLoading`.
-
-### `.lazyTextureLoading`
-- **Status**: Reserved, currently no effect. All referenced textures load
-  eagerly; there is no on-demand path yet.
-
 ### `.aggressiveTextureCompression`
 - **Impact**: ~4× less GPU texture bandwidth (BC7 at 8 bpp vs RGBA8). Load CPU goes up.
 - **Use when**: GPU texture cache is the limiter (crowd, 1024², battery).
@@ -141,7 +127,7 @@ let options = VRMLoadingOptions(
 ### Large Models (> 15MB, 5+ textures, 5+ meshes)
 ```swift
 let options = VRMLoadingOptions(
-    optimizations: .maximumPerformance
+    optimizations: .default
 )
 // Expected: 1-2.5s (vs 3-5s without optimizations)
 ```
@@ -207,11 +193,11 @@ let options = VRMLoadingOptions(
 
 ## Best Practices
 
-### 1. Use `.maximumPerformance` in Production
+### 1. Report Progress for Large Models
 ```swift
 // App startup
 let options = VRMLoadingOptions(
-    optimizations: .maximumPerformance,
+    optimizations: .default,
     progressCallback: { progress in
         // Update UI progress bar
         DispatchQueue.main.async {
@@ -233,7 +219,7 @@ func loadModel(url: URL) {
             from: url,
             options: VRMLoadingOptions(
                 enableCancellation: true,
-                optimizations: .maximumPerformance
+                optimizations: .default
             )
         )
         // Display model...
@@ -259,13 +245,13 @@ for url in modelURLs {
 // For smooth UI updates (10 FPS)
 let options = VRMLoadingOptions(
     progressUpdateInterval: 0.1,  // 100ms
-    optimizations: .maximumPerformance
+    optimizations: .default
 )
 
 // For minimal overhead
 let options = VRMLoadingOptions(
     progressUpdateInterval: 0.5,  // 500ms
-    optimizations: .maximumPerformance
+    optimizations: .default
 )
 ```
 
@@ -273,10 +259,9 @@ let options = VRMLoadingOptions(
 
 ### Loading Still Slow?
 
-1. **Check file format**: `.vrm.glb` is 3x faster than `.vrm`
+1. **Texture compression**: `.aggressiveTextureCompression` adds encoding time to each load
 2. **Texture count**: Models with 10+ textures benefit most from parallel loading
-3. **Disk speed**: SSD vs HDD makes a big difference for `.preloadBuffers`
-4. **Memory pressure**: Enable `.aggressiveTextureCompression` if memory is tight
+3. **Disk speed**: Slow storage benefits most from `.preloadBuffers`
 
 ### Crashes During Loading?
 
@@ -323,7 +308,7 @@ class ModelLoader: ObservableObject {
             },
             progressUpdateInterval: 0.05,  // 20 FPS updates
             enableCancellation: true,
-            optimizations: .maximumPerformance
+            optimizations: .default
         )
         
         loadTask = Task {
@@ -577,8 +562,8 @@ against runs with the same crowd workload.
 |-----------|----------|--------|-------------|----------------------|
 | < 5MB | 1-2 | 1-2 | < 500ms | `.default` |
 | 5-10MB | 2-4 | 2-4 | < 1s | `.parallelTextureLoading` |
-| 10-20MB | 4-8 | 4-8 | < 2s | `.maximumPerformance` |
-| > 20MB | 8+ | 8+ | < 3s | `.maximumPerformance` + fast storage |
+| 10-20MB | 4-8 | 4-8 | < 2s | `.default` |
+| > 20MB | 8+ | 8+ | < 3s | `.default` + `.preloadBuffers` |
 
 ---
 

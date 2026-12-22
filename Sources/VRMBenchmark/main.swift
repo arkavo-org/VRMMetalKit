@@ -15,6 +15,9 @@
 //
 
 import Foundation
+#if os(macOS)
+import IOKit
+#endif
 import Metal
 import QuartzCore
 import simd
@@ -490,6 +493,41 @@ func snapshot(_ s: FrameStats) -> BenchmarkReport.FrameStatsSnapshot {
         stddevMs: s.stddevMs)
 }
 
+/// Hardware configuration, for example "Mac16,10 Apple M4, 10 CPU cores, 10 GPU cores, 16 GB".
+/// Core counts separate configurations that share a model and chip name. Unlike the host
+/// name it survives a rename or network change, and it is safe to publish in a report.
+private func hardwareIdentifier() -> String {
+    #if os(macOS)
+    let modelKey = "hw.model"
+    #else
+    let modelKey = "hw.machine"
+    #endif
+    var size = 0
+    var bytes: [UInt8] = []
+    if sysctlbyname(modelKey, nil, &size, nil, 0) == 0, size > 0 {
+        bytes = [UInt8](repeating: 0, count: size)
+        if sysctlbyname(modelKey, &bytes, &size, nil, 0) != 0 { bytes = [] }
+    }
+    let model = String(decoding: bytes.prefix { $0 != 0 }, as: UTF8.self)
+    let info = ProcessInfo.processInfo
+    var parts = [
+        "\(model.isEmpty ? "unknown" : model) \(MTLCreateSystemDefaultDevice()?.name ?? "no GPU")",
+        "\(info.processorCount) CPU cores",
+    ]
+    #if os(macOS)
+    let gpu = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AGXAccelerator"))
+    if gpu != 0 {
+        defer { IOObjectRelease(gpu) }
+        if let cores = IORegistryEntryCreateCFProperty(gpu, "gpu-core-count" as CFString, kCFAllocatorDefault, 0)?
+            .takeRetainedValue() as? Int {
+            parts.append("\(cores) GPU cores")
+        }
+    }
+    #endif
+    parts.append("\(info.physicalMemory >> 30) GB")
+    return parts.joined(separator: ", ")
+}
+
 private func systemDescriptor() -> BenchmarkReport.System {
     let osName: String
     #if os(macOS)
@@ -501,7 +539,7 @@ private func systemDescriptor() -> BenchmarkReport.System {
     #endif
     return BenchmarkReport.System(
         os: osName,
-        host: ProcessInfo.processInfo.hostName)
+        host: hardwareIdentifier())
 }
 
 func makeReport(
@@ -792,6 +830,7 @@ struct VRMBenchmarkCLI {
         // every frame so skinning, spring physics, and morph paths do real
         // work (a static pose skips most of the per-frame CPU cost).
         let player: AnimationPlayer?
+        let sharedClip: AnimationClip?
         let animDurationSec: Double
         if let vrmaPath = opts.vrmaPath {
             guard FileManager.default.fileExists(atPath: vrmaPath) else {
@@ -804,12 +843,14 @@ struct VRMBenchmarkCLI {
                 p.load(clip)
                 p.play()
                 player = p
+                sharedClip = clip
                 animDurationSec = Double(clip.duration)
             } catch {
                 print("ERROR: failed to load VRMA: \(error)"); exit(1)
             }
         } else {
             player = nil
+            sharedClip = nil
             animDurationSec = 0
         }
 
@@ -907,18 +948,6 @@ struct VRMBenchmarkCLI {
 
         let sharedAsset: VRMAsset? = avatarCount > 1 ? VRMAsset(blueprintModel: model, device: device) : nil
         sharedAsset?.attachResidency(to: commandQueue)
-        let sharedClip: AnimationClip?
-        if let vrmaPath = opts.vrmaPath {
-            do {
-                sharedClip = try VRMAnimationLoader.loadVRMA(
-                    from: URL(fileURLWithPath: vrmaPath), model: model)
-            } catch {
-                print("ERROR: failed to load VRMA: \(error)")
-                exit(1)
-            }
-        } else {
-            sharedClip = nil
-        }
 
         let totalWidth = spacing * Float(avatarCount - 1)
         for i in 0..<avatarCount {

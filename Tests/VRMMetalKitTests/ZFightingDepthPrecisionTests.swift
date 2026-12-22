@@ -53,18 +53,6 @@ final class ZFightingDepthPrecisionTests: XCTestCase {
         return worldPrecision
     }
 
-    /// Calculate precision for standard (non-reverse) Z buffer
-    func standardDepthPrecisionAtDistance(_ distance: Float, near: Float, far: Float, bits: Int) -> Float {
-        let depthRange = Float(1 << bits)
-        let ndcPrecision = 1.0 / depthRange
-
-        // For standard Z: precision degrades quadratically with distance
-        // precision = ndcPrecision * (far - near) * z^2 / (near * far)
-        let worldPrecision = ndcPrecision * (far - near) * distance * distance / (near * far)
-
-        return worldPrecision
-    }
-
     // MARK: - Near Plane Precision Tests
 
     func testDepthPrecisionAtNearPlane() {
@@ -113,35 +101,6 @@ final class ZFightingDepthPrecisionTests: XCTestCase {
         // This is informational - precision at far plane may be poor
         XCTAssertGreaterThan(precision, 0,
             "Depth precision should be calculable at far plane")
-    }
-
-    // MARK: - Reverse-Z vs Standard-Z Comparison
-
-    func testReverseZImprovesNearPlanePrecision() throws {
-        // Reverse-Z provides better precision distribution
-        // This is a documentation test showing the benefit
-
-        let testDistances: [Float] = [0.1, 1.0, 5.0, 10.0, 50.0]
-
-        print("\nDepth Precision Comparison (24-bit depth buffer):")
-        print("Distance (m) | Standard-Z (m) | Reverse-Z (m) | Improvement")
-        print("-" * 60)
-
-        for distance in testDistances {
-            let standardPrecision = standardDepthPrecisionAtDistance(
-                distance, near: nearPlane, far: farPlane, bits: depthBits)
-            let reversePrecision = depthPrecisionAtDistance(
-                distance, near: nearPlane, far: farPlane, bits: depthBits)
-
-            // Note: For perspective projection, reverse-Z primarily helps at far distances
-            // by redistributing precision. At near distances, both are similar.
-            print(String(format: "%12.1f | %14.6f | %13.6f | %.2fx",
-                        distance, standardPrecision, reversePrecision,
-                        standardPrecision / max(reversePrecision, 0.000001)))
-        }
-
-        // The test passes if calculations complete - this is primarily documentation
-        throw XCTSkip("Reverse-Z precision comparison needs assertions")
     }
 
     // MARK: - VRM-Specific Distance Tests

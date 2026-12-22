@@ -679,7 +679,7 @@ public enum VRMAnimationLoader {
         return false
     }
 
-    private static func resolveHumanoidBone(
+    static func resolveHumanoidBone(
         nodeIndex: Int,
         nodeName: String,
         animationNodeToBone: [Int: VRMHumanoidBone],

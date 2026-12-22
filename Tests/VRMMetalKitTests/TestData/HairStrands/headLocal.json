@@ -1,0 +1,53 @@
+{
+  "schemaVersion": "0.1",
+  "name": "MinimalHeadLocalBangs",
+  "space": "headLocal",
+  "jointNodeIndices": [],
+  "headFit": {
+    "headRadiusM": 0.1,
+    "headCenterOffset": [0.0, 0.085, -0.014]
+  },
+  "defaultStyle": {
+    "gradientEnabled": true,
+    "rootColor": [0.08, 0.05, 0.04],
+    "midColor": [0.22, 0.13, 0.09],
+    "tipColor": [0.36, 0.22, 0.14],
+    "highlightTint": [1.0, 0.98, 0.95],
+    "tintStrength": 0.9,
+    "rootExtent": 0.28,
+    "tipStart": 0.65,
+    "sheenMultiplier": 1.0
+  },
+  "guides": [
+    {
+      "controlPoints": [
+        {
+          "position": [0.0, 0.18, 0.06],
+          "radius": 0.0022,
+          "joints": [0, 0, 0, 0],
+          "weights": [1.0, 0.0, 0.0, 0.0]
+        },
+        {
+          "position": [0.0, 0.12, 0.1],
+          "radius": 0.002,
+          "joints": [0, 0, 0, 0],
+          "weights": [1.0, 0.0, 0.0, 0.0]
+        },
+        {
+          "position": [0.0, 0.05, 0.11],
+          "radius": 0.0016,
+          "joints": [0, 0, 0, 0],
+          "weights": [1.0, 0.0, 0.0, 0.0]
+        }
+      ],
+      "strandsInClump": 16,
+      "clumpRadiusM": 0.014,
+      "curlAmplitudeM": 0.003,
+      "curlFrequency": 1.2,
+      "frizzAmplitudeM": 0.001,
+      "colorTint": [1.0, 1.0, 1.0],
+      "widthMultiplier": 1.0,
+      "seed": 1001
+    }
+  ]
+}
