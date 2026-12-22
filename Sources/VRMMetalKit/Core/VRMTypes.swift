@@ -1059,6 +1059,11 @@ public struct VRMSpring: Sendable {
     public var windScale: Float? = nil
     /// Optional node whose transform serves as the inertia-compensation reference (typically the hips).
     public var center: Int?
+    /// Optional cap on how far the end of the chain can travel. The loader reads it
+    /// from `extras.springTravelLimits` when the spring name, first node and last node
+    /// match. An entry for the chain in ``VRMRenderer/springBoneChainTravelLimits``
+    /// replaces it.
+    public var tipTravelLimit: VRMSpringTipTravelLimit?
 
     /// Preserve the default exclusion for legacy bust chains.
     var allowsSyntheticColliders: Bool {
@@ -1076,6 +1081,42 @@ public struct VRMSpring: Sendable {
     /// Creates a spring chain.
     public init(name: String? = nil) {
         self.name = name
+    }
+}
+
+/// Limits how far a spring joint can swing, from `VRMC_springBone_limit` 1.0.
+///
+/// The limit's +Y axis points from the joint to its child in the rest pose, and
+/// `rotation` turns the limit from there. Angles are in radians. Zero locks the
+/// joint in that direction.
+public enum VRMSpringBoneLimit: Sendable, Equatable {
+    /// Keeps the bone within `angle` of the limit's +Y axis.
+    case cone(angle: Float, rotation: simd_quatf = simd_quatf(ix: 0, iy: 0, iz: 0, r: 1))
+    /// Allows rotation about the limit's X axis only, up to `angle` each way.
+    case hinge(angle: Float, rotation: simd_quatf = simd_quatf(ix: 0, iy: 0, iz: 0, r: 1))
+    /// Bounds rotation about the limit's X axis (`pitch`) and Z axis (`yaw`) separately.
+    case spherical(pitch: Float, yaw: Float, rotation: simd_quatf = simd_quatf(ix: 0, iy: 0, iz: 0, r: 1))
+}
+
+/// How far the end of a spring chain can move from its rest-pose position.
+///
+/// The cap covers the whole chain and scales with the avatar.
+public struct VRMSpringTipTravelLimit: Sendable, Equatable {
+    /// Maximum distance in metres at the authored scale.
+    public var maxDisplacementMeters: Float
+    /// Summed rest length of the chain in metres at the same scale.
+    public var chainLengthMeters: Float
+
+    public init(maxDisplacementMeters: Float, chainLengthMeters: Float) {
+        self.maxDisplacementMeters = maxDisplacementMeters
+        self.chainLengthMeters = chainLengthMeters
+    }
+
+    /// Cap as a fraction of chain length, or `0` when it cannot restrict the chain.
+    var lengthFraction: Float {
+        let fraction = maxDisplacementMeters / chainLengthMeters
+        guard maxDisplacementMeters > 0, chainLengthMeters > 0, fraction.isFinite, fraction < 2 else { return 0 }
+        return fraction
     }
 }
 
@@ -1098,7 +1139,11 @@ public struct VRMSpringJoint: Sendable {
     /// loader interprets as degrees in the file (per conformance-fixture
     /// convention; the 1.0 spec does not pin a unit) and converts on parse.
     /// `0` (default) means no limit — the joint swings freely.
+    /// Ignored when ``limit`` is set.
     public var angleLimit: Float = 0.0
+    /// Swing limit from `VRMC_springBone_limit`. Takes precedence over ``angleLimit``.
+    /// The last joint of a spring has no bone to limit, so its value is unused.
+    public var limit: VRMSpringBoneLimit?
 
     /// Creates a spring-bone joint bound to the given node.
     public init(node: Int) {

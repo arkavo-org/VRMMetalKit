@@ -198,7 +198,8 @@ public final class VRMExtensionParser {
         // Parse SpringBone extension if present
         // VRM 1.0 uses VRMC_springBone extension
         if let springBoneExt = document.extensions?["VRMC_springBone"] as? [String: Any] {
-            model.springBone = try parseSpringBone(springBoneExt, extras: document.extras)
+            model.springBone = try parseSpringBone(
+                springBoneExt, extras: document.extras, diagnostics: &model.loadDiagnostics)
         }
         // VRM 0.0 uses secondaryAnimation in the main VRM extension
         else if let secondaryAnimation = vrmDict["secondaryAnimation"] as? [String: Any] {
@@ -227,6 +228,7 @@ public final class VRMExtensionParser {
         var humanoid: VRMHumanoid? = nil
         var springBone: VRMSpringBone? = nil
         var vrm0MaterialProperties: [VRM0MaterialProperty] = []
+        var loadDiagnostics: [VRMLoadDiagnostic] = []
     }
 
     internal func parseCosmeticExtensions(
@@ -258,7 +260,8 @@ public final class VRMExtensionParser {
         }
 
         if let springBoneExt = document.extensions?["VRMC_springBone"] as? [String: Any] {
-            result.springBone = try parseSpringBone(springBoneExt, extras: document.extras)
+            result.springBone = try parseSpringBone(
+                springBoneExt, extras: document.extras, diagnostics: &result.loadDiagnostics)
         }
 
         return result
@@ -834,7 +837,11 @@ public final class VRMExtensionParser {
         return expression
     }
 
-    private func parseSpringBone(_ dict: [String: Any], extras: [String: Any]?) throws -> VRMSpringBone {
+    private func parseSpringBone(
+        _ dict: [String: Any],
+        extras: [String: Any]?,
+        diagnostics: inout [VRMLoadDiagnostic]
+    ) throws -> VRMSpringBone {
         let motion = extras?["adultMotion"] as? [String: Any]
         let chains = motion?["chains"] as? [String: Any]
         var springBone = VRMSpringBone()
@@ -862,20 +869,20 @@ public final class VRMExtensionParser {
         }
 
         if let springs = dict["springs"] as? [[String: Any]] {
-            for springDict in springs {
+            for (springIndex, springDict) in springs.enumerated() {
                 var spring = VRMSpring(name: springDict["name"] as? String)
                 spring.colliderGroups = springDict["colliderGroups"] as? [Int] ?? []
                 spring.center = springDict["center"] as? Int
 
                 if let joints = springDict["joints"] as? [[String: Any]] {
-                    for jointDict in joints {
+                    for (jointIndex, jointDict) in joints.enumerated() {
                         guard let node = jointDict["node"] as? Int else { continue }
 
                         var joint = VRMSpringJoint(node: node)
                         joint.hitRadius = parseFloatValue(jointDict["hitRadius"]) ?? 0.0
                         joint.stiffness = parseFloatValue(jointDict["stiffness"]) ?? 1.0
                         joint.gravityPower = parseFloatValue(jointDict["gravityPower"]) ?? 0.0
-                        joint.dragForce = parseFloatValue(jointDict["dragForce"]) ?? 0.4
+                        joint.dragForce = parseFloatValue(jointDict["dragForce"]) ?? 0.5
 
                         if let gravityDir = jointDict["gravityDir"] as? [Any] {
                             let floats = gravityDir.compactMap { parseFloatValue($0) }
@@ -894,6 +901,15 @@ public final class VRMExtensionParser {
                         if let jointExt = (jointDict["extensions"] as? [String: Any])?["VRMC_springBone_extended_collider"] as? [String: Any],
                            let angleLimitDegrees = parseFloatValue(jointExt["angleLimit"]) {
                             joint.angleLimit = max(0, angleLimitDegrees) * .pi / 180.0
+                        }
+
+                        if jointIndex < joints.count - 1,
+                           let limitExt = (jointDict["extensions"] as? [String: Any])?["VRMC_springBone_limit"] {
+                            joint.limit = parseSpringBoneLimit(
+                                limitExt,
+                                location: "springs[\(springIndex)].joints[\(jointIndex)] (node \(node))",
+                                diagnostics: &diagnostics)
+                            if joint.limit != nil { joint.angleLimit = 0 }
                         }
 
                         spring.joints.append(joint)
@@ -916,7 +932,99 @@ public final class VRMExtensionParser {
         }
 
         validateSpringJointUniqueness(&springBone)
+        if let travelLimits = extras?["springTravelLimits"] {
+            applySpringTravelLimits(travelLimits, to: &springBone, diagnostics: &diagnostics)
+        }
         return springBone
+    }
+
+    /// Reads a joint's `VRMC_springBone_limit`. Returns `nil` and records a
+    /// diagnostic when the data does not describe exactly one usable limit.
+    private func parseSpringBoneLimit(
+        _ value: Any,
+        location: String,
+        diagnostics: inout [VRMLoadDiagnostic]
+    ) -> VRMSpringBoneLimit? {
+        let name = "VRMC_springBone_limit"
+        func report(_ message: String) {
+            diagnostics.append(VRMLoadDiagnostic(extensionName: name, message: "\(location): \(message)"))
+            vrmLog("[VRMExtensionParser] WARNING: \(name) at \(location): \(message)")
+        }
+        let spec = "See https://github.com/vrm-c/vrm-specification/tree/master/specification/VRMC_springBone_limit-1.0"
+
+        guard let ext = value as? [String: Any], let limit = ext["limit"] as? [String: Any] else {
+            report("Ignored because `limit` is missing or is not an object. \(spec)")
+            return nil
+        }
+        let shapes = ["cone", "hinge", "spherical"].filter { limit[$0] != nil }
+        guard shapes.count == 1, let shape = shapes.first, let values = limit[shape] as? [String: Any] else {
+            report("Ignored because `limit` must contain exactly one of cone, hinge or spherical. \(spec)")
+            return nil
+        }
+        let keys = shape == "spherical" ? ["pitch", "yaw"] : ["angle"]
+        let angles = keys.compactMap { parseFloatValue(values[$0]) }.filter { $0.isFinite && $0 >= 0 }
+        guard angles.count == keys.count else {
+            report("Ignored because \(shape) needs \(keys.joined(separator: " and ")) in radians, zero or greater. \(spec)")
+            return nil
+        }
+        var rotation = simd_quatf(ix: 0, iy: 0, iz: 0, r: 1)
+        if let authored = values["rotation"] {
+            let q = (authored as? [Any] ?? []).compactMap { parseFloatValue($0) }
+            let vector = q.count == 4 ? SIMD4<Float>(q[0], q[1], q[2], q[3]) : .zero
+            let length = simd_length(vector)
+            guard length.isFinite, length > 1e-6 else {
+                report("Ignored because \(shape).rotation is not a unit quaternion [x, y, z, w]. \(spec)")
+                return nil
+            }
+            rotation = simd_quatf(vector: vector / length)
+        }
+        if ext["specVersion"] as? String != "1.0" {
+            report("Read as version 1.0 although `specVersion` is not \"1.0\". \(spec)")
+        }
+        switch shape {
+        case "cone": return .cone(angle: angles[0], rotation: rotation)
+        case "hinge": return .hinge(angle: angles[0], rotation: rotation)
+        default: return .spherical(pitch: angles[0], yaw: angles[1], rotation: rotation)
+        }
+    }
+
+    /// Applies VRMAuthorKit's `extras.springTravelLimits` to springs whose name,
+    /// first node and last node all match, so stale metadata cannot restrain
+    /// another chain.
+    private func applySpringTravelLimits(
+        _ value: Any,
+        to springBone: inout VRMSpringBone,
+        diagnostics: inout [VRMLoadDiagnostic]
+    ) {
+        func report(_ message: String) {
+            diagnostics.append(VRMLoadDiagnostic(extensionName: "extras.springTravelLimits", message: message))
+            vrmLog("[VRMExtensionParser] WARNING: extras.springTravelLimits: \(message)")
+        }
+        let root = value as? [String: Any]
+        guard root?["schemaVersion"] as? String == "1.0", let chains = root?["chains"] as? [String: Any] else {
+            report("Ignored because it needs `schemaVersion` \"1.0\" and a `chains` object.")
+            return
+        }
+        for (name, value) in chains.sorted(by: { $0.key < $1.key }) {
+            let chain = value as? [String: Any] ?? [:]
+            guard let index = springBone.springs.firstIndex(where: {
+                $0.name == name && $0.joints.count >= 2
+                    && $0.joints.first?.node == chain["root"] as? Int
+                    && $0.joints.last?.node == chain["tip"] as? Int
+            }) else {
+                report("Ignored '\(name)' because no spring has that name, root node and tip node.")
+                continue
+            }
+            guard let travel = parseFloatValue(chain["travelLimitM"]), travel.isFinite, travel >= 0,
+                  let length = parseFloatValue(chain["lengthM"]), length.isFinite, length > 0 else {
+                report("Ignored '\(name)' because `travelLimitM` must be zero or greater and `lengthM` must be positive, both in metres.")
+                continue
+            }
+            if travel > 0 {
+                springBone.springs[index].tipTravelLimit = VRMSpringTipTravelLimit(
+                    maxDisplacementMeters: travel, chainLengthMeters: length)
+            }
+        }
     }
 
     /// Pick the shape for one entry in `springs[].colliders[]`, honouring

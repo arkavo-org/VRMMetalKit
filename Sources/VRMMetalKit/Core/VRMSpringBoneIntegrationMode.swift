@@ -51,6 +51,10 @@ public enum VRMSpringBoneIntegrationMode: String, Sendable, Equatable, Codable, 
 /// (chordal tail displacement on the bone sphere relative to the segment's bind-pose
 /// tail target) bounds may be specified; when both or an authored joint `angleLimit`
 /// are present, the tightest active bound wins while preserving exact bone length.
+///
+/// Setting one replaces the chain's authored ``VRMSpring/tipTravelLimit``. Joint
+/// limits from the file still apply. A value with neither bound removes the authored
+/// cap without adding another.
 public struct VRMSpringBoneChainTravelLimit: Sendable, Equatable, Hashable, Codable {
     /// Maximum swing half-angle in radians from each segment's bind direction.
     /// Non-positive or `nil` values leave angular travel unconstrained.

@@ -105,7 +105,11 @@ struct ReferenceJointDesc {
     float maxDisplacement;        // offset 124
     float4x4 initialLocalMatrix;  // offset 128 (64 bytes -> 192)
     float4x4 childRelativePrefix; // offset 192 (64 bytes -> 256)
-};                                // stride 256
+    float4 limitRotation;         // offset 256: VRMC_springBone_limit space to the joint's rest space
+    float2 limitAngles;           // offset 272: cone or hinge angle, or pitch and yaw
+    uint limitType;               // offset 280: 0=none, 1=cone, 2=hinge, 3=spherical
+    float tipTravelFraction;      // offset 284: chain travel cap / chain length (0 = none)
+};                                // stride 288
 
 struct ReferenceCollider {
     float3 p0;               // offset 0 (padded to 16)

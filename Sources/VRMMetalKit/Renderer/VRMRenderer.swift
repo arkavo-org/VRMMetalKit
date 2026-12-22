@@ -833,6 +833,9 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
     /// active spring layout: host `model.springBone.springs` followed by attached
     /// cosmetic springs).
     ///
+    /// An entry replaces the chain's authored ``VRMSpring/tipTravelLimit``. Remove the
+    /// entry to restore it.
+    ///
     /// Enforced on the final pose after collision resolution and length projection
     /// across every ``VRMSpringBoneIntegrationMode`` (`.vrm1Reference`,
     /// and `.vrm1Fixed60`). Changes take effect safely on the next simulation step,

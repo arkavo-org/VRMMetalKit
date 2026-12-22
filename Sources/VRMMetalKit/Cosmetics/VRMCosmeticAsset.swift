@@ -111,6 +111,7 @@ public final class VRMCosmeticAsset: @unchecked Sendable {
     public static let supportedRequiredExtensions: Set<String> = [
         "VRMC_vrm",
         "VRMC_springBone",
+        "VRMC_springBone_limit",
         "VRMC_materials_mtoon",
         "KHR_texture_transform",
         "KHR_materials_unlit",
@@ -140,6 +141,8 @@ public final class VRMCosmeticAsset: @unchecked Sendable {
     public let faceLandmarks: VRMFaceLandmarks?
     /// Optional skull/cranium fit metadata parsed from `ARKAVO_vrm_cosmetics.hairFit` or `extras.vrmHairFit`.
     public let hairFit: VRMHairFitMetadata?
+    /// Non-fatal problems found in the asset's optional extension data.
+    public let loadDiagnostics: [VRMLoadDiagnostic]
     /// Approximate buffer footprint in bytes used for cumulative `VRMLoaderLimits` checks.
     public let estimatedBufferBytes: Int
 
@@ -169,8 +172,10 @@ public final class VRMCosmeticAsset: @unchecked Sendable {
         faceLandmarks: VRMFaceLandmarks?,
         hairFit: VRMHairFitMetadata? = nil,
         pbrFallbackMaterialIndices: Set<Int>,
-        estimatedBufferBytes: Int
+        estimatedBufferBytes: Int,
+        loadDiagnostics: [VRMLoadDiagnostic] = []
     ) {
+        self.loadDiagnostics = loadDiagnostics
         self.name = name
         self.specVersion = specVersion
         self.nodes = nodes
@@ -354,7 +359,8 @@ public final class VRMCosmeticAsset: @unchecked Sendable {
             faceLandmarks: VRMFaceLandmarks.parse(from: document),
             hairFit: VRMHairFitMetadata.parse(from: document),
             pbrFallbackMaterialIndices: pbrFallbackIndices,
-            estimatedBufferBytes: bufferBytes
+            estimatedBufferBytes: bufferBytes,
+            loadDiagnostics: extData.loadDiagnostics
         )
     }
 

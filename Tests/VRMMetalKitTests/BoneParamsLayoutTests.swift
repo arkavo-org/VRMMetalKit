@@ -10,8 +10,8 @@ import simd
 final class BoneParamsLayoutTests: XCTestCase {
     func testJointDescriptorLayout() {
         typealias Joint = MemoryLayout<ReferenceJointDescGPU>
-        XCTAssertEqual(Joint.size, 256)
-        XCTAssertEqual(Joint.stride, 256)
+        XCTAssertEqual(Joint.size, 288)
+        XCTAssertEqual(Joint.stride, 288)
         XCTAssertEqual(Joint.alignment, 16)
         XCTAssertEqual(Joint.offset(of: \.initialLocalRotation), 0)
         XCTAssertEqual(Joint.offset(of: \.initialLocalChildPos), 16)
@@ -29,6 +29,10 @@ final class BoneParamsLayoutTests: XCTestCase {
         XCTAssertEqual(Joint.offset(of: \.maxDisplacement), 124)
         XCTAssertEqual(Joint.offset(of: \.initialLocalMatrix), 128)
         XCTAssertEqual(Joint.offset(of: \.childRelativePrefix), 192)
+        XCTAssertEqual(Joint.offset(of: \.limitRotation), 256)
+        XCTAssertEqual(Joint.offset(of: \.limitAngles), 272)
+        XCTAssertEqual(Joint.offset(of: \.limitType), 280)
+        XCTAssertEqual(Joint.offset(of: \.tipTravelFraction), 284)
     }
 
     func testColliderDescriptorLayout() {

@@ -1150,6 +1150,7 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
         let jointSettings: [VRMSpringJoint]
         let colliderGroupMask: UInt32
         let windScale: Float
+        let tipTravelLimit: VRMSpringTipTravelLimit?
         let currPositions: [SIMD3<Float>]
         let prevPositions: [SIMD3<Float>]
         let refCurrTails: [SIMD3<Float>]?
@@ -1168,11 +1169,13 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
         func hasSameDynamics(as chain: ComposedSpringChain) -> Bool {
             colliderGroupMask == chain.colliderGroupMask
                 && windScale == chain.windScale
+                && tipTravelLimit == chain.tipTravelLimit
                 && jointSettings.count == chain.jointSettings.count
                 && zip(jointSettings, chain.jointSettings).allSatisfy { old, new in
                     old.hitRadius == new.hitRadius && old.stiffness == new.stiffness
                         && old.gravityPower == new.gravityPower && old.gravityDir == new.gravityDir
                         && old.dragForce == new.dragForce && old.angleLimit == new.angleLimit
+                        && old.limit == new.limit
                 }
         }
     }
@@ -1389,6 +1392,7 @@ final class SpringBoneComputeSystem: @unchecked Sendable {
                         jointSettings: chain.jointSettings,
                         colliderGroupMask: chain.colliderGroupMask,
                         windScale: chain.windScale,
+                        tipTravelLimit: chain.tipTravelLimit,
                         currPositions: currSlice,
                         prevPositions: prevSlice,
                         refCurrTails: Array(liveRefCurrTails[range]),

@@ -1052,6 +1052,7 @@ public final class VRMModel: VRMSceneContent, @unchecked Sendable {
         let supportedExtensions: Set<String> = [
             "VRMC_vrm",
             "VRMC_springBone",
+            "VRMC_springBone_limit",
             "VRMC_node_constraint",
             "VRMC_materials_mtoon",
             "KHR_texture_transform",

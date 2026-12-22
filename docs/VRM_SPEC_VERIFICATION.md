@@ -303,7 +303,7 @@ VRM 0.0 stores spring bone data in `secondaryAnimation` instead of the `VRMC_spr
 | `stiffness` | 1.0 | ✅ `stiffness` | **PASS** |
 | `gravityPower` | 0.0 | ✅ `gravityPower` (min 1.0 applied) | **PASS** |
 | `gravityDir` | [0, -1, 0] | ✅ `gravityDir` | **PASS** |
-| `dragForce` | 0.4 | ✅ `dragForce` | **PASS** |
+| `dragForce` | 0.5 | ✅ `dragForce` | **PASS** |
 
 **Implementation Location:** `Sources/VRMMetalKit/Loader/VRMExtensionParser.swift:572-631`
 
