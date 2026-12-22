@@ -157,13 +157,23 @@ static inline RefSwingLimit refMakeSwingLimit(ReferenceJointDesc joint, float4x4
     limit.travelAxis = float3(0.0f);
     limit.travelCosSin = float2(-1.0f, 0.0f);
     if (limit.type != 0u) {
+        // Take the rotation out of a possibly scaled matrix, starting from the
+        // bone so that uneven scale cannot bend the limit away from it.
         float3x3 toWorld = float3x3(restWorld[0].xyz, restWorld[1].xyz, restWorld[2].xyz);
-        float3 y = toWorld * refRotate(joint.limitRotation, float3(0.0f, 1.0f, 0.0f));
-        float3 z = toWorld * refRotate(joint.limitRotation, float3(0.0f, 0.0f, 1.0f));
-        y /= max(length(y), 1e-12f);
-        z -= y * dot(y, z);
-        z /= max(length(z), 1e-12f);
-        limit.frame = float3x3(cross(y, z), y, z);
+        float3 b = joint.boneAxis;
+        float3 t = normalize(cross(b, abs(b.x) < 0.9f ? float3(1.0f, 0.0f, 0.0f) : float3(0.0f, 0.0f, 1.0f)));
+        float3 u = cross(b, t);
+        float3 wb = toWorld * b;
+        wb /= max(length(wb), 1e-12f);
+        float3 wt = toWorld * t;
+        wt -= wb * dot(wb, wt);
+        wt /= max(length(wt), 1e-12f);
+        float3 wu = cross(wb, wt);
+        if (dot(wu, toWorld * u) < 0.0f) wu = -wu;
+        float3x3 rotation = float3x3(wb, wt, wu) * transpose(float3x3(b, t, u));
+        limit.frame = rotation * float3x3(refRotate(joint.limitRotation, float3(1.0f, 0.0f, 0.0f)),
+                                          refRotate(joint.limitRotation, float3(0.0f, 1.0f, 0.0f)),
+                                          refRotate(joint.limitRotation, float3(0.0f, 0.0f, 1.0f)));
     }
     return limit;
 }
@@ -185,9 +195,10 @@ static inline void refSetChainTravel(thread RefSwingLimit& limit, float3 toRestT
 
 static inline float3 refClampToCone(float3 dir, float3 axis, float cosLimit, float sinLimit) {
     float cosTheta = dot(dir, axis);
-    if (cosTheta >= cosLimit) return dir;
     float3 perp = dir - axis * cosTheta;
     float perpLen = length(perp);
+    // Near the axis the cosine is too coarse to see a small swing. Use the sine there.
+    if (cosLimit > 0.5f ? (cosTheta > 0.0f && perpLen <= sinLimit) : cosTheta >= cosLimit) return dir;
     return (perpLen > 1e-6f) ? axis * cosLimit + (perp / perpLen) * sinLimit : axis;
 }
 
@@ -198,8 +209,8 @@ static inline float3 refClampToShape(float3 v, uint type, float2 angles) {
     float c = cos(angles.x);
     float s = sin(angles.x);
     if (type == kRefLimitCone) {
-        if (v.y >= c) return v;
         float across = v.x * v.x + v.z * v.z;
+        if (c > 0.5f ? (v.y > 0.0f && across <= s * s) : v.y >= c) return v;
         if (across < eps) return float3(0.0f, c, s);
         float scale = s / sqrt(across);
         return float3(v.x * scale, c, v.z * scale);
@@ -208,7 +219,8 @@ static inline float3 refClampToShape(float3 v, uint type, float2 angles) {
     if (type == kRefLimitHinge) {
         if (inPlane < eps) return float3(0.0f, 1.0f, 0.0f);
         v = float3(0.0f, v.yz / sqrt(inPlane));
-        return (v.y >= c) ? v : float3(0.0f, c, (v.z < -1e-6f) ? -s : s);
+        bool inside = c > 0.5f ? (v.y > 0.0f && abs(v.z) <= s) : v.y >= c;
+        return inside ? v : float3(0.0f, c, (v.z < 0.0f) ? -s : s);
     }
     float pitch = 0.0f;
     if (v.y < 0.0f && v.x * v.x + v.z * v.z < eps) {
@@ -223,28 +235,42 @@ static inline float3 refClampToShape(float3 v, uint type, float2 angles) {
     return float3(sin(yaw), cos(yaw) * cos(pitch), cos(yaw) * sin(pitch));
 }
 
-// Bounds can pull against each other, so repeat until they agree. The chain
-// travel cap runs last and holds when they cannot.
-static inline float3 refLimitDirection(float3 dir, float3 worldAxis, thread const RefSwingLimit& limit) {
-    bool hasCone = limit.coneAngle > 1e-4f;
-    bool hasShape = limit.type != 0u;
-    bool hasTravel = limit.travelCosSin.x > -1.0f;
-    uint passes = (uint(hasCone) + uint(hasShape) + uint(hasTravel) > 1u) ? 4u : 1u;
-    for (uint pass = 0u; pass < passes; ++pass) {
-        float3 before = dir;
-        if (hasShape) {
-            dir = limit.frame * refClampToShape(dir * limit.frame, limit.type, limit.angles);
-        }
-        if (hasCone) {
-            float cosLimit = cos(limit.coneAngle);
-            dir = refClampToCone(dir, worldAxis, cosLimit, sqrt(max(0.0f, 1.0f - cosLimit * cosLimit)));
-        }
-        if (hasTravel) {
-            dir = refClampToCone(dir, limit.travelAxis, limit.travelCosSin.x, limit.travelCosSin.y);
-        }
-        if (distance_squared(dir, before) < 1e-12f) break;
+static inline float3 refApplyJointLimits(float3 dir, float3 worldAxis, thread const RefSwingLimit& limit) {
+    if (limit.type != 0u) {
+        dir = limit.frame * refClampToShape(dir * limit.frame, limit.type, limit.angles);
+    }
+    if (limit.coneAngle > 1e-4f) {
+        float cosLimit = cos(limit.coneAngle);
+        dir = refClampToCone(dir, worldAxis, cosLimit, sqrt(max(0.0f, 1.0f - cosLimit * cosLimit)));
     }
     return dir;
+}
+
+// Bounds can pull against each other, so repeat until they agree. A hinge can
+// settle on the wrong side, which a second try from the middle of the last cone
+// corrects. The chain travel cap runs last and holds when no direction fits.
+static inline float3 refLimitDirection(float3 dir, float3 worldAxis, thread const RefSwingLimit& limit) {
+    bool hasTravel = limit.travelCosSin.x > -1.0f;
+    uint active = uint(limit.coneAngle > 1e-4f) + uint(limit.type != 0u) + uint(hasTravel);
+    float3 result = dir;
+    for (uint attempt = 0u; attempt < 2u; ++attempt) {
+        float3 candidate = (attempt == 0u) ? dir : (hasTravel ? limit.travelAxis : worldAxis);
+        for (uint pass = 0u; pass < 8u; ++pass) {
+            float3 before = candidate;
+            candidate = refApplyJointLimits(candidate, worldAxis, limit);
+            if (hasTravel) {
+                candidate = refClampToCone(candidate, limit.travelAxis, limit.travelCosSin.x, limit.travelCosSin.y);
+            }
+            if (active < 2u || distance_squared(candidate, before) < 1e-12f) break;
+        }
+        if (attempt == 0u) result = candidate;
+        if (active < 2u) break;
+        if (distance_squared(refApplyJointLimits(candidate, worldAxis, limit), candidate) < 1e-6f) {
+            result = candidate;
+            break;
+        }
+    }
+    return result;
 }
 
 static inline float3 refProjectTail(float3 tail,
@@ -1182,6 +1208,9 @@ kernel void springBoneReferenceStep(
             if ((chain.enhancedFlags & kRefChainForeignEnabled) && any(floorPlane.xyz != 0.0f)) {
                 enhancedTriggered |= refResolvePlane(nextTail, headWorldPos, boneLength,
                                                      worldSpaceBoneAxis, floorPlane, joint.hitRadius);
+            }
+            if (enhancedTriggered && refIsLimited(limit)) {
+                nextTail = refProjectTail(nextTail, headWorldPos, boneLength, worldSpaceBoneAxis, limit);
             }
             bool hasPrevCols = (enhancedParams.hasPrevColliders != 0u);
             float3 prevForSweep = hasPrevCols

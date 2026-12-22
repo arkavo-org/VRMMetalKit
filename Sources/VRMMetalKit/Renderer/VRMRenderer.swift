@@ -853,26 +853,9 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
     ) -> [Int] {
         guard let model else { return [] }
         let matchedIndices: [Int] = model.withLock {
-            var indices: [Int] = []
-            var cursor = 0
-            if let springs = model.springBone?.springs {
-                for spring in springs where !spring.joints.isEmpty {
-                    if spring.name == name {
-                        indices.append(cursor)
-                    }
-                    cursor += 1
-                }
-            }
-            for attachment in model.attachments {
-                guard let springs = attachment.springBone?.springs else { continue }
-                for spring in springs where !spring.joints.isEmpty {
-                    if spring.name == name {
-                        indices.append(cursor)
-                    }
-                    cursor += 1
-                }
-            }
-            return indices
+            // The solver's own layout leaves out muted and over-budget hair chains.
+            guard let layout = try? ComposedSpringBoneLayout.build(model: model) else { return [] }
+            return layout.chains.indices.filter { layout.chains[$0].name == name }
         }
         for idx in matchedIndices {
             springBoneChainTravelLimits[idx] = limit

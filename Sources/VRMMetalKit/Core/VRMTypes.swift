@@ -1087,8 +1087,8 @@ public struct VRMSpring: Sendable {
 /// Limits how far a spring joint can swing, from `VRMC_springBone_limit` 1.0.
 ///
 /// The limit's +Y axis points from the joint to its child in the rest pose, and
-/// `rotation` turns the limit from there. Angles are in radians. Zero locks the
-/// joint in that direction.
+/// `rotation` turns the limit from there. Angles are in radians. Zero allows no
+/// swing in that direction.
 public enum VRMSpringBoneLimit: Sendable, Equatable {
     /// Keeps the bone within `angle` of the limit's +Y axis.
     case cone(angle: Float, rotation: simd_quatf = simd_quatf(ix: 0, iy: 0, iz: 0, r: 1))
@@ -1102,7 +1102,7 @@ public enum VRMSpringBoneLimit: Sendable, Equatable {
 ///
 /// The cap covers the whole chain and scales with the avatar.
 public struct VRMSpringTipTravelLimit: Sendable, Equatable {
-    /// Maximum distance in metres at the authored scale.
+    /// Maximum distance in metres at the authored scale. Zero means no cap, as in VRMAuthorKit.
     public var maxDisplacementMeters: Float
     /// Summed rest length of the chain in metres at the same scale.
     public var chainLengthMeters: Float

@@ -141,9 +141,9 @@ Hosts that drive their own locomotion wind curve can opt out via `renderer.sprin
 
 ## Limits stored in the file
 
-The loader reads joint limits from `VRMC_springBone_limit` 1.0 into ``VRMSpringJoint/limit``. Cone, hinge and spherical limits all work, with or without a rotation. Angles are in radians, and an angle of zero locks the joint. The solver applies the limit after inertia and after each collision. It takes precedence over ``VRMSpringJoint/angleLimit``, which holds the older `VRMC_springBone_extended_collider.angleLimit` value.
+The loader reads joint limits from `VRMC_springBone_limit` 1.0 into ``VRMSpringJoint/limit``. Cone, hinge and spherical limits all work, with or without a rotation. Angles are in radians, and an angle of zero allows no swing in that direction. The solver applies the limit after inertia and after each collision. It takes precedence over ``VRMSpringJoint/angleLimit``, which holds the older `VRMC_springBone_extended_collider.angleLimit` value.
 
-VRMAuthorKit can also cap how far the end of a chain moves from its rest position. The loader reads `travelLimitM` and `lengthM` from `extras.springTravelLimits` into ``VRMSpring/tipTravelLimit`` when the spring name, first node and last node match. The cap covers the whole chain and scales with the avatar. Joints nearer the root get a smaller share, in proportion to their distance along the chain. If a joint limit and the cap can't both be met, the cap wins.
+VRMAuthorKit can also cap how far the end of a chain moves from its rest position. The loader reads `travelLimitM` and `lengthM` from `extras.springTravelLimits` into ``VRMSpring/tipTravelLimit`` when the spring name, first node and last node match. A `travelLimitM` of zero means no cap. To hold a chain still, give each joint a cone limit of zero. The cap covers the whole chain and scales with the avatar. Joints nearer the root get a smaller share, in proportion to their distance along the chain. If a joint limit and the cap can't both be met, the cap wins. The cap also wins over colliders, so a tight cap can let a leg or arm pass through cloth.
 
 Limits work the same way on attached cosmetics. Data the loader can't use is ignored and listed in ``VRMModel/loadDiagnostics`` or ``VRMCosmeticAsset/loadDiagnostics``.
 

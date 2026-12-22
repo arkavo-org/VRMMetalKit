@@ -909,7 +909,6 @@ public final class VRMExtensionParser {
                                 limitExt,
                                 location: "springs[\(springIndex)].joints[\(jointIndex)] (node \(node))",
                                 diagnostics: &diagnostics)
-                            if joint.limit != nil { joint.angleLimit = 0 }
                         }
 
                         spring.joints.append(joint)
@@ -969,10 +968,11 @@ public final class VRMExtensionParser {
         }
         var rotation = simd_quatf(ix: 0, iy: 0, iz: 0, r: 1)
         if let authored = values["rotation"] {
-            let q = (authored as? [Any] ?? []).compactMap { parseFloatValue($0) }
-            let vector = q.count == 4 ? SIMD4<Float>(q[0], q[1], q[2], q[3]) : .zero
+            let components = authored as? [Any] ?? []
+            let q = components.compactMap { parseFloatValue($0) }
+            let vector = components.count == 4 && q.count == 4 ? SIMD4<Float>(q[0], q[1], q[2], q[3]) : .zero
             let length = simd_length(vector)
-            guard length.isFinite, length > 1e-6 else {
+            guard abs(length - 1) < 0.01 else {
                 report("Ignored because \(shape).rotation is not a unit quaternion [x, y, z, w]. \(spec)")
                 return nil
             }

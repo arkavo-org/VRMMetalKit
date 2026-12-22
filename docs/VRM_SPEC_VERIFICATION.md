@@ -305,7 +305,7 @@ VRM 0.0 stores spring bone data in `secondaryAnimation` instead of the `VRMC_spr
 | `gravityDir` | [0, -1, 0] | ✅ `gravityDir` | **PASS** |
 | `dragForce` | 0.5 | ✅ `dragForce` | **PASS** |
 
-**Implementation Location:** `Sources/VRMMetalKit/Loader/VRMExtensionParser.swift:572-631`
+**Implementation Location:** `parseSpringBone` in `Sources/VRMMetalKit/Loader/VRMExtensionParser.swift`
 
 ### 6.3 Collider Shapes
 
