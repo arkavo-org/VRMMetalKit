@@ -1180,6 +1180,10 @@ final class AdvancedHairTests: XCTestCase {
         XCTAssertGreaterThan(diffDyedVsHigh, 2.0, "Live hair dye gradient should clearly recolor hair")
         model.setHostHairStyle(nil)
 
+        guard VRMHairStrandSystem.supportsMeshShaderStrands(device: device) else {
+            throw XCTSkip("Ultra strands need mesh shaders, which are disabled on this device (simulator or paravirtual GPU)")
+        }
+
         // Ultra Tier: Metal 4 object + mesh shader GPU Strand Hair replacing host hair cleanly!
         let waves = VRMHairStrandGenerator.layeredWaves(
             headRadiusM: 0.10,
