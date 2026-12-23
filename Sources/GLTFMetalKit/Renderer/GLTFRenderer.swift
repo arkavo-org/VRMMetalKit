@@ -370,7 +370,8 @@ public final class GLTFRenderer: @unchecked Sendable {
     /// for a render pass with a depth attachment.
     ///
     /// Skinned draws whose palette is missing or too short for the mesh's
-    /// joint indices are skipped.
+    /// joint indices are skipped. Palettes over 64 joints use a transient
+    /// buffer, so the command buffer must retain its references (the default).
     ///
     /// - Parameters:
     ///   - calls: Draw calls in scene-graph order (back-to-front not yet enforced).
@@ -429,9 +430,18 @@ public final class GLTFRenderer: @unchecked Sendable {
         let bufferSize = lightArray.count * MemoryLayout<GLTFPunctualLightUniform>.stride
         encoder.setFragmentBytes(&lightArray, length: bufferSize, index: GLTFShaderBindings.lightsBuffer)
 
+        var boundSkinPalette: [simd_float4x4]? = nil
+
         for call in calls {
             // The vertex shader indexes the palette without a bounds check.
             guard call.hasRequiredSkinPalette else { continue }
+
+            // Skin palette — only the skinned pipeline reads it. Primitives of
+            // one mesh share a palette, so it stays bound between them.
+            if call.mesh.isSkinned, let palette = call.skinPalette, palette != boundSkinPalette {
+                guard bindSkinPalette(palette, encoder: encoder) else { continue }
+                boundSkinPalette = palette
+            }
 
             // Pick + bind pipeline state for this draw.
             let pipelineForCall = call.mesh.isSkinned ? pipelineStates.skinnedOpaque : pipelineStates.opaque
@@ -454,16 +464,6 @@ public final class GLTFRenderer: @unchecked Sendable {
             )
             encoder.setVertexBytes(&frame, length: MemoryLayout<GLTFFrameUniforms>.stride, index: GLTFShaderBindings.frameUniforms)
             encoder.setFragmentBytes(&frame, length: MemoryLayout<GLTFFrameUniforms>.stride, index: GLTFShaderBindings.frameUniforms)
-
-            // Skin palette — only the skinned pipeline reads it. Skip the
-            // bind for non-skinned draws so Metal doesn't complain about
-            // missing buffer when an empty palette would still be valid
-            // input but is semantically wrong.
-            if call.mesh.isSkinned, let palette = call.skinPalette, !palette.isEmpty {
-                var paletteCopy = palette
-                let stride = MemoryLayout<simd_float4x4>.stride
-                encoder.setVertexBytes(&paletteCopy, length: paletteCopy.count * stride, index: GLTFShaderBindings.skinPaletteBuffer)
-            }
 
             var material = call.material.uniforms
             encoder.setFragmentBytes(&material, length: MemoryLayout<GLTFMaterialUniforms>.stride, index: GLTFShaderBindings.materialUniforms)
@@ -501,6 +501,24 @@ public final class GLTFRenderer: @unchecked Sendable {
                     vertexCount: call.mesh.vertexCount
                 )
             }
+        }
+    }
+
+    /// Binds a non-empty palette. `setVertexBytes` accepts at most 4 KB (64
+    /// joints), so larger palettes go through a buffer, which the command
+    /// buffer retains. Returns `false` if that buffer cannot be allocated.
+    private func bindSkinPalette(_ palette: [simd_float4x4], encoder: MTLRenderCommandEncoder) -> Bool {
+        palette.withUnsafeBytes { bytes in
+            guard let base = bytes.baseAddress else { return false }
+            if bytes.count <= 4096 {
+                encoder.setVertexBytes(base, length: bytes.count, index: GLTFShaderBindings.skinPaletteBuffer)
+                return true
+            }
+            guard let buffer = device.makeBuffer(bytes: base, length: bytes.count, options: .storageModeShared) else {
+                return false
+            }
+            encoder.setVertexBuffer(buffer, offset: 0, index: GLTFShaderBindings.skinPaletteBuffer)
+            return true
         }
     }
 
