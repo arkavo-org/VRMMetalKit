@@ -46,14 +46,17 @@ public enum GLTFSceneGraph {
         var visited = [Bool](repeating: false, count: nodes.count)
         var pending = (scenes[sceneIndex].nodes ?? []).reversed().map { SceneNode(index: $0, parent: nil) }
 
+        func source(of node: SceneNode) -> String {
+            node.parent.map { "a child of node \($0)" } ?? "a root of scene \(sceneIndex)"
+        }
+
         while let next = pending.popLast() {
-            let source = next.parent.map { "a child of node \($0)" } ?? "a root of scene \(sceneIndex)"
             guard nodes.indices.contains(next.index) else {
-                try onInvalid(next.index, "Listed as \(source), but the document has \(nodes.count) node(s)")
+                try onInvalid(next.index, "Listed as \(source(of: next)), but the document has \(nodes.count) node(s)")
                 continue
             }
             guard !visited[next.index] else {
-                try onInvalid(next.index, "Listed as \(source), but the node was already reached in this scene (cycle, shared child or duplicate entry)")
+                try onInvalid(next.index, "Listed as \(source(of: next)), but the node was already reached in this scene (cycle, shared child or duplicate entry)")
                 continue
             }
             visited[next.index] = true
