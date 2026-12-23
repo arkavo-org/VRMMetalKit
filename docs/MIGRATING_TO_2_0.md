@@ -42,7 +42,7 @@ Most projects hit only these:
 - **CPU morph deltas are dropped after GPU upload** (`retainCPUMorphDeltas` defaults to `false`). `morphTargets[i].positionDeltas` is `nil` on GPU loads; use `primitive.morphPositionDelta(targetIndex:vertexIndex:)`, which reads the GPU buffer when CPU deltas are gone.
 - **Signatures that gained defaulted parameters** (labelled calls compile; function references to the old signature do not): `VRMExtensionParser.parseVRMExtension(_:document:filePath:limits:)`, `VRMModel.initializeSpringBoneGPUSystem(device:augmentColliders:limits:)`, `VRMAnimationLoader.loadVRMA(from:model:limits:stripRuntimeOwnedTracks:rejectEmptyAnimation:)`, `AnimationLibrary.loadClip(...)`.
 - **`VRM0MaterialProperty.toMToonMaterial()` is now `toMToonMaterial(textures:)`.** Pass the model's textures, or texture slots resolve to `nil`.
-- **New error cases** break exhaustive `switch`es: `VRMError.limitExceeded`, `.emptyAnimation`, `.unsupportedSkinnedAttachment`, `.anchorBoneNotFound`, `.colliderGroupLimitExceeded`, `.invalidEdit`; `GLTFError.limitExceeded`.
+- **New error cases** break exhaustive `switch`es: `VRMError.limitExceeded`, `.emptyAnimation`, `.unsupportedSkinnedAttachment`, `.anchorBoneNotFound`, `.colliderGroupLimitExceeded`, `.invalidEdit`; `GLTFError.limitExceeded`, `.invalidNodeHierarchy`.
 
 ## Scene types
 

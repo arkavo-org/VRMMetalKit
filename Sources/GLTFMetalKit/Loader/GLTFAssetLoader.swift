@@ -57,6 +57,8 @@ public struct GLTFAsset {
     // draw calls at arbitrary times without re-decoding buffers.
 
     internal let _document: GLTFDocument
+    /// Validated nodes of the active scene, parents before children.
+    internal let _sceneNodes: [GLTFSceneGraph.SceneNode]
     internal let _runtimePrimitives: [[GLTFAssetLoader.PrimitiveBuildResult?]]
     internal let _runtimeMaterials: [GLTFRenderableMaterial]
     internal let _defaultMaterial: GLTFRenderableMaterial
@@ -147,24 +149,14 @@ public struct GLTFAsset {
 
         // 3. Recompute world matrices from the sampled TRS.
         var nodeWorldMatrices = [simd_float4x4](repeating: matrix_identity_float4x4, count: nodes.count)
-        let sceneIndex = _document.scene ?? 0
-        let scenes = _document.scenes ?? []
-        guard sceneIndex < scenes.count else { return drawCalls }
+        guard (_document.scenes ?? []).indices.contains(_document.scene ?? 0) else { return drawCalls }
 
-        func walk(_ nodeIndex: Int, parent: simd_float4x4) {
-            guard nodeIndex < nodes.count else { return }
-            let t = simd_float4x4(translation: translations[nodeIndex])
-            let r = simd_float4x4(rotations[nodeIndex])
-            let s = simd_float4x4(scale: scales[nodeIndex])
+        for node in _sceneNodes {
+            let t = simd_float4x4(translation: translations[node.index])
+            let r = simd_float4x4(rotations[node.index])
+            let s = simd_float4x4(scale: scales[node.index])
             let local = t * r * s
-            let world = parent * local
-            nodeWorldMatrices[nodeIndex] = world
-            for child in nodes[nodeIndex].children ?? [] {
-                walk(child, parent: world)
-            }
-        }
-        for root in scenes[sceneIndex].nodes ?? [] {
-            walk(root, parent: matrix_identity_float4x4)
+            nodeWorldMatrices[node.index] = node.parent.map { nodeWorldMatrices[$0] * local } ?? local
         }
 
         // 4. Rebuild draw calls. Reuses the same runtime meshes/materials —
@@ -276,18 +268,27 @@ public final class GLTFAssetLoader {
             document: parsed.document,
             binaryData: parsed.binaryData,
             baseURL: url.deletingLastPathComponent(),
-            device: device
+            device: device,
+            filePath: url.path
         )
     }
 
     /// Build path used by ``load(from:device:)`` and the (test-only) in-memory
     /// path that constructs a `GLTFDocument` directly.
+    ///
+    /// - Throws: ``GLTFError/invalidNodeHierarchy(nodeIndex:reason:filePath:)``
+    ///   when the active scene's nodes are not a set of strict trees.
     public func build(
         document: GLTFDocument,
         binaryData: Data?,
         baseURL: URL?,
-        device: MTLDevice
+        device: MTLDevice,
+        filePath: String? = nil
     ) async throws -> GLTFAsset {
+        let sceneNodes = try GLTFSceneGraph.sceneNodes(in: document) { nodeIndex, reason in
+            throw GLTFError.invalidNodeHierarchy(nodeIndex: nodeIndex, reason: reason, filePath: filePath)
+        }
+
         let bufferLoader = BufferLoader(
             document: document,
             binaryData: binaryData,
@@ -377,27 +378,22 @@ public final class GLTFAssetLoader {
         var worldMax = SIMD3<Float>(repeating: -Float.infinity)
         var foundBounds = false
 
-        let sceneIndex = document.scene ?? 0
-        let scenes = document.scenes ?? []
-        if sceneIndex < scenes.count {
-            let scene = scenes[sceneIndex]
-            for rootNodeIndex in scene.nodes ?? [] {
-                Self.traverse(
-                    nodeIndex: rootNodeIndex,
-                    document: document,
-                    runtimePrimitives: runtimePrimitives,
-                    runtimeMaterials: runtimeMaterials,
-                    defaultMaterial: defaultMaterial,
-                    lightDefinitions: lightDefinitions,
-                    skinDefinitions: skinDefinitions,
-                    nodeWorldMatrices: nodeWorldMatrices,
-                    drawCalls: &drawCalls,
-                    lights: &lights,
-                    worldMin: &worldMin,
-                    worldMax: &worldMax,
-                    foundBounds: &foundBounds
-                )
-            }
+        for node in sceneNodes {
+            Self.appendNode(
+                nodeIndex: node.index,
+                document: document,
+                runtimePrimitives: runtimePrimitives,
+                runtimeMaterials: runtimeMaterials,
+                defaultMaterial: defaultMaterial,
+                lightDefinitions: lightDefinitions,
+                skinDefinitions: skinDefinitions,
+                nodeWorldMatrices: nodeWorldMatrices,
+                drawCalls: &drawCalls,
+                lights: &lights,
+                worldMin: &worldMin,
+                worldMax: &worldMax,
+                foundBounds: &foundBounds
+            )
         }
 
         if !foundBounds {
@@ -426,6 +422,7 @@ public final class GLTFAssetLoader {
             lights: lights,
             animations: animations,
             _document: document,
+            _sceneNodes: sceneNodes,
             _runtimePrimitives: runtimePrimitives,
             _runtimeMaterials: runtimeMaterials,
             _defaultMaterial: defaultMaterial,
@@ -1090,7 +1087,8 @@ public final class GLTFAssetLoader {
 
     // MARK: - Scene traversal
 
-    private static func traverse(
+    /// Appends the draw calls and light of one node. Children are not visited.
+    private static func appendNode(
         nodeIndex: Int,
         document: GLTFDocument,
         runtimePrimitives: [[GLTFAssetLoader.PrimitiveBuildResult?]],
@@ -1105,7 +1103,7 @@ public final class GLTFAssetLoader {
         worldMax: inout SIMD3<Float>,
         foundBounds: inout Bool
     ) {
-        guard let nodes = document.nodes, nodeIndex < nodes.count else { return }
+        guard let nodes = document.nodes, nodes.indices.contains(nodeIndex) else { return }
         let node = nodes[nodeIndex]
         let worldMatrix = nodeWorldMatrices[nodeIndex]
 
@@ -1189,24 +1187,6 @@ public final class GLTFAssetLoader {
                 definition: lightDefinitions[lightIndex],
                 worldMatrix: worldMatrix
             ))
-        }
-
-        for child in node.children ?? [] {
-            traverse(
-                nodeIndex: child,
-                document: document,
-                runtimePrimitives: runtimePrimitives,
-                runtimeMaterials: runtimeMaterials,
-                defaultMaterial: defaultMaterial,
-                lightDefinitions: lightDefinitions,
-                skinDefinitions: skinDefinitions,
-                nodeWorldMatrices: nodeWorldMatrices,
-                drawCalls: &drawCalls,
-                lights: &lights,
-                worldMin: &worldMin,
-                worldMax: &worldMax,
-                foundBounds: &foundBounds
-            )
         }
     }
 
