@@ -163,14 +163,14 @@ public struct GLTFAsset {
         //    only the model matrices + skin palettes change.
         var rebuilt: [GLTFDrawCall] = []
         for (nodeIndex, node) in nodes.enumerated() {
-            guard let meshIndex = node.mesh, meshIndex < _runtimePrimitives.count else { continue }
+            guard let meshIndex = node.mesh, _runtimePrimitives.indices.contains(meshIndex) else { continue }
             let worldMatrix = nodeWorldMatrices[nodeIndex]
 
             let skinPalette: [simd_float4x4]? = {
-                guard let skinIndex = node.skin, skinIndex < _skinDefinitions.count else { return nil }
+                guard let skinIndex = node.skin, _skinDefinitions.indices.contains(skinIndex) else { return nil }
                 let skin = _skinDefinitions[skinIndex]
                 return zip(skin.jointNodeIndices, skin.inverseBindMatrices).map { jointNode, ibm in
-                    let jointWorld = jointNode < nodeWorldMatrices.count ? nodeWorldMatrices[jointNode] : matrix_identity_float4x4
+                    let jointWorld = nodeWorldMatrices.indices.contains(jointNode) ? nodeWorldMatrices[jointNode] : matrix_identity_float4x4
                     return jointWorld * ibm
                 }
             }()
@@ -178,14 +178,14 @@ public struct GLTFAsset {
             // Effective weights for this mesh, defaulting to whatever was
             // authored on the glTF mesh itself.
             let effectiveWeights = meshWeights[meshIndex]
-                ?? (meshIndex < _defaultMeshWeights.count ? _defaultMeshWeights[meshIndex] : [])
+                ?? (_defaultMeshWeights.indices.contains(meshIndex) ? _defaultMeshWeights[meshIndex] : [])
 
             for (primitiveIndex, entry) in _runtimePrimitives[meshIndex].enumerated() {
                 guard let entry = entry else { continue }
                 let mesh = entry.mesh
                 let materialIndex = entry.materialIndex
                 let material: GLTFRenderableMaterial = {
-                    if let idx = materialIndex, idx < _runtimeMaterials.count {
+                    if let idx = materialIndex, _runtimeMaterials.indices.contains(idx) {
                         return _runtimeMaterials[idx]
                     }
                     return _defaultMaterial
@@ -479,7 +479,7 @@ public final class GLTFAssetLoader {
             var runtimeChannels: [GLTFRuntimeChannel] = []
             var duration: Float = 0
             for docChannel in docAnim.channels {
-                guard docChannel.sampler < runtimeSamplers.count else { continue }
+                guard runtimeSamplers.indices.contains(docChannel.sampler) else { continue }
                 let sampler = runtimeSamplers[docChannel.sampler]
                 if let last = sampler.times.last { duration = max(duration, last) }
 
@@ -879,7 +879,7 @@ public final class GLTFAssetLoader {
         // visibly wrong shading.
         if tangentsSynthesised, let materialIndex = gltf.material,
            let materials = document.materials,
-           materialIndex < materials.count,
+           materials.indices.contains(materialIndex),
            materials[materialIndex].normalTexture != nil {
             vrmLog("[GLTFAssetLoader] Synthesised (1,0,0,1) tangents for a primitive whose material '" +
                    (materials[materialIndex].name ?? "<unnamed>") +
@@ -1108,16 +1108,16 @@ public final class GLTFAssetLoader {
         let worldMatrix = nodeWorldMatrices[nodeIndex]
 
         if let meshIndex = node.mesh,
-           meshIndex < runtimePrimitives.count {
+           runtimePrimitives.indices.contains(meshIndex) {
             // Skin palette (skinned primitives only). Same palette for every
             // primitive in this mesh because the skin attaches to the node,
             // not the primitive.
             let skinPalette: [simd_float4x4]? = {
                 guard let skinIndex = node.skin,
-                      skinIndex < skinDefinitions.count else { return nil }
+                      skinDefinitions.indices.contains(skinIndex) else { return nil }
                 let skin = skinDefinitions[skinIndex]
                 return zip(skin.jointNodeIndices, skin.inverseBindMatrices).map { jointNode, ibm in
-                    let jointWorld = jointNode < nodeWorldMatrices.count ? nodeWorldMatrices[jointNode] : matrix_identity_float4x4
+                    let jointWorld = nodeWorldMatrices.indices.contains(jointNode) ? nodeWorldMatrices[jointNode] : matrix_identity_float4x4
                     return jointWorld * ibm
                 }
             }()
@@ -1127,7 +1127,7 @@ public final class GLTFAssetLoader {
                 let mesh = entry.mesh
                 let materialIndex = entry.materialIndex
                 let material: GLTFRenderableMaterial = {
-                    if let idx = materialIndex, idx < runtimeMaterials.count {
+                    if let idx = materialIndex, runtimeMaterials.indices.contains(idx) {
                         return runtimeMaterials[idx]
                     }
                     return defaultMaterial
@@ -1158,13 +1158,14 @@ public final class GLTFAssetLoader {
                 //   Approximation: union of joint translations from the bind-
                 //   pose skin palette, padded slightly to account for vertices
                 //   extending beyond the skeleton (fingertips past wrists, etc.).
-                if mesh.isSkinned, let nodeSkin = node.skin, nodeSkin < skinDefinitions.count {
+                if mesh.isSkinned, let nodeSkin = node.skin, skinDefinitions.indices.contains(nodeSkin) {
                     let skin = skinDefinitions[nodeSkin]
-                    for jointNode in skin.jointNodeIndices where jointNode < nodeWorldMatrices.count {
+                    for jointNode in skin.jointNodeIndices where nodeWorldMatrices.indices.contains(jointNode) {
                         let t = nodeWorldMatrices[jointNode].columns.3
                         let p = SIMD3<Float>(t.x, t.y, t.z)
                         worldMin = simd_min(worldMin, p)
                         worldMax = simd_max(worldMax, p)
+                        foundBounds = true
                     }
                 } else {
                     let (transformedMin, transformedMax) = Self.transformAABB(
@@ -1172,8 +1173,8 @@ public final class GLTFAssetLoader {
                     )
                     worldMin = simd_min(worldMin, transformedMin)
                     worldMax = simd_max(worldMax, transformedMax)
+                    foundBounds = true
                 }
-                foundBounds = true
             }
         }
 
@@ -1182,7 +1183,7 @@ public final class GLTFAssetLoader {
            let khrWrapper = nodeExtensions["KHR_lights_punctual"],
            let khrDict = khrWrapper.value as? [String: Any],
            let lightIndex = khrDict["light"] as? Int,
-           lightIndex < lightDefinitions.count {
+           lightDefinitions.indices.contains(lightIndex) {
             lights.append(makeLightUniform(
                 definition: lightDefinitions[lightIndex],
                 worldMatrix: worldMatrix
