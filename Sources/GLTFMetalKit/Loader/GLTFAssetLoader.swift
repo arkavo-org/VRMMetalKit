@@ -794,7 +794,8 @@ public final class GLTFAssetLoader {
     }
 
     /// Returns the primitive build result or `nil` if the primitive should be skipped
-    /// (non-triangle mode, missing POSITION, accessor decode failure).
+    /// (non-triangle mode, missing POSITION, accessor decode failure, vertex
+    /// indices out of range).
     ///
     /// `document` is threaded through so we can inspect the material slot
     /// when warning about MikkTSpace fallbacks.
@@ -980,7 +981,11 @@ public final class GLTFAssetLoader {
             // Promote UInt8 → UInt16 (rare and small enough that the copy is cheap).
             do {
                 let asUInt32 = try bufferLoader.loadAccessorAsUInt32(indicesAccessor)
-                let maxIndex = asUInt32.max() ?? 0
+                // The GPU fetches vertices without a bounds check.
+                guard let maxIndex = asUInt32.max(), Int(maxIndex) < vertexCount else {
+                    vrmLog("[GLTFAssetLoader] Skipping primitive: indices accessor \(indicesAccessor) is empty or points past its \(vertexCount) vertices")
+                    return nil
+                }
                 if maxIndex < 0x1_0000 {
                     let asUInt16 = asUInt32.map { UInt16($0) }
                     indexBuffer = asUInt16.withUnsafeBufferPointer { ptr in
