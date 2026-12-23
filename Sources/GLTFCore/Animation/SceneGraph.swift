@@ -20,30 +20,83 @@ import simd
 /// Helper functions for traversing and computing matrix hierarchies on glTF scene graphs.
 public enum GLTFSceneGraph {
 
-    /// Recursively computes the world matrix of every node, starting from
-    /// scene roots. Run once after parsing TRS / matrix and before scene
-    /// traversal so skin-palette computation has every joint's transform.
+    /// A node reached from the active scene, with the node it was reached from.
+    package struct SceneNode: Sendable {
+        package let index: Int
+        /// `nil` for scene roots.
+        package let parent: Int?
+    }
+
+    /// Lists the nodes of the active scene in depth-first order, parents
+    /// before children. The walk is iterative, so depth is not bounded by the
+    /// stack, and each node is visited at most once.
+    ///
+    /// - Parameter onInvalid: Called for each index that is out of range or
+    ///   already visited. Throw to reject the document; return to skip the link.
+    package static func sceneNodes(
+        in document: GLTFDocument,
+        onInvalid: (_ nodeIndex: Int, _ reason: String) throws -> Void
+    ) rethrows -> [SceneNode] {
+        let nodes = document.nodes ?? []
+        let scenes = document.scenes ?? []
+        let sceneIndex = document.scene ?? 0
+        guard scenes.indices.contains(sceneIndex) else { return [] }
+
+        var ordered: [SceneNode] = []
+        var visited = [Bool](repeating: false, count: nodes.count)
+        var pending = (scenes[sceneIndex].nodes ?? []).reversed().map { SceneNode(index: $0, parent: nil) }
+
+        func source(of node: SceneNode) -> String {
+            node.parent.map { "a child of node \($0)" } ?? "a root of scene \(sceneIndex)"
+        }
+
+        while let next = pending.popLast() {
+            guard nodes.indices.contains(next.index) else {
+                try onInvalid(next.index, "Listed as \(source(of: next)), but the document has \(nodes.count) node(s)")
+                continue
+            }
+            guard !visited[next.index] else {
+                try onInvalid(next.index, "Listed as \(source(of: next)), but the node was already reached in this scene (cycle, shared child or duplicate entry)")
+                continue
+            }
+            visited[next.index] = true
+            ordered.append(next)
+            for child in (nodes[next.index].children ?? []).reversed() {
+                pending.append(SceneNode(index: child, parent: next.index))
+            }
+        }
+        return ordered
+    }
+
+    /// Computes the world matrix of every node in the active scene. Run once
+    /// after parsing TRS / matrix and before scene traversal so skin-palette
+    /// computation has every joint's transform.
+    ///
+    /// Links that break the strict-tree rule (an index out of range, or a node
+    /// already reached) are skipped, so malformed documents are safe to pass.
+    ///
+    /// - Precondition: `output` has at least as many elements as `document.nodes`.
     public static func computeWorldMatrices(
         document: GLTFDocument,
         into output: inout [simd_float4x4]
     ) {
-        guard let nodes = document.nodes else { return }
-        let sceneIndex = document.scene ?? 0
-        let scenes = document.scenes ?? []
-        guard sceneIndex < scenes.count else { return }
+        computeWorldMatrices(
+            document: document,
+            sceneNodes: sceneNodes(in: document, onInvalid: { _, _ in }),
+            into: &output
+        )
+    }
 
-        func walk(_ nodeIndex: Int, parent: simd_float4x4) {
-            guard nodeIndex < nodes.count else { return }
-            let local = localMatrix(for: nodes[nodeIndex])
-            let world = parent * local
-            output[nodeIndex] = world
-            for child in nodes[nodeIndex].children ?? [] {
-                walk(child, parent: world)
-            }
-        }
-
-        for root in scenes[sceneIndex].nodes ?? [] {
-            walk(root, parent: matrix_identity_float4x4)
+    /// Computes world matrices for nodes already listed by ``sceneNodes(in:onInvalid:)``.
+    package static func computeWorldMatrices(
+        document: GLTFDocument,
+        sceneNodes: [SceneNode],
+        into output: inout [simd_float4x4]
+    ) {
+        let nodes = document.nodes ?? []
+        for node in sceneNodes {
+            let local = localMatrix(for: nodes[node.index])
+            output[node.index] = node.parent.map { output[$0] * local } ?? local
         }
     }
 

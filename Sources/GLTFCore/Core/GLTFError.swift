@@ -44,6 +44,9 @@ public enum GLTFError: Error {
     /// A required vertex attribute (e.g. `POSITION`) is absent on the mesh.
     case missingVertexAttribute(meshIndex: Int, attributeName: String, filePath: String?)
 
+    /// The scene's node graph is not a set of strict trees: an index is out of range or a node is reached twice.
+    case invalidNodeHierarchy(nodeIndex: Int, reason: String, filePath: String?)
+
     /// A GPU operation was requested but no Metal device has been assigned.
     case deviceNotSet(context: String)
     /// A file path could not be resolved or read.
@@ -194,6 +197,19 @@ extension GLTFError: LocalizedError {
             • JOINTS_0, WEIGHTS_0 (for skinning) - bone influences
 
             Ensure your 3D model has this data and it's properly exported.
+            """
+
+        case .invalidNodeHierarchy(let nodeIndex, let reason, let filePath):
+            let fileInfo = filePath.map { "File: '\($0)'\n" } ?? ""
+            return """
+            ❌ Invalid Node Hierarchy
+
+            \(fileInfo)Node index: \(nodeIndex)
+            Reason: \(reason)
+
+            Suggestion: Check that every index in `scenes[].nodes` and `nodes[].children` refers to an existing node, and that each node has at most one parent with no cycles. Re-export the model or run it through a glTF validator.
+
+            glTF Spec: https://registry.khronos.org/glTF/specs/2.0/glTF-2.0.html#nodes-and-hierarchy
             """
 
         case .deviceNotSet(let context):

@@ -57,6 +57,8 @@ public struct GLTFAsset {
     // draw calls at arbitrary times without re-decoding buffers.
 
     internal let _document: GLTFDocument
+    /// Validated nodes of the active scene, parents before children.
+    internal let _sceneNodes: [GLTFSceneGraph.SceneNode]
     internal let _runtimePrimitives: [[GLTFAssetLoader.PrimitiveBuildResult?]]
     internal let _runtimeMaterials: [GLTFRenderableMaterial]
     internal let _defaultMaterial: GLTFRenderableMaterial
@@ -147,38 +149,28 @@ public struct GLTFAsset {
 
         // 3. Recompute world matrices from the sampled TRS.
         var nodeWorldMatrices = [simd_float4x4](repeating: matrix_identity_float4x4, count: nodes.count)
-        let sceneIndex = _document.scene ?? 0
-        let scenes = _document.scenes ?? []
-        guard sceneIndex < scenes.count else { return drawCalls }
+        guard (_document.scenes ?? []).indices.contains(_document.scene ?? 0) else { return drawCalls }
 
-        func walk(_ nodeIndex: Int, parent: simd_float4x4) {
-            guard nodeIndex < nodes.count else { return }
-            let t = simd_float4x4(translation: translations[nodeIndex])
-            let r = simd_float4x4(rotations[nodeIndex])
-            let s = simd_float4x4(scale: scales[nodeIndex])
+        for node in _sceneNodes {
+            let t = simd_float4x4(translation: translations[node.index])
+            let r = simd_float4x4(rotations[node.index])
+            let s = simd_float4x4(scale: scales[node.index])
             let local = t * r * s
-            let world = parent * local
-            nodeWorldMatrices[nodeIndex] = world
-            for child in nodes[nodeIndex].children ?? [] {
-                walk(child, parent: world)
-            }
-        }
-        for root in scenes[sceneIndex].nodes ?? [] {
-            walk(root, parent: matrix_identity_float4x4)
+            nodeWorldMatrices[node.index] = node.parent.map { nodeWorldMatrices[$0] * local } ?? local
         }
 
         // 4. Rebuild draw calls. Reuses the same runtime meshes/materials —
         //    only the model matrices + skin palettes change.
         var rebuilt: [GLTFDrawCall] = []
         for (nodeIndex, node) in nodes.enumerated() {
-            guard let meshIndex = node.mesh, meshIndex < _runtimePrimitives.count else { continue }
+            guard let meshIndex = node.mesh, _runtimePrimitives.indices.contains(meshIndex) else { continue }
             let worldMatrix = nodeWorldMatrices[nodeIndex]
 
             let skinPalette: [simd_float4x4]? = {
-                guard let skinIndex = node.skin, skinIndex < _skinDefinitions.count else { return nil }
+                guard let skinIndex = node.skin, _skinDefinitions.indices.contains(skinIndex) else { return nil }
                 let skin = _skinDefinitions[skinIndex]
                 return zip(skin.jointNodeIndices, skin.inverseBindMatrices).map { jointNode, ibm in
-                    let jointWorld = jointNode < nodeWorldMatrices.count ? nodeWorldMatrices[jointNode] : matrix_identity_float4x4
+                    let jointWorld = nodeWorldMatrices.indices.contains(jointNode) ? nodeWorldMatrices[jointNode] : matrix_identity_float4x4
                     return jointWorld * ibm
                 }
             }()
@@ -186,14 +178,14 @@ public struct GLTFAsset {
             // Effective weights for this mesh, defaulting to whatever was
             // authored on the glTF mesh itself.
             let effectiveWeights = meshWeights[meshIndex]
-                ?? (meshIndex < _defaultMeshWeights.count ? _defaultMeshWeights[meshIndex] : [])
+                ?? (_defaultMeshWeights.indices.contains(meshIndex) ? _defaultMeshWeights[meshIndex] : [])
 
             for (primitiveIndex, entry) in _runtimePrimitives[meshIndex].enumerated() {
                 guard let entry = entry else { continue }
                 let mesh = entry.mesh
                 let materialIndex = entry.materialIndex
                 let material: GLTFRenderableMaterial = {
-                    if let idx = materialIndex, idx < _runtimeMaterials.count {
+                    if let idx = materialIndex, _runtimeMaterials.indices.contains(idx) {
                         return _runtimeMaterials[idx]
                     }
                     return _defaultMaterial
@@ -232,7 +224,8 @@ public struct GLTFAsset {
                             indexCount: mesh.indexCount,
                             indexType: mesh.indexType,
                             primitiveType: mesh.primitiveType,
-                            isSkinned: skinned
+                            isSkinned: skinned,
+                            requiredJointCount: skinned ? mesh.requiredJointCount : 0
                         )
                     } else {
                         drawMesh = mesh
@@ -276,18 +269,27 @@ public final class GLTFAssetLoader {
             document: parsed.document,
             binaryData: parsed.binaryData,
             baseURL: url.deletingLastPathComponent(),
-            device: device
+            device: device,
+            filePath: url.path
         )
     }
 
     /// Build path used by ``load(from:device:)`` and the (test-only) in-memory
     /// path that constructs a `GLTFDocument` directly.
+    ///
+    /// - Throws: ``GLTFError/invalidNodeHierarchy(nodeIndex:reason:filePath:)``
+    ///   when the active scene's nodes are not a set of strict trees.
     public func build(
         document: GLTFDocument,
         binaryData: Data?,
         baseURL: URL?,
-        device: MTLDevice
+        device: MTLDevice,
+        filePath: String? = nil
     ) async throws -> GLTFAsset {
+        let sceneNodes = try GLTFSceneGraph.sceneNodes(in: document) { nodeIndex, reason in
+            throw GLTFError.invalidNodeHierarchy(nodeIndex: nodeIndex, reason: reason, filePath: filePath)
+        }
+
         let bufferLoader = BufferLoader(
             document: document,
             binaryData: binaryData,
@@ -369,7 +371,7 @@ public final class GLTFAssetLoader {
         // traverse to emit draw calls + light placement.
         let nodeCount = document.nodes?.count ?? 0
         var nodeWorldMatrices = [simd_float4x4](repeating: matrix_identity_float4x4, count: nodeCount)
-        GLTFSceneGraph.computeWorldMatrices(document: document, into: &nodeWorldMatrices)
+        GLTFSceneGraph.computeWorldMatrices(document: document, sceneNodes: sceneNodes, into: &nodeWorldMatrices)
 
         var drawCalls: [GLTFDrawCall] = []
         var lights: [GLTFPunctualLightUniform] = []
@@ -377,27 +379,22 @@ public final class GLTFAssetLoader {
         var worldMax = SIMD3<Float>(repeating: -Float.infinity)
         var foundBounds = false
 
-        let sceneIndex = document.scene ?? 0
-        let scenes = document.scenes ?? []
-        if sceneIndex < scenes.count {
-            let scene = scenes[sceneIndex]
-            for rootNodeIndex in scene.nodes ?? [] {
-                Self.traverse(
-                    nodeIndex: rootNodeIndex,
-                    document: document,
-                    runtimePrimitives: runtimePrimitives,
-                    runtimeMaterials: runtimeMaterials,
-                    defaultMaterial: defaultMaterial,
-                    lightDefinitions: lightDefinitions,
-                    skinDefinitions: skinDefinitions,
-                    nodeWorldMatrices: nodeWorldMatrices,
-                    drawCalls: &drawCalls,
-                    lights: &lights,
-                    worldMin: &worldMin,
-                    worldMax: &worldMax,
-                    foundBounds: &foundBounds
-                )
-            }
+        for node in sceneNodes {
+            Self.appendNode(
+                nodeIndex: node.index,
+                document: document,
+                runtimePrimitives: runtimePrimitives,
+                runtimeMaterials: runtimeMaterials,
+                defaultMaterial: defaultMaterial,
+                lightDefinitions: lightDefinitions,
+                skinDefinitions: skinDefinitions,
+                nodeWorldMatrices: nodeWorldMatrices,
+                drawCalls: &drawCalls,
+                lights: &lights,
+                worldMin: &worldMin,
+                worldMax: &worldMax,
+                foundBounds: &foundBounds
+            )
         }
 
         if !foundBounds {
@@ -426,6 +423,7 @@ public final class GLTFAssetLoader {
             lights: lights,
             animations: animations,
             _document: document,
+            _sceneNodes: sceneNodes,
             _runtimePrimitives: runtimePrimitives,
             _runtimeMaterials: runtimeMaterials,
             _defaultMaterial: defaultMaterial,
@@ -482,7 +480,7 @@ public final class GLTFAssetLoader {
             var runtimeChannels: [GLTFRuntimeChannel] = []
             var duration: Float = 0
             for docChannel in docAnim.channels {
-                guard docChannel.sampler < runtimeSamplers.count else { continue }
+                guard runtimeSamplers.indices.contains(docChannel.sampler) else { continue }
                 let sampler = runtimeSamplers[docChannel.sampler]
                 if let last = sampler.times.last { duration = max(duration, last) }
 
@@ -882,7 +880,7 @@ public final class GLTFAssetLoader {
         // visibly wrong shading.
         if tangentsSynthesised, let materialIndex = gltf.material,
            let materials = document.materials,
-           materialIndex < materials.count,
+           materials.indices.contains(materialIndex),
            materials[materialIndex].normalTexture != nil {
             vrmLog("[GLTFAssetLoader] Synthesised (1,0,0,1) tangents for a primitive whose material '" +
                    (materials[materialIndex].name ?? "<unnamed>") +
@@ -912,16 +910,21 @@ public final class GLTFAssetLoader {
             jointsOut.reserveCapacity(vertexCount)
             weightsOut.reserveCapacity(vertexCount)
             for i in 0..<vertexCount {
-                jointsOut.append(SIMD4<UInt16>(
+                let weights = SIMD4<Float>(
+                    weightsRaw[i*4 + 0], weightsRaw[i*4 + 1],
+                    weightsRaw[i*4 + 2], weightsRaw[i*4 + 3]
+                )
+                // The shader reads the palette even at zero weight, so unused
+                // slots point at joint 0 and cannot index past the end.
+                var joints = SIMD4<UInt16>(
                     UInt16(truncatingIfNeeded: jointsRaw[i*4 + 0]),
                     UInt16(truncatingIfNeeded: jointsRaw[i*4 + 1]),
                     UInt16(truncatingIfNeeded: jointsRaw[i*4 + 2]),
                     UInt16(truncatingIfNeeded: jointsRaw[i*4 + 3])
-                ))
-                weightsOut.append(SIMD4<Float>(
-                    weightsRaw[i*4 + 0], weightsRaw[i*4 + 1],
-                    weightsRaw[i*4 + 2], weightsRaw[i*4 + 3]
-                ))
+                )
+                for slot in 0..<4 where weights[slot] == 0 { joints[slot] = 0 }
+                jointsOut.append(joints)
+                weightsOut.append(weights)
             }
             return PrimitiveSkinningData(joints: jointsOut, weights: weightsOut)
         }()
@@ -1004,7 +1007,8 @@ public final class GLTFAssetLoader {
             indexCount: indexCount,
             indexType: indexType,
             primitiveType: .triangle,
-            isSkinned: isSkinned
+            isSkinned: isSkinned,
+            requiredJointCount: skinningData.map { Int($0.joints.reduce(0) { max($0, $1.max()) }) + 1 } ?? 0
         )
 
         // Optional morph-target data — extracted for both skinned and
@@ -1090,7 +1094,8 @@ public final class GLTFAssetLoader {
 
     // MARK: - Scene traversal
 
-    private static func traverse(
+    /// Appends the draw calls and light of one node. Children are not visited.
+    private static func appendNode(
         nodeIndex: Int,
         document: GLTFDocument,
         runtimePrimitives: [[GLTFAssetLoader.PrimitiveBuildResult?]],
@@ -1105,21 +1110,21 @@ public final class GLTFAssetLoader {
         worldMax: inout SIMD3<Float>,
         foundBounds: inout Bool
     ) {
-        guard let nodes = document.nodes, nodeIndex < nodes.count else { return }
+        guard let nodes = document.nodes, nodes.indices.contains(nodeIndex) else { return }
         let node = nodes[nodeIndex]
         let worldMatrix = nodeWorldMatrices[nodeIndex]
 
         if let meshIndex = node.mesh,
-           meshIndex < runtimePrimitives.count {
+           runtimePrimitives.indices.contains(meshIndex) {
             // Skin palette (skinned primitives only). Same palette for every
             // primitive in this mesh because the skin attaches to the node,
             // not the primitive.
             let skinPalette: [simd_float4x4]? = {
                 guard let skinIndex = node.skin,
-                      skinIndex < skinDefinitions.count else { return nil }
+                      skinDefinitions.indices.contains(skinIndex) else { return nil }
                 let skin = skinDefinitions[skinIndex]
                 return zip(skin.jointNodeIndices, skin.inverseBindMatrices).map { jointNode, ibm in
-                    let jointWorld = jointNode < nodeWorldMatrices.count ? nodeWorldMatrices[jointNode] : matrix_identity_float4x4
+                    let jointWorld = nodeWorldMatrices.indices.contains(jointNode) ? nodeWorldMatrices[jointNode] : matrix_identity_float4x4
                     return jointWorld * ibm
                 }
             }()
@@ -1129,7 +1134,7 @@ public final class GLTFAssetLoader {
                 let mesh = entry.mesh
                 let materialIndex = entry.materialIndex
                 let material: GLTFRenderableMaterial = {
-                    if let idx = materialIndex, idx < runtimeMaterials.count {
+                    if let idx = materialIndex, runtimeMaterials.indices.contains(idx) {
                         return runtimeMaterials[idx]
                     }
                     return defaultMaterial
@@ -1160,13 +1165,14 @@ public final class GLTFAssetLoader {
                 //   Approximation: union of joint translations from the bind-
                 //   pose skin palette, padded slightly to account for vertices
                 //   extending beyond the skeleton (fingertips past wrists, etc.).
-                if mesh.isSkinned, let nodeSkin = node.skin, nodeSkin < skinDefinitions.count {
+                if mesh.isSkinned, let nodeSkin = node.skin, skinDefinitions.indices.contains(nodeSkin) {
                     let skin = skinDefinitions[nodeSkin]
-                    for jointNode in skin.jointNodeIndices where jointNode < nodeWorldMatrices.count {
+                    for jointNode in skin.jointNodeIndices where nodeWorldMatrices.indices.contains(jointNode) {
                         let t = nodeWorldMatrices[jointNode].columns.3
                         let p = SIMD3<Float>(t.x, t.y, t.z)
                         worldMin = simd_min(worldMin, p)
                         worldMax = simd_max(worldMax, p)
+                        foundBounds = true
                     }
                 } else {
                     let (transformedMin, transformedMax) = Self.transformAABB(
@@ -1174,8 +1180,8 @@ public final class GLTFAssetLoader {
                     )
                     worldMin = simd_min(worldMin, transformedMin)
                     worldMax = simd_max(worldMax, transformedMax)
+                    foundBounds = true
                 }
-                foundBounds = true
             }
         }
 
@@ -1184,29 +1190,11 @@ public final class GLTFAssetLoader {
            let khrWrapper = nodeExtensions["KHR_lights_punctual"],
            let khrDict = khrWrapper.value as? [String: Any],
            let lightIndex = khrDict["light"] as? Int,
-           lightIndex < lightDefinitions.count {
+           lightDefinitions.indices.contains(lightIndex) {
             lights.append(makeLightUniform(
                 definition: lightDefinitions[lightIndex],
                 worldMatrix: worldMatrix
             ))
-        }
-
-        for child in node.children ?? [] {
-            traverse(
-                nodeIndex: child,
-                document: document,
-                runtimePrimitives: runtimePrimitives,
-                runtimeMaterials: runtimeMaterials,
-                defaultMaterial: defaultMaterial,
-                lightDefinitions: lightDefinitions,
-                skinDefinitions: skinDefinitions,
-                nodeWorldMatrices: nodeWorldMatrices,
-                drawCalls: &drawCalls,
-                lights: &lights,
-                worldMin: &worldMin,
-                worldMax: &worldMax,
-                foundBounds: &foundBounds
-            )
         }
     }
 
