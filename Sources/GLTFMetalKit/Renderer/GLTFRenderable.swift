@@ -93,6 +93,9 @@ public struct GLTFRenderableMesh {
     /// layout and the draw must go through the skinned pipeline + bind a
     /// skin palette. `false` for the basic ``GLTFRenderableVertex`` layout.
     public let isSkinned: Bool
+    /// Skin palette entries the vertices can index: one more than the highest
+    /// joint any vertex uses. Zero for non-skinned meshes.
+    var requiredJointCount = 0
 
     /// Builds a non-indexed mesh from in-memory vertices. Direct-array draw.
     public static func make(
@@ -374,6 +377,14 @@ public struct GLTFDrawCall {
         self.material = material
         self.modelMatrix = modelMatrix
         self.skinPalette = skinPalette
+    }
+
+    /// `false` when a skinned mesh's vertices would index past the end of the
+    /// skin palette, or there is no palette to bind.
+    var hasRequiredSkinPalette: Bool {
+        guard mesh.isSkinned else { return true }
+        guard let skinPalette, !skinPalette.isEmpty else { return false }
+        return skinPalette.count >= mesh.requiredJointCount
     }
 }
 

@@ -369,6 +369,9 @@ public final class GLTFRenderer: @unchecked Sendable {
     /// mesh's `isSkinned` flag. The encoder must already be configured
     /// for a render pass with a depth attachment.
     ///
+    /// Skinned draws whose palette is missing or too short for the mesh's
+    /// joint indices are skipped.
+    ///
     /// - Parameters:
     ///   - calls: Draw calls in scene-graph order (back-to-front not yet enforced).
     ///   - scene: Per-frame state: view-projection, camera, directional light.
@@ -427,6 +430,9 @@ public final class GLTFRenderer: @unchecked Sendable {
         encoder.setFragmentBytes(&lightArray, length: bufferSize, index: GLTFShaderBindings.lightsBuffer)
 
         for call in calls {
+            // The vertex shader indexes the palette without a bounds check.
+            guard call.hasRequiredSkinPalette else { continue }
+
             // Pick + bind pipeline state for this draw.
             let pipelineForCall = call.mesh.isSkinned ? pipelineStates.skinnedOpaque : pipelineStates.opaque
             if pipelineForCall !== currentPipeline {

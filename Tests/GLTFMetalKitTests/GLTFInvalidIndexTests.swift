@@ -108,6 +108,71 @@ final class GLTFInvalidIndexTests: XCTestCase {
         }
     }
 
+    // MARK: - Skin palette coverage
+
+    func testSkinnedDrawNeedsPaletteCoveringItsJoints() async throws {
+        let cases: [(name: String, indices: Indices, drawable: Bool)] = [
+            ("valid", Indices(), true),
+            ("missing skin", Indices(skin: -1), false),
+            ("joint past palette", Indices(vertexJoint: 1), false),
+            ("unweighted joint past palette", Indices(unweightedVertexJoint: 200), true),
+        ]
+        for (name, indices, drawable) in cases {
+            let asset = try await load(indices)
+            for draws in [asset.drawCalls, asset.drawCalls(animationIndex: 0, time: 0)] {
+                XCTAssertEqual(draws.map(\.hasRequiredSkinPalette), [drawable], name)
+            }
+        }
+    }
+
+    func testMorphedSkinnedDrawKeepsJointRequirement() async throws {
+        let asset = try await load(Indices(vertexJoint: 1, morphWeight: 1))
+        let draw = try XCTUnwrap(asset.drawCalls(animationIndex: 0, time: 0).first)
+        XCTAssertFalse(draw.mesh.vertexBuffer === asset.drawCalls[0].mesh.vertexBuffer)
+        XCTAssertFalse(draw.hasRequiredSkinPalette)
+    }
+
+    /// Without the palette check this aborts under `MTL_DEBUG_LAYER=1`.
+    func testEncodingInvalidSkinCompletes() async throws {
+        let asset = try await load(Indices(skin: -1))
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let renderer = try GLTFRenderer(device: device)
+        let pipelines = try renderer.makePipelineStates(colorFormat: .bgra8Unorm, depthFormat: .depth32Float)
+        let depthState = try XCTUnwrap(device.makeDepthStencilState(descriptor: MTLDepthStencilDescriptor()))
+
+        func target(_ format: MTLPixelFormat) throws -> MTLTexture {
+            let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+                pixelFormat: format, width: 16, height: 16, mipmapped: false)
+            descriptor.usage = .renderTarget
+            descriptor.storageMode = .private
+            return try XCTUnwrap(device.makeTexture(descriptor: descriptor))
+        }
+        let pass = MTLRenderPassDescriptor()
+        pass.colorAttachments[0].texture = try target(.bgra8Unorm)
+        pass.colorAttachments[0].loadAction = .clear
+        pass.depthAttachment.texture = try target(.depth32Float)
+        pass.depthAttachment.loadAction = .clear
+
+        let commandBuffer = try XCTUnwrap(device.makeCommandQueue()?.makeCommandBuffer())
+        let encoder = try XCTUnwrap(commandBuffer.makeRenderCommandEncoder(descriptor: pass))
+        renderer.encodeOpaqueDrawCalls(
+            asset.drawCalls,
+            scene: GLTFSceneState(
+                viewProjection: matrix_identity_float4x4,
+                cameraPosition: SIMD3<Float>(0, 0, 1),
+                lightDirection: SIMD3<Float>(0, 0, -1),
+                lightColor: SIMD3<Float>(1, 1, 1)
+            ),
+            pipelineStates: pipelines,
+            depthState: depthState,
+            encoder: encoder
+        )
+        encoder.endEncoding()
+        commandBuffer.commit()
+        await commandBuffer.completed()
+        XCTAssertNil(commandBuffer.error)
+    }
+
     // MARK: - Helpers
 
     private struct Indices {
@@ -119,6 +184,11 @@ final class GLTFInvalidIndexTests: XCTestCase {
         var animationSampler = 0
         var animationTarget = 0
         var texture: Int?
+        /// `JOINTS_0.x`, which carries the full weight.
+        var vertexJoint: UInt8 = 0
+        /// `JOINTS_0.y`, which has zero weight.
+        var unweightedVertexJoint: UInt8 = 0
+        var morphWeight: Float?
     }
 
     /// Loads one node with a skinned triangle, a light and a one-key animation.
@@ -127,12 +197,14 @@ final class GLTFInvalidIndexTests: XCTestCase {
             throw XCTSkip("No Metal device available (CI without GPU)")
         }
         let baseColor = indices.texture.map { #","baseColorTexture":{"index":\#($0)}"# } ?? ""
+        let targets = indices.morphWeight == nil ? "" : #","targets":[{"POSITION":0}]"#
+        let weights = indices.morphWeight.map { #","weights":[\#($0)]"# } ?? ""
         let json = """
         {"asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0]}],
         "nodes":[{"mesh":\(indices.mesh),"skin":\(indices.skin),
             "extensions":{"KHR_lights_punctual":{"light":\(indices.light)}}}],
         "meshes":[{"primitives":[{"material":\(indices.material),
-            "attributes":{"POSITION":0,"JOINTS_0":1,"WEIGHTS_0":2}}]}],
+            "attributes":{"POSITION":0,"JOINTS_0":1,"WEIGHTS_0":2}\(targets)}]\(weights)}],
         "skins":[{"joints":[\(indices.joint)]}],
         "materials":[{"pbrMetallicRoughness":{"metallicFactor":0.25\(baseColor)}}],
         "animations":[{"samplers":[{"input":3,"output":4}],
@@ -156,7 +228,7 @@ final class GLTFInvalidIndexTests: XCTestCase {
             floats.withUnsafeBytes { bin.append(contentsOf: $0) }
         }
         append([0, 0, 0, 1, 0, 0, 0, 1, 0])
-        bin.append(Data(count: 12))
+        for _ in 0..<3 { bin.append(contentsOf: [indices.vertexJoint, indices.unweightedVertexJoint, 0, 0]) }
         append([1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0])
         append([0])
         append([0, 0, 0])

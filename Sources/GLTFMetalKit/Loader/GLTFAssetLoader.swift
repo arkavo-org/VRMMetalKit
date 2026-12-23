@@ -224,7 +224,8 @@ public struct GLTFAsset {
                             indexCount: mesh.indexCount,
                             indexType: mesh.indexType,
                             primitiveType: mesh.primitiveType,
-                            isSkinned: skinned
+                            isSkinned: skinned,
+                            requiredJointCount: skinned ? mesh.requiredJointCount : 0
                         )
                     } else {
                         drawMesh = mesh
@@ -909,16 +910,21 @@ public final class GLTFAssetLoader {
             jointsOut.reserveCapacity(vertexCount)
             weightsOut.reserveCapacity(vertexCount)
             for i in 0..<vertexCount {
-                jointsOut.append(SIMD4<UInt16>(
+                let weights = SIMD4<Float>(
+                    weightsRaw[i*4 + 0], weightsRaw[i*4 + 1],
+                    weightsRaw[i*4 + 2], weightsRaw[i*4 + 3]
+                )
+                // The shader reads the palette even at zero weight, so unused
+                // slots point at joint 0 and cannot index past the end.
+                var joints = SIMD4<UInt16>(
                     UInt16(truncatingIfNeeded: jointsRaw[i*4 + 0]),
                     UInt16(truncatingIfNeeded: jointsRaw[i*4 + 1]),
                     UInt16(truncatingIfNeeded: jointsRaw[i*4 + 2]),
                     UInt16(truncatingIfNeeded: jointsRaw[i*4 + 3])
-                ))
-                weightsOut.append(SIMD4<Float>(
-                    weightsRaw[i*4 + 0], weightsRaw[i*4 + 1],
-                    weightsRaw[i*4 + 2], weightsRaw[i*4 + 3]
-                ))
+                )
+                for slot in 0..<4 where weights[slot] == 0 { joints[slot] = 0 }
+                jointsOut.append(joints)
+                weightsOut.append(weights)
             }
             return PrimitiveSkinningData(joints: jointsOut, weights: weightsOut)
         }()
@@ -1001,7 +1007,8 @@ public final class GLTFAssetLoader {
             indexCount: indexCount,
             indexType: indexType,
             primitiveType: .triangle,
-            isSkinned: isSkinned
+            isSkinned: isSkinned,
+            requiredJointCount: skinningData.map { Int($0.joints.reduce(0) { max($0, $1.max()) }) + 1 } ?? 0
         )
 
         // Optional morph-target data — extracted for both skinned and
