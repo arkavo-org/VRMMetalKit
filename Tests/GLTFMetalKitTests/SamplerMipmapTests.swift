@@ -119,29 +119,24 @@ final class SamplerMipmapTests: XCTestCase {
     /// (`[188,0,0,128]` — 0.5 linear encodes to 188).
     func testLoaderWeightsAlphaOnlyForCoverageTextures() async throws {
         let sampler: [String: Any] = ["minFilter": 9987, "magFilter": 9729]
-        func level1Texel3(_ texture: MTLTexture) -> [UInt8] {
-            var out = [UInt8](repeating: 0, count: 8 * 8 * 4)
-            out.withUnsafeMutableBytes { buf in
-                texture.getBytes(buf.baseAddress!, bytesPerRow: 8 * 4,
-                                 from: MTLRegionMake2D(0, 0, 8, 8), mipmapLevel: 1)
-            }
-            return Array(out[(3 * 4)..<(3 * 4 + 4)])
+        func level1Texel3(_ texture: MTLTexture) throws -> [UInt8] {
+            Array(try readMipLevel(texture, 1)[(3 * 4)..<(3 * 4 + 4)])
         }
 
         let blend = try await loadFixtureTexture(
             samplerJSON: sampler, image: .redSevenColumns,
             materialJSON: ["pbrMetallicRoughness": ["baseColorTexture": ["index": 0]], "alphaMode": "BLEND"])
-        XCTAssertEqual(level1Texel3(blend), [255, 0, 0, 128],
+        XCTAssertEqual(try level1Texel3(blend), [255, 0, 0, 128],
                        "BLEND base color must be alpha-weighted through the loader")
 
         let data = try await loadFixtureTexture(
             samplerJSON: sampler, image: .redSevenColumns, sRGB: false,
             materialJSON: ["pbrMetallicRoughness": ["metallicRoughnessTexture": ["index": 0]], "alphaMode": "BLEND"])
-        XCTAssertEqual(level1Texel3(data), [128, 0, 0, 128],
+        XCTAssertEqual(try level1Texel3(data), [128, 0, 0, 128],
                        "data slot must filter independently through the loader, even on a BLEND material")
 
         let unbound = try await loadFixtureTexture(samplerJSON: sampler, image: .redSevenColumns, materialJSON: nil)
-        XCTAssertEqual(level1Texel3(unbound), [188, 0, 0, 128],
+        XCTAssertEqual(try level1Texel3(unbound), [188, 0, 0, 128],
                        "unbound sRGB texture must filter independently, in linear light, through the loader")
     }
 
@@ -161,23 +156,18 @@ final class SamplerMipmapTests: XCTestCase {
         XCTAssertGreaterThan(absent.mipmapLevelCount, 1, "absent sampler through ParallelTextureLoader defaults to a chain")
 
         let sampler: [String: Any] = ["minFilter": 9987, "magFilter": 9729]
-        func level1Texel3(_ texture: MTLTexture) -> [UInt8] {
-            var out = [UInt8](repeating: 0, count: 8 * 8 * 4)
-            out.withUnsafeMutableBytes { buf in
-                texture.getBytes(buf.baseAddress!, bytesPerRow: 8 * 4,
-                                 from: MTLRegionMake2D(0, 0, 8, 8), mipmapLevel: 1)
-            }
-            return Array(out[(3 * 4)..<(3 * 4 + 4)])
+        func level1Texel3(_ texture: MTLTexture) throws -> [UInt8] {
+            Array(try readMipLevel(texture, 1)[(3 * 4)..<(3 * 4 + 4)])
         }
         let blend = try await loadFixtureTextureParallel(
             samplerJSON: sampler, image: .redSevenColumns,
             materialJSON: ["pbrMetallicRoughness": ["baseColorTexture": ["index": 0]], "alphaMode": "BLEND"])
-        XCTAssertEqual(level1Texel3(blend), [255, 0, 0, 128],
+        XCTAssertEqual(try level1Texel3(blend), [255, 0, 0, 128],
                        "BLEND base color must be alpha-weighted through ParallelTextureLoader")
         let data = try await loadFixtureTextureParallel(
             samplerJSON: sampler, image: .redSevenColumns, sRGB: false,
             materialJSON: ["pbrMetallicRoughness": ["metallicRoughnessTexture": ["index": 0]], "alphaMode": "BLEND"])
-        XCTAssertEqual(level1Texel3(data), [128, 0, 0, 128],
+        XCTAssertEqual(try level1Texel3(data), [128, 0, 0, 128],
                        "data slot must filter independently through ParallelTextureLoader")
     }
 

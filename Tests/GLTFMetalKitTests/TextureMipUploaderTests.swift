@@ -95,15 +95,8 @@ final class TextureMipUploaderTests: XCTestCase {
         return try XCTUnwrap(texture, "makeTexture returned nil")
     }
 
-    private func readLevel(_ texture: MTLTexture, _ level: Int) -> (bytes: [UInt8], w: Int, h: Int) {
-        let w = max(1, texture.width >> level)
-        let h = max(1, texture.height >> level)
-        var out = [UInt8](repeating: 0, count: w * h * 4)
-        out.withUnsafeMutableBytes { buf in
-            texture.getBytes(buf.baseAddress!, bytesPerRow: w * 4,
-                             from: MTLRegionMake2D(0, 0, w, h), mipmapLevel: level)
-        }
-        return (out, w, h)
+    private func readLevel(_ texture: MTLTexture, _ level: Int) throws -> (bytes: [UInt8], w: Int, h: Int) {
+        (try readMipLevel(texture, level), max(1, texture.width >> level), max(1, texture.height >> level))
     }
 
     /// Mean premultiplied color (r·a, g·a, b·a, a) of straight-alpha bytes,
@@ -144,7 +137,7 @@ final class TextureMipUploaderTests: XCTestCase {
         for coverage in [true, false] {
             let texture = try makeTexture(from: straight, width: w, height: h, alphaIsCoverage: coverage)
             XCTAssertGreaterThan(texture.mipmapLevelCount, 1)
-            XCTAssertEqual(readLevel(texture, 0).bytes, straight,
+            XCTAssertEqual(try readLevel(texture, 0).bytes, straight,
                            "Level 0 (alphaIsCoverage=\(coverage)) differs from the decoded input — the mip path round-tripped through premultiplied bytes")
         }
     }
@@ -156,7 +149,7 @@ final class TextureMipUploaderTests: XCTestCase {
         let straight = makeSyntheticStraight(width: w, height: h)
         let texture = try makeTexture(from: straight, width: w, height: h, alphaIsCoverage: true)
 
-        let level0 = readLevel(texture, 0)
+        let level0 = try readLevel(texture, 0)
         let reference = premultipliedMean(straight: level0.bytes, pixels: level0.w * level0.h)
 
         // The box average is exact in float; each level is filtered from
@@ -164,7 +157,7 @@ final class TextureMipUploaderTests: XCTestCase {
         // rounding per level and means over ≥64 texels sit well inside
         // half a byte.
         for level in 1...4 {
-            let mip = readLevel(texture, level)
+            let mip = try readLevel(texture, level)
             let mean = premultipliedMean(straight: mip.bytes, pixels: mip.w * mip.h)
             XCTAssertEqual(mean.r, reference.r, accuracy: 0.75, "level \(level) red mean drifted")
             XCTAssertEqual(mean.g, reference.g, accuracy: 0.75, "level \(level) green mean drifted")
@@ -187,14 +180,14 @@ final class TextureMipUploaderTests: XCTestCase {
 
         let texture = try makeTexture(from: straight, width: w, height: h, alphaIsCoverage: true)
 
-        let level1 = readLevel(texture, 1)
+        let level1 = try readLevel(texture, 1)
         var expected1 = [UInt8](repeating: 0, count: 2 * 2 * 4)
         expected1[0] = 255  // straight red survives unpremultiply exactly
         expected1[3] = 64   // alpha 255/4 = 63.75 → 64
         XCTAssertEqual(level1.bytes, expected1,
                        "First mip of a single-texel feature must be its exact quarter-weight box average")
 
-        let level2 = readLevel(texture, 2)
+        let level2 = try readLevel(texture, 2)
         XCTAssertEqual(Array(level2.bytes), [255, 0, 0, 16],
                        "Second mip must keep exact area weight (255/16 ≈ 16), not kernel-inflated coverage")
     }
@@ -213,7 +206,7 @@ final class TextureMipUploaderTests: XCTestCase {
 
         let texture = try makeTexture(from: straight, width: w, height: h, alphaIsCoverage: true)
         XCTAssertEqual(texture.mipmapLevelCount, 2)
-        XCTAssertEqual(readLevel(texture, 1).bytes, [255, 0, 0, 28],
+        XCTAssertEqual(try readLevel(texture, 1).bytes, [255, 0, 0, 28],
                        "3×3 → 1×1 dropped the trailing row/column — mean not conserved for odd dimensions")
     }
 
@@ -232,14 +225,14 @@ final class TextureMipUploaderTests: XCTestCase {
 
         let texture = try makeTexture(from: straight, width: w, height: h, alphaIsCoverage: true)
         XCTAssertEqual(texture.mipmapLevelCount, 3)
-        XCTAssertEqual(readLevel(texture, 1).bytes, [0, 0, 0, 0, 255, 0, 0, 34],
+        XCTAssertEqual(try readLevel(texture, 1).bytes, [0, 0, 0, 0, 255, 0, 0, 34],
                        "5×3 → 2×1: the far-corner texel must land in dest 1 at weight (2/5)(1/3)")
-        XCTAssertEqual(readLevel(texture, 2).bytes, [255, 0, 0, 17],
+        XCTAssertEqual(try readLevel(texture, 2).bytes, [255, 0, 0, 17],
                        "2×1 → 1×1: half of 34")
 
         let reference = premultipliedMean(straight: straight, pixels: w * h)
         for level in 1...2 {
-            let mip = readLevel(texture, level)
+            let mip = try readLevel(texture, level)
             let mean = premultipliedMean(straight: mip.bytes, pixels: mip.w * mip.h)
             XCTAssertEqual(mean.a, reference.a, accuracy: 0.5, "level \(level) alpha mean drifted")
             XCTAssertEqual(mean.r, reference.r, accuracy: 0.5, "level \(level) red mean drifted")
@@ -291,11 +284,11 @@ final class TextureMipUploaderTests: XCTestCase {
             straight[p * 4 + 3] = opaque ? 255 : 0     // unrelated alpha
         }
         let independent = try makeTexture(from: straight, width: w, height: h, alphaIsCoverage: false)
-        XCTAssertEqual(readLevel(independent, 1).bytes, [0, 150, 60, 128],
+        XCTAssertEqual(try readLevel(independent, 1).bytes, [0, 150, 60, 128],
                        "Data texture mip must be the plain per-channel average — alpha is not coverage here")
 
         let weighted = try makeTexture(from: straight, width: w, height: h, alphaIsCoverage: true)
-        XCTAssertEqual(readLevel(weighted, 1).bytes, [0, 100, 40, 128],
+        XCTAssertEqual(try readLevel(weighted, 1).bytes, [0, 100, 40, 128],
                        "(Contrast: with alphaIsCoverage the transparent texels' data would be discarded)")
     }
 
@@ -312,7 +305,7 @@ final class TextureMipUploaderTests: XCTestCase {
         }
         let texture = try makeTexture(from: straight, width: w, height: h, alphaIsCoverage: false)
         for level in 1..<texture.mipmapLevelCount {
-            let mip = readLevel(texture, level)
+            let mip = try readLevel(texture, level)
             for p in 0..<(mip.w * mip.h) {
                 XCTAssertEqual(Array(mip.bytes[(p * 4)..<(p * 4 + 4)]), [0, 200, 50, 0],
                                "level \(level) texel \(p): zero-alpha data texture lost its channels")
@@ -334,7 +327,7 @@ final class TextureMipUploaderTests: XCTestCase {
         }
         let reference = means(straight)
         for level in 1...3 {
-            let mip = readLevel(texture, level)
+            let mip = try readLevel(texture, level)
             let m = means(mip.bytes)
             for c in 0..<4 {
                 XCTAssertEqual(m[c], reference[c], accuracy: 0.75, "level \(level) channel \(c) mean drifted")
@@ -383,7 +376,7 @@ final class TextureMipUploaderTests: XCTestCase {
         for coverage in [true, false] {
             let texture = try makeTexture(from: straight, width: w, height: h,
                                           pixelFormat: .rgba8Unorm_srgb, alphaIsCoverage: coverage)
-            let level1 = readLevel(texture, 1).bytes
+            let level1 = try readLevel(texture, 1).bytes
             for c in 0..<3 {
                 XCTAssertGreaterThanOrEqual(Int(level1[c]), 186,
                     "sRGB mip (alphaIsCoverage=\(coverage)) averaged toward \(level1[c]) — encoded-space averaging (would be 128) darkens minified content")
@@ -419,7 +412,7 @@ final class TextureMipUploaderTests: XCTestCase {
         let texture = try makeTexture(from: straight, width: w, height: h, alphaIsCoverage: true)
 
         for level in 0...4 {
-            let mip = readLevel(texture, level)
+            let mip = try readLevel(texture, level)
             for p in 0..<(mip.w * mip.h) {
                 let a = mip.bytes[p * 4 + 3]
                 guard a > 32 else { continue }  // invisible texels may hold anything
@@ -452,7 +445,7 @@ final class TextureMipUploaderTests: XCTestCase {
             let texture = try makeTexture(from: straight, width: w, height: h, alphaIsCoverage: true)
             let ref = premultipliedMean(straight: straight, pixels: w * h)
             for level in 1..<min(texture.mipmapLevelCount, 4) {
-                let mip = readLevel(texture, level)
+                let mip = try readLevel(texture, level)
                 let mean = premultipliedMean(straight: mip.bytes, pixels: mip.w * mip.h)
                 XCTAssertEqual(mean.a, ref.a, accuracy: 1.5, "\(w)×\(h) level \(level) alpha mean drifted")
                 XCTAssertEqual(mean.r, ref.r, accuracy: 1.5, "\(w)×\(h) level \(level) red mean drifted")
