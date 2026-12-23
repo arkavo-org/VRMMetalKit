@@ -370,7 +370,7 @@ public final class GLTFAssetLoader {
         // traverse to emit draw calls + light placement.
         let nodeCount = document.nodes?.count ?? 0
         var nodeWorldMatrices = [simd_float4x4](repeating: matrix_identity_float4x4, count: nodeCount)
-        GLTFSceneGraph.computeWorldMatrices(document: document, into: &nodeWorldMatrices)
+        GLTFSceneGraph.computeWorldMatrices(document: document, sceneNodes: sceneNodes, into: &nodeWorldMatrices)
 
         var drawCalls: [GLTFDrawCall] = []
         var lights: [GLTFPunctualLightUniform] = []

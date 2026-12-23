@@ -77,8 +77,21 @@ public enum GLTFSceneGraph {
         document: GLTFDocument,
         into output: inout [simd_float4x4]
     ) {
+        computeWorldMatrices(
+            document: document,
+            sceneNodes: sceneNodes(in: document, onInvalid: { _, _ in }),
+            into: &output
+        )
+    }
+
+    /// Computes world matrices for nodes already listed by ``sceneNodes(in:onInvalid:)``.
+    package static func computeWorldMatrices(
+        document: GLTFDocument,
+        sceneNodes: [SceneNode],
+        into output: inout [simd_float4x4]
+    ) {
         let nodes = document.nodes ?? []
-        for node in sceneNodes(in: document, onInvalid: { _, _ in }) {
+        for node in sceneNodes {
             let local = localMatrix(for: nodes[node.index])
             output[node.index] = node.parent.map { output[$0] * local } ?? local
         }
