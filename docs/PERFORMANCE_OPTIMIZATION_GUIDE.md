@@ -407,13 +407,17 @@ let renderer = VRMRenderer(device: device, config: config)
 - Whole-model early-out is also available before encoding:
   `model.isOutsideFrustum(_:modelMatrix:)`.
 
-### Morph compute gating (always on)
-- Morph accumulation runs on a GPU compute kernel capped at
-  `VRMConstants.Rendering.maxActiveMorphs` (8) targets per dispatch;
-  near-zero weights are filtered from the active set.
+### Morph gating (always on)
+- Morph accumulation runs in a vertex stage with rasterization disabled, one
+  draw for all active targets. With `RendererConfig.vertexStageDeformation`
+  set to `false` it runs on a compute kernel capped at
+  `VRMConstants.Rendering.maxActiveMorphs` (8) targets per dispatch.
+  Near-zero weights are filtered from the active set.
+- Keep the default if the app runs other long GPU compute work: compute
+  morphs can make a frame wait for that work's current command buffer.
 - `MorphComputeGate` fingerprints the expression weights each frame and
   reuses the resident morphed buffers when nothing changed, skipping the
-  dispatch entirely. Static faces therefore cost no morph compute.
+  work entirely. Static faces therefore cost no morph work.
 
 ### SpringBone sleep gate (always on, async path)
 - Production playback integrates at 60 Hz on Metal and catches up at most 60 ticks per rendered frame.

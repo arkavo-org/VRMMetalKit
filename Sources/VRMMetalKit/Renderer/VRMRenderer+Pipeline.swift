@@ -327,6 +327,13 @@ extension VRMRenderer {
             specs.append(WarmupRenderSpec(key: pipelineKey("sprite", config: config), descriptor: desc))
         }
 
+        if config.vertexStageDeformation {
+            for name in VRMPipelineCache.vertexStageFunctionNames {
+                guard let desc = VRMPipelineCache.makeVertexStageDescriptor(library: library, functionName: name) else { continue }
+                specs.append(WarmupRenderSpec(key: name, descriptor: desc))
+            }
+        }
+
         return specs
     }
 
@@ -983,6 +990,11 @@ extension VRMRenderer {
                 device: device,
                 functionName: "skinned_deform_stream"
             )
+            if config.vertexStageDeformation {
+                for name in VRMPipelineCache.vertexStageFunctionNames {
+                    _ = try? VRMPipelineCache.shared.getVertexStagePipelineState(device: device, functionName: name)
+                }
+            }
         } catch {
             vrmLogError(
                 "[VRMRenderer] Skinned MToon pipeline setup failed — skinned meshes will not draw. " +

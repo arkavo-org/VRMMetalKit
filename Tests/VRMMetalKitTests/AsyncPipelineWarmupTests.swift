@@ -49,8 +49,8 @@ final class AsyncPipelineWarmupTests: XCTestCase {
         XCTAssertNil(renderer.spritePipelineState)
 
         let stats = VRMPipelineCache.shared.getStatistics()
-        XCTAssertEqual(stats.pipelineStateCount, 6,
-                       "Default init should compile only the 6 core render pipelines (opaque, blend, outline × rigid/skinned)")
+        XCTAssertEqual(stats.pipelineStateCount, 9,
+                       "Default init should compile only the 6 core render pipelines (opaque, blend, outline × rigid/skinned) and the 3 vertex-stage deformation pipelines")
     }
 
     func testLazyPipelinesCompileOnDemand() throws {
@@ -102,12 +102,24 @@ final class AsyncPipelineWarmupTests: XCTestCase {
 
         let statsAfterWarmup = VRMPipelineCache.shared.getStatistics()
         XCTAssertEqual(statsAfterWarmup.libraryCount, 1)
-        XCTAssertEqual(statsAfterWarmup.pipelineStateCount, 6)
+        XCTAssertEqual(statsAfterWarmup.pipelineStateCount, 9)
 
         // Subsequent synchronous init hits the warm cache without adding new render PSOs.
         let renderer = VRMRenderer(device: device, config: config)
         XCTAssertNotNil(renderer.opaquePipelineState)
         XCTAssertNotNil(renderer.skinnedOpaquePipelineState)
+        XCTAssertEqual(VRMPipelineCache.shared.getStatistics().pipelineStateCount, 9)
+    }
+
+    @MainActor
+    func testComputeDeformationSkipsVertexStagePipelines() async throws {
+        guard let device else { throw XCTSkip("Metal device unavailable") }
+        XCTAssertTrue(RendererConfig().vertexStageDeformation)
+
+        VRMPipelineCache.shared.clearCache()
+        let config = RendererConfig(strict: .off, vertexStageDeformation: false)
+        await VRMRenderer.warmUpPipelines(device: device, config: config)
+        _ = VRMRenderer(device: device, config: config)
         XCTAssertEqual(VRMPipelineCache.shared.getStatistics().pipelineStateCount, 6)
     }
 
