@@ -84,6 +84,20 @@ final class SpringBoneLimitTests: XCTestCase {
         XCTAssertNil(joints[1].limit)
     }
 
+    func testLastJointHasNoLimitAfterDuplicatesAreRemoved() throws {
+        let limit = #"{"cone":{"angle":0.5}}"#
+        let joints = try parsedJoints(joint(0, limit: limit), joint(1, limit: limit), joint(0))
+        XCTAssertEqual(joints.map(\.node), [0, 1])
+        XCTAssertNotNil(joints[0].limit)
+        XCTAssertNil(joints[1].limit)
+    }
+
+    func testBooleanAngleIsReportedInsteadOfLockingTheJoint() throws {
+        let result = try parse(joints: [joint(0, limit: #"{"cone":{"angle":false}}"#), joint(1)].joined(separator: ","))
+        XCTAssertNil(try XCTUnwrap(result.springBone?.springs.first?.joints.first).limit)
+        XCTAssertEqual(result.loadDiagnostics.map(\.extensionName), ["VRMC_springBone_limit"])
+    }
+
     func testZeroAngleIsALimit() throws {
         let joints = try parsedJoints(joint(0, limit: #"{"cone":{"angle":0}}"#), joint(1))
         XCTAssertEqual(joints[0].limit, .cone(angle: 0))
@@ -201,7 +215,7 @@ final class SpringBoneLimitTests: XCTestCase {
     private func directionAfterPush(
         _ push: SIMD3<Float>, offset: SIMD3<Float>, initialRotation: simd_quatf = simd_quatf(ix: 0, iy: 0, iz: 0, r: 1),
         scale: SIMD3<Float> = .one, limit: VRMSpringBoneLimit? = nil, joint: VRMSpringJoint? = nil,
-        appLimit: VRMSpringBoneChainTravelLimit? = nil
+        appLimit: VRMSpringBoneChainTravelLimit? = nil, travelLimit: VRMSpringTipTravelLimit? = nil
     ) throws -> SIMD3<Float> {
         let model = try SpringBoneTestFixtures.makeChainModel(
             device: device, names: ["head", "tail"], translations: [[0, 1, 0], offset])
@@ -218,6 +232,7 @@ final class SpringBoneLimitTests: XCTestCase {
         if let limit { head.limit = limit }
         var spring = VRMSpring(name: "Limited")
         spring.joints = [head, VRMSpringJoint(node: 1)]
+        spring.tipTravelLimit = travelLimit
         var springBone = VRMSpringBone()
         springBone.springs = [spring]
         model.springBone = springBone
@@ -279,8 +294,8 @@ final class SpringBoneLimitTests: XCTestCase {
     }
 
     func testHingeKeepsTheSideOfASmallNegativeDirection() throws {
-        // Straight down except for a hair toward -Z.
-        let actual = try directionAfterPush([0, -1, -5e-7], offset: [0, 0.1, 0], limit: .hinge(angle: 0.5))
+        // Straight down except for a hair toward -Z, well above float rounding.
+        let actual = try directionAfterPush([0, -1, -5e-5], offset: [0, 0.1, 0], limit: .hinge(angle: 0.5))
         XCTAssertLessThan(simd_distance(actual, [0, cos(0.5), -sin(0.5)]), 2e-3)
     }
 
@@ -350,6 +365,64 @@ final class SpringBoneLimitTests: XCTestCase {
         let settled = try directionAfterPush([0, -0.3, -1], offset: [0, 0.1, 0], limit: hinge, appLimit: .angle(radians: 0.5))
         let local = SIMD3<Double>(across.inverse.act(settled))
         XCTAssertLessThan(simd_distance(specLimit(hinge, local), local), 2e-3)
+    }
+
+    func testHingeAndTravelLimitBothHoldWhenTheFirstTryBouncesBetweenThem() throws {
+        let tilt = simd_quatf(angle: 2.8, axis: [1, 0, 0])
+        let hinge = VRMSpringBoneLimit.hinge(angle: 2.4, rotation: tilt)
+        let offset: SIMD3<Float> = [0, 0.1, 0]
+        // Chord of a 0.5 rad swing on a 0.1 m bone.
+        let travel = VRMSpringTipTravelLimit(maxDisplacementMeters: 0.2 * sin(0.25), chainLengthMeters: 0.1)
+        let results = [
+            "app": try directionAfterPush([0, 0.8, -0.6], offset: offset, limit: hinge, appLimit: .angle(radians: 0.5)),
+            "file": try directionAfterPush([0, 0.8, -0.6], offset: offset, limit: hinge, travelLimit: travel),
+        ]
+        for (source, actual) in results {
+            XCTAssertLessThanOrEqual(acos(min(actual.y, 1)), 0.5 + 2e-3, "\(source) \(actual)")
+            let local = SIMD3<Double>(tilt.inverse.act(actual))
+            XCTAssertLessThan(simd_distance(specLimit(hinge, local), local), 2e-3, "\(source) \(actual)")
+        }
+    }
+
+    func testRotatedHingePointingBackwardsPicksPositiveZ() throws {
+        for step in 0..<24 {
+            let tilt = simd_quatf(angle: Float(step) * 0.26 + 0.1, axis: simd_normalize([1, Float(step % 5) - 2, 0.7]))
+            let hinge = VRMSpringBoneLimit.hinge(angle: 0.5, rotation: tilt)
+            let offset: SIMD3<Float> = [0, 0.1, 0]
+            let aimed = simd_normalize(tilt.act([0, -1, 0]) * (1e5 / 60) - offset)
+            let actual = try directionAfterPush(aimed, offset: offset, limit: hinge)
+            XCTAssertLessThan(simd_distance(actual, tilt.act([0, cos(0.5), sin(0.5)])), 2e-3, "step \(step)")
+        }
+    }
+
+    func testVerySmallAngleLimitStillSwings() throws {
+        var legacy = VRMSpringJoint(node: 0)
+        legacy.angleLimit = 2e-4
+        let results = [
+            "app": try directionAfterPush([1, 0, 0], offset: [0, 0.1, 0], appLimit: .angle(radians: 2e-4)),
+            "legacy": try directionAfterPush([1, 0, 0], offset: [0, 0.1, 0], joint: legacy),
+        ]
+        for (source, actual) in results {
+            XCTAssertEqual(simd_length(SIMD2(actual.x, actual.z)), 2e-4, accuracy: 5e-6, source)
+        }
+    }
+
+    func testFloorContactActsOnALimitedBone() throws {
+        // The plane pushes the bone out of the hinge's plane and below the floor.
+        // Once the hinge has pulled it back, it clears the floor.
+        var head = VRMSpringJoint(node: 0)
+        head.limit = .hinge(angle: .pi)
+        let (model, system) = try SpringBoneTestFixtures.makePopulatedSystem(
+            device: device, joints: [head, VRMSpringJoint(node: 1)], boneOffset: [0, 0.08, 0.06],
+            colliders: [VRMCollider(node: 0, shape: .plane(offset: [0.05, 0, 0], normal: [1, 0, 0]))],
+            colliderGroups: [0], mode: .vrm1Reference)
+        system.collisionPolicy = .enhanced
+        system.setExternalColliders(ForeignColliderSnapshot(
+            spheres: [SphereCollider(center: [9, 9, 9], radius: 0.01)], capsules: []))
+        model.setFloorPlane(at: 1.075)
+        try SpringBoneTestFixtures.runFrame(system: system, model: model, commandQueue: commandQueue)
+        let tail = SpringBoneTestFixtures.readBonePosition(model: model, boneIndex: 1)
+        XCTAssertLessThan(simd_distance(tail, [0, 1.08, 0.06]), 1e-4, "\(tail)")
     }
 
     // MARK: - Chain travel on the GPU

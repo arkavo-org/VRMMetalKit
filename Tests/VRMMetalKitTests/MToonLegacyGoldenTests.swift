@@ -22,6 +22,8 @@ import simd
 /// - Outline depth-bias parity: outline draws match the material's color-pass
 ///   depth bias and slope scale so grazing back faces cannot punch through the
 ///   shaded surface.
+/// - #576: surfaces use a slope scale of 0.5 instead of 2, and separate outline
+///   hulls 1.5. Only silhouette pixels change.
 ///
 /// Regenerate only on a checkout of the baseline commit with those changes,
 /// this file and the TestData/MToon fixtures applied, never from the current

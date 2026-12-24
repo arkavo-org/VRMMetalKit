@@ -30,6 +30,70 @@ private enum CrowdBenchmarkError: LocalizedError {
     }
 }
 
+/// Keeps one compute command buffer running on its own queue, like on-device ML inference.
+private final class BackgroundGPULoad: @unchecked Sendable {
+    private let queue: MTLCommandQueue
+    private let pipeline: MTLComputePipelineState
+    private let buffer: MTLBuffer
+    private let lock = NSLock()
+    private let drained = DispatchSemaphore(value: 0)
+    private var stopping = false
+    private var iterations: UInt32 = 2_000
+
+    init(device: MTLDevice, milliseconds: Double) throws {
+        let source = """
+        #include <metal_stdlib>
+        using namespace metal;
+        kernel void busy(device float* data [[buffer(0)]], constant uint& n [[buffer(1)]],
+                         uint i [[thread_position_in_grid]]) {
+            float x = data[i];
+            for (uint k = 0; k < n; ++k) x = fma(x, 0.999f, sin(x));
+            data[i] = x;
+        }
+        """
+        let library = try device.makeLibrary(source: source, options: nil)
+        guard let function = library.makeFunction(name: "busy"), let queue = device.makeCommandQueue(),
+              let buffer = device.makeBuffer(length: 65_536 * 4, options: .storageModePrivate) else {
+            throw CrowdBenchmarkError.resource("the background GPU load")
+        }
+        self.queue = queue
+        self.buffer = buffer
+        pipeline = try device.makeComputePipelineState(function: function)
+        for _ in 0..<4 {
+            guard let probe = encode() else { throw CrowdBenchmarkError.resource("the background GPU load") }
+            probe.commit()
+            probe.waitUntilCompleted()
+            let elapsed = max(0.05, (probe.gpuEndTime - probe.gpuStartTime) * 1000)
+            iterations = UInt32(min(4_000_000, max(1, Double(iterations) * milliseconds / elapsed)))
+        }
+    }
+
+    private func encode() -> MTLCommandBuffer? {
+        guard let commands = queue.makeCommandBuffer(), let encoder = commands.makeComputeCommandEncoder() else { return nil }
+        encoder.setComputePipelineState(pipeline)
+        encoder.setBuffer(buffer, offset: 0, index: 0)
+        encoder.setBytes(&iterations, length: 4, index: 1)
+        encoder.dispatchThreads(MTLSize(width: 65_536, height: 1, depth: 1),
+                                threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1))
+        encoder.endEncoding()
+        return commands
+    }
+
+    func submit() {
+        guard !lock.withLock({ stopping }), let commands = encode() else {
+            drained.signal()
+            return
+        }
+        commands.addCompletedHandler { _ in self.submit() }
+        commands.commit()
+    }
+
+    func stop() {
+        lock.withLock { stopping = true }
+        drained.wait()
+    }
+}
+
 /// `--mode crowd`: N independently animated avatars in a camera-fitted grid, drawn each
 /// frame by ``VRMCrowdRenderer`` with up to `--frames-in-flight` command buffers queued.
 /// Avatars are placed through each renderer's view matrix, so models are never moved.
@@ -159,7 +223,9 @@ func runCrowdBenchmark(opts: BenchmarkOptions, device: MTLDevice,
     pass.depthAttachment.storeAction = .dontCare
     pass.depthAttachment.clearDepth = 1
 
-    var pending: [(buffer: MTLCommandBuffer, measuredIndex: Int?)] = []
+    var pending: [(buffer: MTLCommandBuffer, measuredIndex: Int?, committed: Double)] = []
+    var latencies = Array(repeating: 0.0, count: opts.frames)
+    var frameNumber = 0
     var samples: [String: [Double]] = [:]
     var gpuSamples = Array(repeating: 0.0, count: opts.frames)
     var totals = Dictionary(uniqueKeysWithValues:
@@ -173,6 +239,7 @@ func runCrowdBenchmark(opts: BenchmarkOptions, device: MTLDevice,
         if let error = item.buffer.error { throw error }
         if let index = item.measuredIndex {
             gpuSamples[index] = measuredGPUTime(item.buffer)
+            latencies[index] = (item.buffer.gpuEndTime - item.committed) * 1000
         }
     }
 
@@ -182,11 +249,18 @@ func runCrowdBenchmark(opts: BenchmarkOptions, device: MTLDevice,
         let ready = CACurrentMediaTime()
         guard let buffer = commandQueue.makeCommandBuffer() else { throw CrowdBenchmarkError.resource("command buffer") }
         buffer.label = "Crowd Frame"
+        frameNumber += 1
+        if opts.movingExpression {
+            for avatar in avatars {
+                avatar.renderer.expressionController?.setExpressionWeight(.aa, weight: 0.5 + 0.4 * sin(Float(frameNumber) * 0.2))
+            }
+        }
         crowd.draw(deltaTime: Float(1 / opts.fps), to: color, depth: depth,
                    commandBuffer: buffer, renderPassDescriptor: pass, submission: submission)
+        let committed = CACurrentMediaTime()
         buffer.commit()
         let encoded = CACurrentMediaTime()
-        pending.append((buffer, measuredIndex))
+        pending.append((buffer, measuredIndex, committed))
         if opts.framesInFlight == 1 { try retireFirst() }
         let end = CACurrentMediaTime()
         guard measuredIndex != nil else { return }
@@ -217,11 +291,22 @@ func runCrowdBenchmark(opts: BenchmarkOptions, device: MTLDevice,
     while !pending.isEmpty { try retireFirst() }
     for avatar in avatars { avatar.renderer.resetPerformanceMetrics() }
     lastSequence = Array(repeating: 0, count: avatars.count)
+    let background = opts.backgroundGPUMilliseconds > 0
+        ? try BackgroundGPULoad(device: device, milliseconds: opts.backgroundGPUMilliseconds) : nil
+    background?.submit()
+    defer { background?.stop() }
     let start = CACurrentMediaTime()
-    for index in 0..<opts.frames { try autoreleasepool { try frame(measuredIndex: index) } }
+    for index in 0..<opts.frames {
+        if opts.paced {
+            let delay = start + Double(index) / opts.fps - CACurrentMediaTime()
+            if delay > 0 { usleep(UInt32(delay * 1_000_000)) }
+        }
+        try autoreleasepool { try frame(measuredIndex: index) }
+    }
     while !pending.isEmpty { try retireFirst() }
     let wallMs = (CACurrentMediaTime() - start) * 1000
     samples["gpu"] = gpuSamples
+    samples["latency"] = latencies
     let counters = totals.mapValues { $0 / Double(opts.frames) }
 
     let report = BenchmarkReport.Crowd(
@@ -237,7 +322,8 @@ func runCrowdBenchmark(opts: BenchmarkOptions, device: MTLDevice,
     print("\nCrowd benchmark — \(opts.label): \(device.name), \(opts.avatarCount) avatars (\(opts.crowdLoad) load)")
     print("\(opts.crowdLayout), \(opts.crowdPolicy) quality, \(opts.crowdSubmit) pass, \(opts.framesInFlight) frames in flight, fixed \(opts.fps) Hz")
     print("\(opts.width)x\(opts.height), MSAA \(opts.sampleCount), physics \(opts.enableSpringBone ? opts.springBoneQuality : "disabled"), animation \(opts.vrmaPath ?? "none")")
-    for key in ["render", "cpuBudget", "gpu", "wait"] { printCompactStats(label: key, samples: samples[key] ?? []) }
+    for key in ["render", "cpuBudget", "gpu", "wait", "latency"] { printCompactStats(label: key, samples: samples[key] ?? []) }
+    print("Commit to GPU end over 8 ms: \(latencies.filter { $0 > 8 }.count) of \(opts.frames) frames")
     print("Drained throughput: \(String(format: "%.1f", Double(opts.frames) * 1000 / wallMs)) FPS")
     print("Mean scene counters: \(counters.sorted { $0.key < $1.key }.map { "\($0.key)=\(String(format: "%.1f", $0.value))" }.joined(separator: " "))")
     print("Metal allocated: \(String(format: "%.1f", Double(device.currentAllocatedSize) / 1_048_576)) MiB; load \(String(format: "%.0f", loadMs)) ms")

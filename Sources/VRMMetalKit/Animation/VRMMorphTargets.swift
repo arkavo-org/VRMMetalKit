@@ -538,6 +538,46 @@ public final class VRMMorphTargetSystem {
         return true
     }
 
+    /// Accumulates the active set into `outputPositions` with one point draw per vertex,
+    /// for ``RendererConfig/vertexStageDeformation``. The pass must have rasterization
+    /// disabled. Returns `false`, encoding nothing, when a pipeline is unavailable.
+    func applyMorphsInVertexStage(
+        encoder: MTLRenderCommandEncoder,
+        basePositions: MTLBuffer,
+        deltaPositions: MTLBuffer,
+        blockMap: MTLBuffer?,
+        blocksPerTarget: Int,
+        outputPositions: MTLBuffer,
+        vertexCount: Int
+    ) -> Bool {
+        let sparseMap = blocksPerTarget > 0 ? blockMap : nil
+        guard !activeSet.isEmpty,
+              let pipeline = try? VRMPipelineCache.shared.getVertexStagePipelineState(
+                  device: device,
+                  functionName: sparseMap != nil
+                      ? "morph_accumulate_positions_block_sparse_vertex" : "morph_accumulate_positions_vertex"
+              ) else { return false }
+
+        let activeBytes = MemoryLayout<ActiveMorph>.stride * activeSet.count
+        if activeBytes <= 4096 {
+            encoder.setVertexBytes(activeSet, length: activeBytes, index: 2)
+        } else {
+            guard let buffer = device.makeBuffer(bytes: activeSet, length: activeBytes) else { return false }
+            encoder.setVertexBuffer(buffer, offset: 0, index: 2)
+        }
+        var counts = (vertices: UInt32(vertexCount), blocks: UInt32(blocksPerTarget), active: UInt32(activeSet.count))
+        encoder.setRenderPipelineState(pipeline)
+        encoder.setVertexBuffer(basePositions, offset: 0, index: 0)
+        encoder.setVertexBuffer(deltaPositions, offset: 0, index: 1)
+        encoder.setVertexBytes(&counts.vertices, length: MemoryLayout<UInt32>.size, index: 3)
+        encoder.setVertexBytes(&counts.blocks, length: MemoryLayout<UInt32>.size, index: 4)
+        encoder.setVertexBytes(&counts.active, length: MemoryLayout<UInt32>.size, index: 5)
+        encoder.setVertexBuffer(outputPositions, offset: 0, index: 6)
+        if let sparseMap { encoder.setVertexBuffer(sparseMap, offset: 0, index: 7) }
+        encoder.drawPrimitives(type: .point, vertexStart: 0, vertexCount: vertexCount)
+        return true
+    }
+
     /// Encodes the morph-accumulation compute dispatch for one primitive into an
     /// existing `MTLComputeCommandEncoder`.
     ///

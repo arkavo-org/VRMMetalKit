@@ -107,6 +107,61 @@ final class OutlineDepthBiasParityTests: XCTestCase {
                              "Depth prepass dropped \(baseGreen - prepassGreen)/\(baseGreen) sloped opaque pixels (retained \(String(format: "%.1f%%", retainedRatio * 100)))")
     }
 
+    /// Closed cloth 4 mm or more above skin that faces the camera (#576).
+    func testSteepClothHidesTheSkinJustUnderIt() throws {
+        try ensureDevice()
+        for (cloth, skin, legacy) in [("Robe", "Torso", false), ("Tops_01_CLOTH", "Body_00_SKIN", true)] {
+            for reverseZ in [false, true] {
+                for depthPrepass in [false, true] {
+                    let context = "legacy=\(legacy) reverseZ=\(reverseZ) prepass=\(depthPrepass)"
+                    let model = try makeDoubleWalledCylinderModel(doubleSided: true, outlineWidth: 0, skinned: false)
+                    let template = model.meshes[0].primitives[0]
+                    func quad(_ z: (Float) -> Float, halfWidth: Float, material: Int) -> VRMPrimitive {
+                        var vertices = Array(template.interleavedVertices().prefix(4))
+                        for (i, xy) in [(-1, -1), (-1, 1), (1, -1), (1, 1)].enumerated() {
+                            let x = Float(xy.0) * halfWidth
+                            vertices[i].position = SIMD3(x, Float(xy.1) * 0.2, z(x))
+                            vertices[i].normal = [0, 0, 1]
+                        }
+                        let primitive = VRMPrimitive()
+                        primitive.uploadVertices(vertices, device: device)
+                        primitive.uploadIndices([UInt16(0), 2, 1, 1, 2, 3], device: device)
+                        primitive.localMin = [-0.3, -0.2, 0]
+                        primitive.localMax = [0.3, 0.2, 0.7]
+                        primitive.primitiveType = .triangle
+                        primitive.hasNormals = true
+                        primitive.materialIndex = material
+                        return primitive
+                    }
+                    model.meshes[0].primitives = [
+                        quad({ _ in 0 }, halfWidth: 0.1, material: 1),
+                        quad({ 0.004 + ($0 + 0.1) * 3 }, halfWidth: 0.1, material: 0),
+                    ]
+                    let colors: [(String, SIMD3<Float>)] = [(cloth, [0.2, 0.9, 0.2]), (skin, [1, 0.1, 0.1])]
+                    model.materials = try colors.map { name, color in
+                        let json = """
+                        {"name":"\(name)","doubleSided":true,
+                         "pbrMetallicRoughness":{"baseColorFactor":[\(color.x),\(color.y),\(color.z),1.0]}}
+                        """
+                        let material = VRMMaterial(
+                            from: try JSONDecoder().decode(GLTFMaterial.self, from: Data(json.utf8)),
+                            textures: [], vrm0MaterialProperty: nil, vrmVersion: .v1_0)
+                        let mtoon = VRMMToonMaterial()
+                        mtoon.shadeColorFactor = color
+                        material.mtoon = mtoon
+                        return material
+                    }
+
+                    let pixels = try renderScene(model: model, reverseZ: reverseZ,
+                                                 depthPrepass: depthPrepass, legacyHeuristics: legacy)
+                    let all = 0..<Self.renderSize
+                    XCTAssertGreaterThan(countColor(pixels, .green, xRange: all, yRange: all), 500, context)
+                    XCTAssertEqual(countColor(pixels, .red, xRange: all, yRange: all), 0, context)
+                }
+            }
+        }
+    }
+
     // MARK: - Core assertion
 
     private func assertNoInnerLiningPunchThrough(doubleSided: Bool, reverseZ: Bool, skinned: Bool) throws {
@@ -307,11 +362,13 @@ final class OutlineDepthBiasParityTests: XCTestCase {
         return model
     }
 
-    private func renderScene(model: VRMModel, reverseZ: Bool, depthPrepass: Bool, folded: Bool = false) throws -> [UInt8] {
+    private func renderScene(model: VRMModel, reverseZ: Bool, depthPrepass: Bool, folded: Bool = false,
+                             legacyHeuristics: Bool = false) throws -> [UInt8] {
         var config = RendererConfig()
         config.sampleCount = folded ? 4 : 1
         config.strict = .off
         config.enableDepthPrepass = depthPrepass
+        config.legacyMaterialHeuristics = legacyHeuristics
 
         let renderer = VRMRenderer(device: device, config: config)
         renderer.loadModel(model)

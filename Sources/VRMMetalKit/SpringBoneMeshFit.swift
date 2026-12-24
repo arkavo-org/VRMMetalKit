@@ -107,7 +107,7 @@ enum SpringBoneMeshFit {
         out.torso = buildTorsoCollider(
             spineNode: scan.torsoSpineNode,
             superiorNode: scan.torsoSuperiorNode,
-            dists: scan.torsoDists,
+            scan: scan,
             model: model,
             radiusPercentile: 0.90,
             radiusScale: 1.0
@@ -202,7 +202,7 @@ enum SpringBoneMeshFit {
         return buildTorsoCollider(
             spineNode: scan.torsoSpineNode,
             superiorNode: scan.torsoSuperiorNode,
-            dists: scan.torsoDists,
+            scan: scan,
             model: model,
             radiusPercentile: radiusPercentile,
             radiusScale: radiusScale
@@ -253,6 +253,8 @@ enum SpringBoneMeshFit {
         var torsoSpineNode: Int?
         var torsoSuperiorNode: Int?
         var torsoDists: [Float] = []
+        /// Distances and positions along the spine axis for vertices drawn with a skin material.
+        var torsoSkin: [(dist: Float, along: Float)] = []
         var leftHandVertices: [SIMD3<Float>] = []
         var rightHandVertices: [SIMD3<Float>] = []
     }
@@ -420,6 +422,14 @@ enum SpringBoneMeshFit {
             var seenAccessors = Set<AccessorTriple>()
             for primitive in mesh.primitives {
                 guard primitive.vertexCount > 0, let posBuf = primitive.vertexBuffer else { continue }
+                // Before the shared-accessor check, so skin that shares a stream with clothes still counts.
+                if wantTorso, isSkin(primitive, model: model) {
+                    accumulateTorsoSkin(
+                        primitive, isTorsoSlot: isTorsoSlot, skinMatrices: skinMatrices,
+                        torsoP0: torsoP0, torsoAxis: torsoAxis, torsoAxisLenSq: torsoAxisLenSq,
+                        result: &result
+                    )
+                }
                 if let pa = primitive.positionAccessorIndex,
                    let ja = primitive.jointsAccessorIndex,
                    let wa = primitive.weightsAccessorIndex {
@@ -484,6 +494,48 @@ enum SpringBoneMeshFit {
         }
 
         return result
+    }
+
+    private static func isSkin(_ primitive: VRMPrimitive, model: VRMModel) -> Bool {
+        guard let index = primitive.materialIndex, model.materials.indices.contains(index),
+              let name = model.materials[index].name?.lowercased() else { return false }
+        return name.contains("skin") && !name.contains("hair")
+    }
+
+    /// Visits only the vertices this primitive draws: its buffers can hold the whole mesh.
+    private static func accumulateTorsoSkin(
+        _ primitive: VRMPrimitive,
+        isTorsoSlot: [Bool],
+        skinMatrices: [float4x4],
+        torsoP0: SIMD3<Float>,
+        torsoAxis: SIMD3<Float>,
+        torsoAxisLenSq: Float,
+        result: inout ScanResult
+    ) {
+        guard let positions = primitive.vertexBuffer, let attributes = primitive.attributeBuffer else { return }
+        let count = primitive.vertexCount
+        var drawn = [Bool](repeating: primitive.indexBuffer == nil, count: count)
+        if let indices = primitive.indexBuffer {
+            let base = indices.contents() + primitive.indexBufferOffset
+            for i in 0..<primitive.indexCount {
+                let vertex = primitive.indexType == .uint16
+                    ? Int(base.load(fromByteOffset: i * 2, as: UInt16.self))
+                    : Int(base.load(fromByteOffset: i * 4, as: UInt32.self))
+                if vertex < count { drawn[vertex] = true }
+            }
+        }
+        let position = positions.contents().bindMemory(to: VRMPositionVertex.self, capacity: count)
+        let attribute = attributes.contents().bindMemory(to: VRMAttributeVertex.self, capacity: count)
+        for i in 0..<count where drawn[i] {
+            let j = attribute[i].joints, w = attribute[i].weights
+            guard let dominant = (0..<4).first(where: { w[$0] > 0.5 }),
+                  Int(j[dominant]) < isTorsoSlot.count, isTorsoSlot[Int(j[dominant])] else { continue }
+            let world = skinVertex(position[i].position, Int(j.x), Int(j.y), Int(j.z), Int(j.w),
+                                   w.x, w.y, w.z, w.w, skinMatrices)
+            guard world.x.isFinite, world.y.isFinite, world.z.isFinite else { continue }
+            let along = max(0, min(1, simd_dot(world - torsoP0, torsoAxis) / torsoAxisLenSq))
+            result.torsoSkin.append((simd_length(world - (torsoP0 + along * torsoAxis)), along))
+        }
     }
 
     @inline(__always)
@@ -732,18 +784,36 @@ enum SpringBoneMeshFit {
         return out
     }
 
+    /// Most that clothes can add to the radius of the skin under them. Light clothes stay
+    /// covered, so hair rests on them; a robe or sash no longer inflates the body (#577).
+    private static let clothingAllowance: Float = 0.009
+
     private static func buildTorsoCollider(
         spineNode: Int?,
         superiorNode: Int?,
-        dists: [Float],
+        scan: ScanResult,
         model: VRMModel,
         radiusPercentile: Float,
         radiusScale: Float
     ) -> [VRMCollider] {
-        guard let spineNode, let superiorNode, dists.count >= 16 else { return [] }
-        let sorted = dists.sorted()
-        let pIdx = min(sorted.count - 1, max(0, Int((Float(sorted.count - 1) * radiusPercentile).rounded())))
-        let radius = sorted[pIdx] * radiusScale
+        guard let spineNode, let superiorNode, scan.torsoDists.count >= 16 else { return [] }
+        func percentile(_ distances: [Float]) -> Float {
+            let sorted = distances.sorted()
+            return sorted[min(sorted.count - 1, max(0, Int((Float(sorted.count - 1) * radiusPercentile).rounded())))]
+        }
+        var radius = percentile(scan.torsoDists)
+        let skinQuarters = Set(scan.torsoSkin.map { min(3, Int($0.along * 4)) })
+        if scan.torsoSkin.count >= 16, skinQuarters.count >= 3 {
+            radius = min(radius, percentile(scan.torsoSkin.map(\.dist)) + clothingAllowance)
+        } else if let left = model.humanoid?.getBoneNode(.leftUpperArm),
+                  let right = model.humanoid?.getBoneNode(.rightUpperArm),
+                  model.nodes.indices.contains(left), model.nodes.indices.contains(right) {
+            // Clothes replace the skin, so the skeleton bounds the size instead. Skin
+            // measures 1.15 to 1.35 times half the shoulder width on the sample avatars.
+            let halfShoulders = simd_distance(model.nodes[left].worldPosition, model.nodes[right].worldPosition) / 2
+            if halfShoulders > 1e-3 { radius = min(radius, halfShoulders * 1.35) }
+        }
+        radius *= radiusScale
         guard radius.isFinite, radius > 1e-4 else { return [] }
         let p0 = model.nodes[spineNode].worldPosition
         let p1 = model.nodes[superiorNode].worldPosition

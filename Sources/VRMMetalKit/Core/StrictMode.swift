@@ -217,6 +217,18 @@ public struct RendererConfig: Sendable {
     /// contraction differs between the compute and vertex compilers).
     public var enableComputePreSkinning: Bool = false
 
+    /// Opt-in for apps that run other long GPU compute work, such as on-device ML
+    /// inference, in the same process. When `true`, morph targets, garment contacts and
+    /// ``enableComputePreSkinning`` run in a vertex stage with rasterization disabled
+    /// instead of a compute pass.
+    ///
+    /// A draw that reads a compute pass's output can wait for the other work's current
+    /// command buffer to finish, even on a separate command queue, so a 1 ms frame can
+    /// take 30 ms whenever an expression moves. The images match the compute path.
+    /// Default `false`: without competing compute work the compute path is the better
+    /// tested choice. Hair strand skinning still uses compute.
+    public var vertexStageDeformation: Bool = false
+
     /// Opt-in on-disk pipeline persistence. When `true`, ``VRMRenderer``
     /// persists its compiled pipeline states to an `MTLBinaryArchive` and
     /// reloads them on the next launch, eliminating cold first-launch pipeline
@@ -367,6 +379,7 @@ public struct RendererConfig: Sendable {
         synchronousSpringBone: Bool = false,
         dualQuaternionSkinning: Bool = false,
         enableComputePreSkinning: Bool = false,
+        vertexStageDeformation: Bool = false,
         enablePipelineArchive: Bool = false,
         pipelineArchiveDirectory: URL? = nil,
         enableMToonFunctionConstants: Bool = true,
@@ -399,6 +412,7 @@ public struct RendererConfig: Sendable {
         self.synchronousSpringBone = synchronousSpringBone
         self.dualQuaternionSkinning = dualQuaternionSkinning
         self.enableComputePreSkinning = enableComputePreSkinning
+        self.vertexStageDeformation = vertexStageDeformation
         self.enablePipelineArchive = enablePipelineArchive
         self.pipelineArchiveDirectory = pipelineArchiveDirectory
         self.enableMToonFunctionConstants = enableMToonFunctionConstants

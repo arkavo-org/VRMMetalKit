@@ -220,7 +220,9 @@ static inline float3 refClampToShape(float3 v, uint type, float2 angles) {
         if (inPlane < eps) return float3(0.0f, 1.0f, 0.0f);
         v = float3(0.0f, v.yz / sqrt(inPlane));
         bool inside = c > 0.5f ? (v.y > 0.0f && abs(v.z) <= s) : v.y >= c;
-        return inside ? v : float3(0.0f, c, (v.z < 0.0f) ? -s : s);
+        // Exactly backwards goes to +Z. Rotating into this space can leave a tiny -Z.
+        bool negative = v.z < 0.0f && (v.y > 0.0f || v.z * v.z >= eps);
+        return inside ? v : float3(0.0f, c, negative ? -s : s);
     }
     float pitch = 0.0f;
     if (v.y < 0.0f && v.x * v.x + v.z * v.z < eps) {
@@ -235,15 +237,22 @@ static inline float3 refClampToShape(float3 v, uint type, float2 angles) {
     return float3(sin(yaw), cos(yaw) * cos(pitch), cos(yaw) * sin(pitch));
 }
 
-static inline float3 refApplyJointLimits(float3 dir, float3 worldAxis, thread const RefSwingLimit& limit) {
-    if (limit.type != 0u) {
-        dir = limit.frame * refClampToShape(dir * limit.frame, limit.type, limit.angles);
-    }
-    if (limit.coneAngle > 1e-4f) {
-        float cosLimit = cos(limit.coneAngle);
-        dir = refClampToCone(dir, worldAxis, cosLimit, sqrt(max(0.0f, 1.0f - cosLimit * cosLimit)));
-    }
-    return dir;
+static inline float3 refApplyShapeLimit(float3 dir, thread const RefSwingLimit& limit) {
+    if (limit.type == 0u) return dir;
+    return limit.frame * refClampToShape(dir * limit.frame, limit.type, limit.angles);
+}
+
+static inline float3 refApplyConeLimit(float3 dir, float3 worldAxis, thread const RefSwingLimit& limit) {
+    if (limit.coneAngle <= 1e-4f) return dir;
+    // Take the sine directly: the cosine of a very small angle rounds to one.
+    return refClampToCone(dir, worldAxis, cos(limit.coneAngle), abs(sin(limit.coneAngle)));
+}
+
+// Tests each bound on its own. Applied together, one can undo the other's change
+// and make a direction outside the first look settled.
+static inline bool refMeetsJointLimits(float3 dir, float3 worldAxis, thread const RefSwingLimit& limit) {
+    return distance_squared(refApplyShapeLimit(dir, limit), dir) < 1e-6f
+        && distance_squared(refApplyConeLimit(dir, worldAxis, limit), dir) < 1e-6f;
 }
 
 // Bounds can pull against each other, so repeat until they agree. A hinge can
@@ -257,7 +266,7 @@ static inline float3 refLimitDirection(float3 dir, float3 worldAxis, thread cons
         float3 candidate = (attempt == 0u) ? dir : (hasTravel ? limit.travelAxis : worldAxis);
         for (uint pass = 0u; pass < 8u; ++pass) {
             float3 before = candidate;
-            candidate = refApplyJointLimits(candidate, worldAxis, limit);
+            candidate = refApplyConeLimit(refApplyShapeLimit(candidate, limit), worldAxis, limit);
             if (hasTravel) {
                 candidate = refClampToCone(candidate, limit.travelAxis, limit.travelCosSin.x, limit.travelCosSin.y);
             }
@@ -265,7 +274,7 @@ static inline float3 refLimitDirection(float3 dir, float3 worldAxis, thread cons
         }
         if (attempt == 0u) result = candidate;
         if (active < 2u) break;
-        if (distance_squared(refApplyJointLimits(candidate, worldAxis, limit), candidate) < 1e-6f) {
+        if (refMeetsJointLimits(candidate, worldAxis, limit)) {
             result = candidate;
             break;
         }
@@ -1204,13 +1213,18 @@ kernel void springBoneReferenceStep(
             if (any(residualPlane.xyz != 0.0f)) {
                 enhancedTriggered = refResolvePlane(nextTail, headWorldPos, boneLength,
                                                     worldSpaceBoneAxis, residualPlane, joint.hitRadius);
+                if (enhancedTriggered && refIsLimited(limit)) {
+                    nextTail = refProjectTail(nextTail, headWorldPos, boneLength, worldSpaceBoneAxis, limit);
+                }
             }
             if ((chain.enhancedFlags & kRefChainForeignEnabled) && any(floorPlane.xyz != 0.0f)) {
-                enhancedTriggered |= refResolvePlane(nextTail, headWorldPos, boneLength,
-                                                     worldSpaceBoneAxis, floorPlane, joint.hitRadius);
-            }
-            if (enhancedTriggered && refIsLimited(limit)) {
-                nextTail = refProjectTail(nextTail, headWorldPos, boneLength, worldSpaceBoneAxis, limit);
+                if (refResolvePlane(nextTail, headWorldPos, boneLength,
+                                    worldSpaceBoneAxis, floorPlane, joint.hitRadius)) {
+                    enhancedTriggered = true;
+                    if (refIsLimited(limit)) {
+                        nextTail = refProjectTail(nextTail, headWorldPos, boneLength, worldSpaceBoneAxis, limit);
+                    }
+                }
             }
             bool hasPrevCols = (enhancedParams.hasPrevColliders != 0u);
             float3 prevForSweep = hasPrevCols

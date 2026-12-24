@@ -1173,6 +1173,10 @@ public final class VRMExtensionParser {
     /// numeric-coercion contract can pin down all four branches without
     /// going through end-to-end VRM loading.
     func parseFloatValue(_ value: Any?) -> Float? {
+        // A JSON boolean bridges to a number. Only its Core Foundation type tells them apart.
+        if let value, CFGetTypeID(value as AnyObject) == CFBooleanGetTypeID() {
+            return nil
+        }
         if let floatVal = value as? Float {
             return floatVal
         } else if let doubleVal = value as? Double {
@@ -1201,13 +1205,8 @@ public final class VRMExtensionParser {
         // array, every collider offset / capsule tail / plane normal
         // collapses to `(0, 0, 0)`, and hair clips through the head/face
         // (and the chain falls straight through every author-placed
-        // collider during settle — VMK#236).
-        if let array = value as? [Double], array.count == 3 {
-            return SIMD3<Float>(Float(array[0]), Float(array[1]), Float(array[2]))
-        }
-        if let array = value as? [Float], array.count == 3 {
-            return SIMD3<Float>(array[0], array[1], array[2])
-        }
+        // collider during settle — VMK#236). Whole-array casts would also
+        // accept booleans.
         if let array = value as? [Any], array.count == 3,
            let x = parseFloatValue(array[0]),
            let y = parseFloatValue(array[1]),
@@ -1404,6 +1403,10 @@ public final class VRMExtensionParser {
 
             if dedupedJoints.count != originalCount {
                 springWasModified[springIndex] = true
+            }
+            // The last joint has no bone to limit, and this may be a different joint now.
+            if springWasModified[springIndex], !dedupedJoints.isEmpty {
+                dedupedJoints[dedupedJoints.count - 1].limit = nil
             }
             springBone.springs[springIndex].joints = dedupedJoints
         }

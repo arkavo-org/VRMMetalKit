@@ -60,9 +60,13 @@ Add VRMMetalKit to your `Package.swift`:
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/arkavo-org/VRMMetalKit", from: "2.0.0")
+    .package(url: "https://github.com/arkavo-org/VRMMetalKit", from: "1.4.0")
 ]
 ```
+
+1.4.0 is the latest stable release. 2.0 is in beta: to try it, pin an exact
+[pre-release](https://github.com/arkavo-org/VRMMetalKit/releases), for example
+`exact: "2.0.0-beta.19"`.
 
 If your target uses `GLTFDocument`, `GLTFImage` or `GLTFParser` directly, add
 [`GLTFCore` as a target dependency](docs/MIGRATING_TO_2_0.md#gltfcore) so Xcode

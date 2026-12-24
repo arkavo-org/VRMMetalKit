@@ -230,6 +230,8 @@ final class MToonShaderGPUTests: XCTestCase {
         "morph_accumulate_normals",
         "morph_accumulate_positions",
         "morph_accumulate_positions_block_sparse",
+        "morph_accumulate_positions_block_sparse_vertex",
+        "morph_accumulate_positions_vertex",
         // MToonShader.metal
         "hair_shadow_alpha_fragment",
         "hair_shadow_vertex",
@@ -246,6 +248,7 @@ final class MToonShaderGPUTests: XCTestCase {
         "mtoon_vertex",
         // SkinnedShader.metal
         "skinned_deform_stream",
+        "skinned_deform_stream_vertex",
         "skinned_hair_shadow_vertex",
         "skinned_mtoon_depth_vertex",
         "skinned_mtoon_outline_vertex",
