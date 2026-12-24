@@ -67,6 +67,10 @@ struct BenchmarkOptions {
     var crowdLayout: String = "grid"          // --crowd-layout grid | stack
     var crowdLoad: String = "instance"        // --crowd-load instance | separate
     var framesInFlight: Int = 3               // --frames-in-flight 1...3 (crowd mode)
+    var paced: Bool = false                   // --paced (crowd mode)
+    var backgroundGPUMilliseconds: Double = 0 // --background-gpu-ms MS (crowd mode)
+    var movingExpression: Bool = false        // --moving-expression (crowd mode)
+    var vertexStageDeformation: Bool = false  // --vertex-stage-deformation
 }
 
 extension BenchmarkOptions {
@@ -76,6 +80,7 @@ extension BenchmarkOptions {
         config.hairHighlight = HairHighlightConfig(isEnabled: hairHighlight)
         config.enableSSAO = ssao
         config.enableContactShadows = contactShadow
+        config.vertexStageDeformation = vertexStageDeformation
     }
 
     var effectiveOutlineScale: Float {
@@ -95,6 +100,10 @@ extension BenchmarkOptions {
         if hairHighlight { labels.append("hairHighlight") }
         if ssao { labels.append("creaseAO") }
         if contactShadow { labels.append("contactShadow") }
+        if vertexStageDeformation { labels.append("vertexStageDeformation") }
+        if paced { labels.append("paced") }
+        if movingExpression { labels.append("movingExpression") }
+        if backgroundGPUMilliseconds > 0 { labels.append("backgroundGPU=\(backgroundGPUMilliseconds)ms") }
         if effectiveOutlineScale != 1 { labels.append("outlineScale=\(effectiveOutlineScale)") }
         if outlineMinPixels != 0 { labels.append("outlineMinPixels=\(outlineMinPixels)") }
         if mode == "render" || mode == "visionos" {
@@ -184,6 +193,12 @@ func usage() {
                        (one load per avatar). Default instance.
       --frames-in-flight N  1...3 command buffers in flight (crowd mode,
                        default 3). Physics advances by 1/fps per frame.
+      --paced          Submit one frame every 1/fps seconds (crowd mode).
+      --moving-expression  Change an expression every frame, so morphs run
+                       every frame (crowd mode).
+      --background-gpu-ms MS  Keep another queue busy with compute command
+                       buffers of about MS milliseconds (crowd mode).
+      --vertex-stage-deformation  Set RendererConfig.vertexStageDeformation.
       --visionos-submit S  preferred (simulate once, raster per eye) or
                          host (one drawOffscreen per eye). Default preferred.
       --visionos-views N Stereo view count for --mode visionos (default 2).
@@ -336,6 +351,15 @@ func parseArguments() -> BenchmarkOptions? {
         case "--crowd-load":
             guard let v = nextValue(for: a) else { return nil }
             opts.crowdLoad = v.lowercased()
+        case "--paced":
+            opts.paced = true
+        case "--moving-expression":
+            opts.movingExpression = true
+        case "--vertex-stage-deformation":
+            opts.vertexStageDeformation = true
+        case "--background-gpu-ms":
+            guard let v = nextValue(for: a) else { return nil }
+            opts.backgroundGPUMilliseconds = Double(v) ?? 0
         case "--frames-in-flight":
             guard let v = nextValue(for: a) else { return nil }
             opts.framesInFlight = Int(v) ?? 0

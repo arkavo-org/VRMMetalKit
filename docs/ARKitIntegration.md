@@ -205,7 +205,7 @@ cameraQueue2.async { faceDriver.update(...) }
 **Swift Package Manager** (Package.swift):
 ```swift
 dependencies: [
-    .package(url: "https://github.com/arkavo-org/VRMMetalKit.git", from: "1.0.0")
+    .package(url: "https://github.com/arkavo-org/VRMMetalKit.git", from: "1.4.0")
 ]
 ```
 

@@ -59,6 +59,44 @@ kernel void morph_accumulate_positions_block_sparse(
     outPos[vid] = pos;
 }
 
+// Vertex-stage counterparts of the two position kernels, run with rasterization
+// disabled for RendererConfig.vertexStageDeformation. One draw covers every active morph.
+vertex void morph_accumulate_positions_block_sparse_vertex(
+    device const float3* basePos [[buffer(0)]],
+    device const PackedMorphDelta* deltaBlocks [[buffer(1)]],
+    constant ActiveMorph* activeSet [[buffer(2)]],
+    constant uint& blocksPerTarget [[buffer(4)]],
+    constant uint& activeCount [[buffer(5)]],
+    device float3* outPos [[buffer(6)]],
+    device const uint* blockMap [[buffer(7)]],
+    uint vid [[vertex_id]]
+) {
+    float3 pos = basePos[vid];
+    for (uint k = 0; k < activeCount; ++k) {
+        uint physBlock = blockMap[activeSet[k].index * blocksPerTarget + (vid >> 6)];
+        if (physBlock != 0xFFFFFFFFu) {
+            pos += float3(deltaBlocks[(physBlock << 6) + (vid & 63u)].xyz) * activeSet[k].weight;
+        }
+    }
+    outPos[vid] = pos;
+}
+
+vertex void morph_accumulate_positions_vertex(
+    device const float3* basePos [[buffer(0)]],
+    device const float3* deltaPos [[buffer(1)]],
+    constant ActiveMorph* activeSet [[buffer(2)]],
+    constant uint& vertexCount [[buffer(3)]],
+    constant uint& activeCount [[buffer(5)]],
+    device float3* outPos [[buffer(6)]],
+    uint vid [[vertex_id]]
+) {
+    float3 pos = basePos[vid];
+    for (uint k = 0; k < activeCount; ++k) {
+        pos += deltaPos[activeSet[k].index * vertexCount + vid] * activeSet[k].weight;
+    }
+    outPos[vid] = pos;
+}
+
 // Legacy dense SoA morph position accumulation kernel (retained for custom buffer callers).
 kernel void morph_accumulate_positions(
     device const float3* basePos [[buffer(0)]],

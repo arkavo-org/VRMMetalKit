@@ -224,6 +224,36 @@ public final class VRMPipelineCache: Sendable {
         return pipelineState
     }
 
+    /// The iOS simulator rejects a pipeline or pass without a color attachment, even with
+    /// rasterization disabled, so vertex-stage deformation uses a 1x1 target in this format.
+    static let vertexStageTargetFormat = MTLPixelFormat.r8Unorm
+
+    static func makeVertexStagePass(device: MTLDevice) -> MTLRenderPassDescriptor? {
+        let target = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: vertexStageTargetFormat, width: 1, height: 1, mipmapped: false)
+        target.usage = .renderTarget
+        target.storageMode = .private
+        guard let texture = device.makeTexture(descriptor: target) else { return nil }
+        let pass = MTLRenderPassDescriptor()
+        pass.colorAttachments[0].texture = texture
+        pass.colorAttachments[0].loadAction = .dontCare
+        pass.colorAttachments[0].storeAction = .dontCare
+        return pass
+    }
+
+    /// Pipeline for a vertex function that only writes buffers, with rasterization disabled.
+    func getVertexStagePipelineState(device: MTLDevice, functionName: String) throws -> MTLRenderPipelineState {
+        guard let function = try getLibrary(device: device).makeFunction(name: functionName) else {
+            throw StrictModeError.missingVertexFunction(name: functionName)
+        }
+        let descriptor = MTLRenderPipelineDescriptor()
+        descriptor.label = functionName
+        descriptor.vertexFunction = function
+        descriptor.isRasterizationEnabled = false
+        descriptor.colorAttachments[0].pixelFormat = Self.vertexStageTargetFormat
+        return try getPipelineState(device: device, descriptor: descriptor, key: functionName)
+    }
+
     /// Asynchronously returns a cached `MTLRenderPipelineState` matching `key`,
     /// compiling it via Metal's async pipeline-state API outside the cache lock
     /// on a miss.

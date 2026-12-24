@@ -21,6 +21,20 @@ import XCTest
 /// test pins down the canonical reader so the bug class can't return.
 final class JSONScalarCoercionTests: XCTestCase {
 
+    func testParseFloatValueRejectsBooleans() throws {
+        let parser = VRMExtensionParser()
+        let decoded = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(#"[true, false, 1, 0]"#.utf8)) as? [Any])
+        XCTAssertNil(parser.parseFloatValue(decoded[0]))
+        XCTAssertNil(parser.parseFloatValue(decoded[1]))
+        XCTAssertEqual(parser.parseFloatValue(decoded[2]), 1)
+        XCTAssertEqual(parser.parseFloatValue(decoded[3]), 0)
+        XCTAssertNil(parser.parseFloatValue(true))
+        XCTAssertNil(parser.parseVector3([true, false, 1] as [Any]))
+        XCTAssertNil(parser.parseVector3(Array(decoded[0..<3])))
+        XCTAssertEqual(parser.parseVector3([1.0, 2.0, 3.0]), [1, 2, 3])
+        XCTAssertEqual(parser.parseVector3([1, 2, 3] as [Float]), [1, 2, 3])
+    }
+
     func testNestedExtensionValuesKeepTheirJSONTypes() throws {
         let json = #"[{"node":9007199254740993,"offset":[0,-0.25,1],"active":true,"label":"2","extra":null}]"#
         let decoded = try JSONDecoder().decode(AnyCodable.self, from: Data(json.utf8))

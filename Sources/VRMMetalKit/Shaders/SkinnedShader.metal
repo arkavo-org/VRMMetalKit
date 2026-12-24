@@ -19,7 +19,6 @@ using namespace metal;
 
 #include "MToonShared.h"
 
-constant float WEIGHT_THRESHOLD = 0.001;
 constant uint kMaxSafeJointIndex = 1023;
 
 // Pre-skinned object-space vertex written once per frame by `skinned_deform_stream`
@@ -109,17 +108,13 @@ static inline void vrm_skin(float3 basePosition,
                             bool useDQS,
                             thread float4& outPosition,
                             thread float3& outNormal) {
-    float4 rawWeights = weights;
-    float4 normWeights = rawWeights;
+    // Every weight counts: dropping a small one leaves a sum below 1, which pulls
+    // the vertex toward the origin.
+    float4 normWeights = max(weights, 0.0);
     float weightSum = dot(normWeights, float4(1.0));
-    if (weightSum > 1e-6) {
-        normWeights = normWeights / weightSum;
-    } else {
-        normWeights = float4(1.0, 0.0, 0.0, 0.0);
-    }
+    normWeights = (weightSum > 1e-6) ? normWeights / weightSum : float4(1.0, 0.0, 0.0, 0.0);
 
     uint4 safeJoints = min(joints, uint4(kMaxSafeJointIndex));
-    float4 gatedWeights = select(float4(0.0), normWeights, rawWeights > WEIGHT_THRESHOLD);
 
     float4 skinnedPosition;
     float3 skinnedNormal;
@@ -128,14 +123,14 @@ static inline void vrm_skin(float3 basePosition,
         float3 dqNrm = baseNormal;
         dqsSkin(jointMatrices[safeJoints[0]], jointMatrices[safeJoints[1]],
                 jointMatrices[safeJoints[2]], jointMatrices[safeJoints[3]],
-                gatedWeights, dqPos, dqNrm);
+                normWeights, dqPos, dqNrm);
         skinnedPosition = float4(dqPos, 1.0);
         skinnedNormal = dqNrm;
     } else {
-        float4x4 skinMatrix = jointMatrices[safeJoints[0]] * gatedWeights[0]
-                            + jointMatrices[safeJoints[1]] * gatedWeights[1]
-                            + jointMatrices[safeJoints[2]] * gatedWeights[2]
-                            + jointMatrices[safeJoints[3]] * gatedWeights[3];
+        float4x4 skinMatrix = jointMatrices[safeJoints[0]] * normWeights[0]
+                            + jointMatrices[safeJoints[1]] * normWeights[1]
+                            + jointMatrices[safeJoints[2]] * normWeights[2]
+                            + jointMatrices[safeJoints[3]] * normWeights[3];
         if (skinMatrix[0][0] == 0.0 && skinMatrix[1][1] == 0.0 && skinMatrix[2][2] == 0.0) {
             skinMatrix = jointMatrices[safeJoints[0]];
         }
@@ -158,20 +153,16 @@ static inline void vrm_skin(float3 basePosition,
 // Compute deformation kernel: skins each unique (vertexStream, skin) once per frame into
 // `outVertices` so depth prepass, main color, merged/dedicated outline, and stereo views
 // fetch pre-skinned positions & normals without repeating LBS/DQS per pass.
-kernel void skinned_deform_stream(
-    device const float3* inputPositions [[buffer(0)]],
-    device const AttributeVertexGPU* attributes [[buffer(1)]],
-    device const float4x4* jointMatrices [[buffer(2)]],
-    constant uint& vertexCount [[buffer(3)]],
-    constant uint& useDQS [[buffer(4)]],
-    device PreSkinnedVertex* outVertices [[buffer(5)]],
-    constant uint& thighCount [[buffer(6)]],
-    device const uchar* garmentMask [[buffer(7)]],
-    constant float4* thighs [[buffer(8)]],
-    uint vid [[thread_position_in_grid]]
+static inline PreSkinnedVertex deformSkinnedVertex(
+    device const float3* inputPositions,
+    device const AttributeVertexGPU* attributes,
+    device const float4x4* jointMatrices,
+    uint useDQS,
+    uint thighCount,
+    device const uchar* garmentMask,
+    constant float4* thighs,
+    uint vid
 ) {
-    if (vid >= vertexCount) return;
-
     AttributeVertexGPU attr = attributes[vid];
     float3 basePos = inputPositions[vid];
     float3 baseNrm = float3(attr.normal);
@@ -201,7 +192,40 @@ kernel void skinned_deform_stream(
     PreSkinnedVertex outV;
     outV.position = packed_float3(skinnedPos.xyz);
     outV.normal = packed_float3(skinnedNrm);
-    outVertices[vid] = outV;
+    return outV;
+}
+
+kernel void skinned_deform_stream(
+    device const float3* inputPositions [[buffer(0)]],
+    device const AttributeVertexGPU* attributes [[buffer(1)]],
+    device const float4x4* jointMatrices [[buffer(2)]],
+    constant uint& vertexCount [[buffer(3)]],
+    constant uint& useDQS [[buffer(4)]],
+    device PreSkinnedVertex* outVertices [[buffer(5)]],
+    constant uint& thighCount [[buffer(6)]],
+    device const uchar* garmentMask [[buffer(7)]],
+    constant float4* thighs [[buffer(8)]],
+    uint vid [[thread_position_in_grid]]
+) {
+    if (vid >= vertexCount) return;
+    outVertices[vid] = deformSkinnedVertex(inputPositions, attributes, jointMatrices, useDQS,
+                                           thighCount, garmentMask, thighs, vid);
+}
+
+// Same work with rasterization disabled, for RendererConfig.vertexStageDeformation.
+vertex void skinned_deform_stream_vertex(
+    device const float3* inputPositions [[buffer(0)]],
+    device const AttributeVertexGPU* attributes [[buffer(1)]],
+    device const float4x4* jointMatrices [[buffer(2)]],
+    constant uint& useDQS [[buffer(4)]],
+    device PreSkinnedVertex* outVertices [[buffer(5)]],
+    constant uint& thighCount [[buffer(6)]],
+    device const uchar* garmentMask [[buffer(7)]],
+    constant float4* thighs [[buffer(8)]],
+    uint vid [[vertex_id]]
+) {
+    outVertices[vid] = deformSkinnedVertex(inputPositions, attributes, jointMatrices, useDQS,
+                                           thighCount, garmentMask, thighs, vid);
 }
 
 struct DepthVertexInSkinned {

@@ -831,7 +831,9 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
 
     /// Per-chain travel limits keyed by chain index (`0 ..< chainCount` in the
     /// active spring layout: host `model.springBone.springs` followed by attached
-    /// cosmetic springs).
+    /// cosmetic springs). Muted chains and hair chains beyond the quality setting's
+    /// limit are left out of the layout and take no index, so these can differ from
+    /// indices into `springs`. Prefer ``setSpringBoneTravelLimit(_:forChainNamed:)``.
     ///
     /// An entry replaces the chain's authored ``VRMSpring/tipTravelLimit``. Remove the
     /// entry to restore it.
@@ -2083,6 +2085,22 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
         return result
     }
 
+    private lazy var vertexDeformationPass = VRMPipelineCache.makeVertexStagePass(device: device)
+
+    /// Opens the render pass for ``RendererConfig/vertexStageDeformation``.
+    /// Ends the shared compute encoder first: a command buffer has one open encoder at a time.
+    private func makeVertexDeformationEncoder(
+        commandBuffer: MTLCommandBuffer,
+        sharedEncoder: inout MTLComputeCommandEncoder?
+    ) -> MTLRenderCommandEncoder? {
+        sharedEncoder?.endEncoding()
+        sharedEncoder = nil
+        guard let pass = vertexDeformationPass else { return nil }
+        let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: pass)
+        encoder?.label = "VRM Deformation Vertex (batched)"
+        return encoder
+    }
+
     private func encodeMorphTargetsCompute(
         commandBuffer: MTLCommandBuffer,
         sharedEncoder: inout MTLComputeCommandEncoder?
@@ -2169,6 +2187,8 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
         var dispatchedStreams: [ObjectIdentifier: MTLBuffer] = [:]
         var emptyActiveStreams: Set<ObjectIdentifier> = []
         var hadPartialFailure = false
+        var vertexEncoder: MTLRenderCommandEncoder?
+        defer { vertexEncoder?.endEncoding() }
 
         func encodeMesh(_ mesh: VRMMesh, weights rawMeshWeights: [Float]) {
             for primitive in mesh.primitives where !primitive.morphTargets.isEmpty {
@@ -2201,6 +2221,29 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
 
                 guard !primitiveActiveSet.isEmpty else {
                     emptyActiveStreams.insert(streamID)
+                    continue
+                }
+
+                if config.vertexStageDeformation {
+                    if vertexEncoder == nil {
+                        vertexEncoder = makeVertexDeformationEncoder(
+                            commandBuffer: commandBuffer, sharedEncoder: &sharedEncoder)
+                    }
+                    if let vertexEncoder, morphTargetSystem.applyMorphsInVertexStage(
+                        encoder: vertexEncoder,
+                        basePositions: basePositions,
+                        deltaPositions: deltaPositions,
+                        blockMap: primitive.morphBlockMapBuffer,
+                        blocksPerTarget: primitive.morphBlocksPerTarget,
+                        outputPositions: outputBuffer,
+                        vertexCount: primitive.vertexCount
+                    ) {
+                        dispatchedStreams[streamID] = outputBuffer
+                        morphedBuffers[ObjectIdentifier(primitive)] = outputBuffer
+                        performanceTracker?.recordMorphCompute()
+                    } else {
+                        hadPartialFailure = true
+                    }
                     continue
                 }
 
@@ -2303,6 +2346,12 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
         let useDQS = config.dualQuaternionSkinning
         let useDQSFlag: UInt32 = useDQS ? 1 : 0
         var boundPipeline = false
+        let vertexPipeline = config.vertexStageDeformation
+            ? try? VRMPipelineCache.shared.getVertexStagePipelineState(
+                device: device, functionName: "skinned_deform_stream_vertex")
+            : nil
+        var vertexEncoder: MTLRenderCommandEncoder?
+        defer { vertexEncoder?.endEncoding() }
 
         for content in model.allSceneContentsLocked() {
             if (content as? VRMAttachmentInstance)?.isHidden == true { continue }
@@ -2380,47 +2429,71 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
                         outBuffer = created
                     }
 
-                    if sharedEncoder == nil {
-                        guard let enc = commandBuffer.makeComputeCommandEncoder() else {
-                            continue
-                        }
-                        enc.label = "VRM Deformation Compute (batched)"
-                        sharedEncoder = enc
-                    }
-                    guard let encoder = sharedEncoder else { continue }
-
-                    if !boundPipeline {
-                        encoder.setComputePipelineState(pipeline)
-                        boundPipeline = true
-                    }
-
                     let inputPos = morphedBuffers[ObjectIdentifier(primitive)] ?? baseVertexBuffer
                     let skinByteOffset = skinningSystem?.getBufferOffset(for: skin) ?? skin.bufferByteOffset
                     var vCount = UInt32(primitive.vertexCount)
                     var dqs = useDQSFlag
-
-                    encoder.setBuffer(inputPos, offset: 0, index: 0)
-                    encoder.setBuffer(attributeBuffer, offset: 0, index: 1)
-                    encoder.setBuffer(jointBuffer, offset: skinByteOffset, index: 2)
-                    encoder.setBytes(&vCount, length: MemoryLayout<UInt32>.size, index: 3)
-                    encoder.setBytes(&dqs, length: MemoryLayout<UInt32>.size, index: 4)
-                    encoder.setBuffer(outBuffer, offset: 0, index: 5)
                     var count = UInt32(thighs.count / 2)
-                    encoder.setBytes(&count, length: MemoryLayout<UInt32>.stride, index: 6)
-                    encoder.setBuffer(mask ?? attributeBuffer, offset: 0, index: 7)
-                    if protect {
-                        thighs.withUnsafeBytes { encoder.setBytes($0.baseAddress!, length: $0.count, index: 8) }
-                    } else {
-                        encoder.setBuffer(attributeBuffer, offset: 0, index: 8)
-                    }
 
-                    let tgWidth = min(64, pipeline.maxTotalThreadsPerThreadgroup)
-                    let tgSize = MTLSize(width: tgWidth, height: 1, depth: 1)
-                    let numGroups = (primitive.vertexCount + tgWidth - 1) / tgWidth
-                    encoder.dispatchThreadgroups(
-                        MTLSize(width: numGroups, height: 1, depth: 1),
-                        threadsPerThreadgroup: tgSize
-                    )
+                    if let vertexPipeline {
+                        if vertexEncoder == nil {
+                            vertexEncoder = makeVertexDeformationEncoder(
+                                commandBuffer: commandBuffer, sharedEncoder: &sharedEncoder)
+                            vertexEncoder?.setRenderPipelineState(vertexPipeline)
+                        }
+                        guard let encoder = vertexEncoder else { continue }
+                        encoder.setVertexBuffer(inputPos, offset: 0, index: 0)
+                        encoder.setVertexBuffer(attributeBuffer, offset: 0, index: 1)
+                        encoder.setVertexBuffer(jointBuffer, offset: skinByteOffset, index: 2)
+                        encoder.setVertexBytes(&dqs, length: MemoryLayout<UInt32>.size, index: 4)
+                        encoder.setVertexBuffer(outBuffer, offset: 0, index: 5)
+                        encoder.setVertexBytes(&count, length: MemoryLayout<UInt32>.size, index: 6)
+                        encoder.setVertexBuffer(mask ?? attributeBuffer, offset: 0, index: 7)
+                        if protect {
+                            thighs.withUnsafeBytes {
+                                encoder.setVertexBytes($0.baseAddress!, length: $0.count, index: 8)
+                            }
+                        } else {
+                            encoder.setVertexBuffer(attributeBuffer, offset: 0, index: 8)
+                        }
+                        encoder.drawPrimitives(type: .point, vertexStart: 0, vertexCount: primitive.vertexCount)
+                    } else {
+                        if sharedEncoder == nil {
+                            guard let enc = commandBuffer.makeComputeCommandEncoder() else {
+                                continue
+                            }
+                            enc.label = "VRM Deformation Compute (batched)"
+                            sharedEncoder = enc
+                        }
+                        guard let encoder = sharedEncoder else { continue }
+
+                        if !boundPipeline {
+                            encoder.setComputePipelineState(pipeline)
+                            boundPipeline = true
+                        }
+
+                        encoder.setBuffer(inputPos, offset: 0, index: 0)
+                        encoder.setBuffer(attributeBuffer, offset: 0, index: 1)
+                        encoder.setBuffer(jointBuffer, offset: skinByteOffset, index: 2)
+                        encoder.setBytes(&vCount, length: MemoryLayout<UInt32>.size, index: 3)
+                        encoder.setBytes(&dqs, length: MemoryLayout<UInt32>.size, index: 4)
+                        encoder.setBuffer(outBuffer, offset: 0, index: 5)
+                        encoder.setBytes(&count, length: MemoryLayout<UInt32>.stride, index: 6)
+                        encoder.setBuffer(mask ?? attributeBuffer, offset: 0, index: 7)
+                        if protect {
+                            thighs.withUnsafeBytes { encoder.setBytes($0.baseAddress!, length: $0.count, index: 8) }
+                        } else {
+                            encoder.setBuffer(attributeBuffer, offset: 0, index: 8)
+                        }
+
+                        let tgWidth = min(64, pipeline.maxTotalThreadsPerThreadgroup)
+                        let tgSize = MTLSize(width: tgWidth, height: 1, depth: 1)
+                        let numGroups = (primitive.vertexCount + tgWidth - 1) / tgWidth
+                        encoder.dispatchThreadgroups(
+                            MTLSize(width: numGroups, height: 1, depth: 1),
+                            threadsPerThreadgroup: tgSize
+                        )
+                    }
 
                     preSkinnedBufferRings[slot][key] = PreSkinnedSlotEntry(
                         buffer: outBuffer,
@@ -2464,6 +2537,10 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
         encoderStateCache.setDepthBias(encoder, bias * sign, slopeScale: slopeScale * sign, clamp: clamp * sign)
     }
 
+    private static let surfaceSlopeScale: Float = 0.5
+    /// Keeps a separately drawn outline hull behind its own surface at the silhouette.
+    private static let outlineExtraSlopeScale: Float = 1
+
     /// Resolves the standard-Z depth bias triple `(bias, slopeScale, clamp)` used
     /// by the color pass for `item`.
     ///
@@ -2474,12 +2551,19 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
     /// - an outline pass (`cullMode = .front`) cannot jump in front of its own
     ///   slope-biased color pass at grazing angles (e.g. thin double-walled cloth
     ///   with an inward-wound lining a few millimetres behind the outer shell).
+    ///
+    /// Clothes and unclassified materials get a small slope bias. It grows with the angle
+    /// to the camera, so a large one moves nearly edge-on cloth behind skin a few
+    /// millimetres under it that faces the camera (#576).
     private func depthBiasParameters(for item: RenderItem) -> (bias: Float, slopeScale: Float, clamp: Float) {
         if let faceCategory = item.faceCategory {
             switch faceCategory {
             case "body":
                 return (-0.1, 4.0, 1.0)
-            case "clothing", "faceOverlay", "eyebrow", "eyeline", "eye", "highlight", "transparentZWrite":
+            case "clothing", "transparentZWrite":
+                let bias = depthBiasCalculator.depthBias(for: item.materialName, isOverlay: true)
+                return (bias, Self.surfaceSlopeScale, depthBiasCalculator.clamp)
+            case "faceOverlay", "eyebrow", "eyeline", "eye", "highlight":
                 let bias = depthBiasCalculator.depthBias(for: item.materialName, isOverlay: true)
                 return (bias, depthBiasCalculator.slopeScale, depthBiasCalculator.clamp)
             case "skin":
@@ -2491,7 +2575,7 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
             }
         } else {
             let baseBias = depthBiasCalculator.depthBias(for: item.materialName, isOverlay: false)
-            return (baseBias, depthBiasCalculator.slopeScale, depthBiasCalculator.clamp)
+            return (baseBias, Self.surfaceSlopeScale, depthBiasCalculator.clamp)
         }
     }
 
@@ -2534,6 +2618,8 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
     /// Renders multiple avatars into a single shared render pass on `commandBuffer`,
     /// encoding every avatar's SpringBone, morph, and (opt-in) pre-skinning compute work into
     /// one `MTLComputeCommandEncoder` followed by one `MTLRenderCommandEncoder`.
+    /// ``RendererConfig/vertexStageDeformation`` splits the morph and pre-skinning part
+    /// into small render passes of its own.
     ///
     /// Compared with one `drawOffscreen` pass per avatar (`.load`/`.store` between
     /// them), this avoids `N - 1` intermediate MSAA color/depth stores and loads.
@@ -5997,7 +6083,7 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
             }
 
             let outlineBias = depthBiasParameters(for: item)
-            applyDepthBias(encoder, outlineBias.bias, slopeScale: outlineBias.slopeScale, clamp: outlineBias.clamp)
+            applyDepthBias(encoder, outlineBias.bias, slopeScale: outlineBias.slopeScale + Self.outlineExtraSlopeScale, clamp: outlineBias.clamp)
 
             encoder.drawIndexedPrimitives(
                 type: primitive.primitiveType,

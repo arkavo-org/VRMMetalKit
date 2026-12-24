@@ -27,12 +27,12 @@ Dedicated `xros` and `xrsimulator` shader slices ship in the package. The in-rep
 
 ## Add the package
 
-In Xcode, choose **File ▸ Add Package Dependencies…** and enter `https://github.com/arkavo-org/VRMMetalKit`. Pin to version **2.0.0** or later for the 2.0 runtime (cosmetics, shared-asset instancing, crowd rendering, live editing, and async pipeline warm-up).
+In Xcode, choose **File ▸ Add Package Dependencies…** and enter `https://github.com/arkavo-org/VRMMetalKit`. The latest stable version is **1.4.0**. The 2.0 runtime (cosmetics, shared-asset instancing, crowd rendering, live editing, and async pipeline warm-up) is in beta: to use it, pin an exact pre-release such as `2.0.0-beta.19`.
 
 For a `Package.swift`-based project, add the dependency directly:
 
 ```swift
-.package(url: "https://github.com/arkavo-org/VRMMetalKit", from: "1.2.0")
+.package(url: "https://github.com/arkavo-org/VRMMetalKit", from: "1.4.0")
 ```
 
 Then add `"VRMMetalKit"` to the `dependencies` of any target that needs it.
