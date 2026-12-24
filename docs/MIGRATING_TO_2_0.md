@@ -91,7 +91,7 @@ Most projects hit only these:
 - **New: `VRMRenderer.createAsync(device:config:)` and `VRMRenderer.warmUpPipelines(device:config:)`** compile Metal render and compute pipelines asynchronously off `@MainActor` (`@concurrent`) using Metal's async pipeline APIs, avoiding main-thread launch hangs on iOS (`HangTracer`). Optional pipelines disabled in `RendererConfig` (wireframe, depth prepass, MASK alpha-to-coverage without MSAA, contact-shadow sprites) are no longer compiled eagerly at init.
 - **New: `VRMRenderer.advanceSimulation(commandBuffer:)`** runs the simulation phase of a frame (transforms, expressions, SpringBone, look-at, morphs, skinning, `uvAnimationTime`) without encoding a render pass, so offline hosts can step between captured frames without a throwaway render target.
 - **Documented output colour contract:** shaders always emit linear-light values regardless of `RendererConfig.colorPixelFormat`; an `_srgb` colour attachment stores the hardware sRGB encoding of the same linear values written to a non-sRGB attachment.
-- **New: `VRMRenderer.drawComposite(renderers:to:depth:commandBuffer:renderPassDescriptor:)`** draws several avatars in one compute pass plus one render pass. Like `drawOffscreen`, it takes attachments and load/store actions from your descriptor unchanged.
+- **New: `VRMRenderer.drawComposite(renderers:to:depth:commandBuffer:renderPassDescriptor:)`** draws several avatars in one compute pass plus one render pass (and small deformation passes, see [Default behaviour changes](#default-behaviour-changes)). Like `drawOffscreen`, it takes attachments and load/store actions from your descriptor unchanged.
 - **`CrowdFrameStepper.drawComposite`** now renders every avatar in that single pass (1.x used one pass per avatar with `.load`/`.store` between them). It still clears, resolves color into the descriptor's resolve texture when one is set, and discards depth. Avatars are drawn far to near.
 
 ## Multiple avatars of one VRM (new)
@@ -222,6 +222,7 @@ These compile unchanged but behave differently.
 11. **VRM 0.x thumbs** map `ThumbProximal`/`ThumbIntermediate` to the VRM 1.0 `ThumbMetacarpal`/`ThumbProximal` bones (1.2.x bound the wrong joint and dropped the intermediate one).
 12. **[1.3.x]** MToon fixes (authored mouth UVs are sampled, `rimMultiplyTexture` uses RGB, matcap and screen-space outlines on translated rigid meshes), wider VRMA bone-name matching, extra synthetic SpringBone colliders (hand paddles, skirt rings, hem radius inheritance), and stricter accessor and image bounds checks.
 13. **[1.4.0]** `LocomotionIngest.process` / the `VRMAProcess` CLI strip constant eye channels and normalise the rest pose by default (`--keep-eye-channels`, `--no-normalize-rest` opt out).
+14. **Morph targets run in a vertex stage.** `RendererConfig.vertexStageDeformation` defaults to `true`: morphs, garment contacts and compute pre-skinning run in small render passes with rasterization disabled, so other long GPU compute work in the process, such as on-device ML inference, no longer stalls frames whenever an expression moves. Images match the compute path. `RendererConfig(vertexStageDeformation: false)` restores compute. Hair strand skinning still uses compute.
 
 ## Removed with no replacement
 

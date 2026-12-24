@@ -70,7 +70,7 @@ struct BenchmarkOptions {
     var paced: Bool = false                   // --paced (crowd mode)
     var backgroundGPUMilliseconds: Double = 0 // --background-gpu-ms MS (crowd mode)
     var movingExpression: Bool = false        // --moving-expression (crowd mode)
-    var vertexStageDeformation: Bool = false  // --vertex-stage-deformation
+    var vertexStageDeformation: Bool = true  // --compute-deformation turns it off
 }
 
 extension BenchmarkOptions {
@@ -100,7 +100,7 @@ extension BenchmarkOptions {
         if hairHighlight { labels.append("hairHighlight") }
         if ssao { labels.append("creaseAO") }
         if contactShadow { labels.append("contactShadow") }
-        if vertexStageDeformation { labels.append("vertexStageDeformation") }
+        if !vertexStageDeformation { labels.append("computeDeformation") }
         if paced { labels.append("paced") }
         if movingExpression { labels.append("movingExpression") }
         if backgroundGPUMilliseconds > 0 { labels.append("backgroundGPU=\(backgroundGPUMilliseconds)ms") }
@@ -198,7 +198,7 @@ func usage() {
                        every frame (crowd mode).
       --background-gpu-ms MS  Keep another queue busy with compute command
                        buffers of about MS milliseconds (crowd mode).
-      --vertex-stage-deformation  Set RendererConfig.vertexStageDeformation.
+      --compute-deformation  Turn off RendererConfig.vertexStageDeformation.
       --visionos-submit S  preferred (simulate once, raster per eye) or
                          host (one drawOffscreen per eye). Default preferred.
       --visionos-views N Stereo view count for --mode visionos (default 2).
@@ -355,8 +355,8 @@ func parseArguments() -> BenchmarkOptions? {
             opts.paced = true
         case "--moving-expression":
             opts.movingExpression = true
-        case "--vertex-stage-deformation":
-            opts.vertexStageDeformation = true
+        case "--compute-deformation":
+            opts.vertexStageDeformation = false
         case "--background-gpu-ms":
             guard let v = nextValue(for: a) else { return nil }
             opts.backgroundGPUMilliseconds = Double(v) ?? 0

@@ -22,10 +22,10 @@ import simd
 ///
 /// The engine keeps one `VRMRenderer` per instance (created on first use) and encodes a frame
 /// with ``VRMRenderer/drawComposite(renderers:to:depth:commandBuffer:renderPassDescriptor:)``:
-/// every avatar's SpringBone and morph compute work (and pre-skinning, when
-/// ``RendererConfig/enableComputePreSkinning`` is on) in one compute encoder, then
-/// all avatars in one render encoder. ``RendererConfig/vertexStageDeformation`` moves the
-/// morph and pre-skinning work into small extra render passes before that one. For stereo (visionOS) rendering of a single avatar, use
+/// every avatar's SpringBone work in one compute encoder, then morphs (and pre-skinning,
+/// when ``RendererConfig/enableComputePreSkinning`` is on) in small extra render passes, then
+/// all avatars in one render encoder. With ``RendererConfig/vertexStageDeformation`` off, the
+/// morph and pre-skinning work joins the compute encoder instead. For stereo (visionOS) rendering of a single avatar, use
 /// `renderer(for:)` and ``VRMRenderer/encodeCompositorViews(commandBuffer:views:)``.
 ///
 /// ``registerAsset(_:)`` attaches the asset's residency set to ``commandQueue``; it applies to

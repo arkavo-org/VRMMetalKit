@@ -243,15 +243,28 @@ public final class VRMPipelineCache: Sendable {
 
     /// Pipeline for a vertex function that only writes buffers, with rasterization disabled.
     func getVertexStagePipelineState(device: MTLDevice, functionName: String) throws -> MTLRenderPipelineState {
-        guard let function = try getLibrary(device: device).makeFunction(name: functionName) else {
+        guard let descriptor = Self.makeVertexStageDescriptor(
+            library: try getLibrary(device: device), functionName: functionName
+        ) else {
             throw StrictModeError.missingVertexFunction(name: functionName)
         }
+        return try getPipelineState(device: device, descriptor: descriptor, key: functionName)
+    }
+
+    static let vertexStageFunctionNames = [
+        "morph_accumulate_positions_vertex",
+        "morph_accumulate_positions_block_sparse_vertex",
+        "skinned_deform_stream_vertex",
+    ]
+
+    static func makeVertexStageDescriptor(library: MTLLibrary, functionName: String) -> MTLRenderPipelineDescriptor? {
+        guard let function = library.makeFunction(name: functionName) else { return nil }
         let descriptor = MTLRenderPipelineDescriptor()
         descriptor.label = functionName
         descriptor.vertexFunction = function
         descriptor.isRasterizationEnabled = false
-        descriptor.colorAttachments[0].pixelFormat = Self.vertexStageTargetFormat
-        return try getPipelineState(device: device, descriptor: descriptor, key: functionName)
+        descriptor.colorAttachments[0].pixelFormat = vertexStageTargetFormat
+        return descriptor
     }
 
     /// Asynchronously returns a cached `MTLRenderPipelineState` matching `key`,
