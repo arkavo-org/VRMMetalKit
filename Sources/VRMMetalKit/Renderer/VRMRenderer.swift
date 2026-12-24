@@ -2618,6 +2618,8 @@ public final class VRMRenderer: NSObject, @unchecked Sendable {
     /// Renders multiple avatars into a single shared render pass on `commandBuffer`,
     /// encoding every avatar's SpringBone, morph, and (opt-in) pre-skinning compute work into
     /// one `MTLComputeCommandEncoder` followed by one `MTLRenderCommandEncoder`.
+    /// ``RendererConfig/vertexStageDeformation`` splits the morph and pre-skinning part
+    /// into small render passes of its own.
     ///
     /// Compared with one `drawOffscreen` pass per avatar (`.load`/`.store` between
     /// them), this avoids `N - 1` intermediate MSAA color/depth stores and loads.

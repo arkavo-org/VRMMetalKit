@@ -24,7 +24,8 @@ import simd
 /// with ``VRMRenderer/drawComposite(renderers:to:depth:commandBuffer:renderPassDescriptor:)``:
 /// every avatar's SpringBone and morph compute work (and pre-skinning, when
 /// ``RendererConfig/enableComputePreSkinning`` is on) in one compute encoder, then
-/// all avatars in one render encoder. For stereo (visionOS) rendering of a single avatar, use
+/// all avatars in one render encoder. ``RendererConfig/vertexStageDeformation`` moves the
+/// morph and pre-skinning work into small extra render passes before that one. For stereo (visionOS) rendering of a single avatar, use
 /// `renderer(for:)` and ``VRMRenderer/encodeCompositorViews(commandBuffer:views:)``.
 ///
 /// ``registerAsset(_:)`` attaches the asset's residency set to ``commandQueue``; it applies to
@@ -111,7 +112,8 @@ public final class VRMRenderEngine {
         renderer.simulationDeltaTime = instance.simulationDeltaTime
     }
 
-    /// Encodes all `instances` into one compute pass and one render pass on `commandBuffer`.
+    /// Encodes all `instances` into one compute pass and one render pass on `commandBuffer`,
+    /// plus the extra passes that ``RendererConfig/vertexStageDeformation`` adds.
     /// Attachments and load/store actions come from `renderPassDescriptor` unchanged.
     public func encodeFrame(
         instances: [VRMInstance],
