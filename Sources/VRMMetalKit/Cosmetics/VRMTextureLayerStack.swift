@@ -2695,29 +2695,40 @@ public final class VRMTextureLayerStack: @unchecked Sendable {
                             stagedLeasesForError = leases
                             let completionHook = testingOnSingleAsyncComplete
                             commandBuffer.addCompletedHandler { [weak self] completedCB in
-                                let injectedError = completionHook?()
-                                let effectiveError: Error? = completedCB.error ?? injectedError
-                                if let self {
-                                    self.stateLock.lock()
-                                    if effectiveError != nil {
-                                        leases.releaseAllLocked()
-                                        self.cancelPendingSingleLocked(
-                                            key: encoded.key,
-                                            material: material,
-                                            generation: encoded.generation,
-                                            model: model,
-                                            slot: slot
-                                        )
-                                    } else {
-                                        // Release GPU-work leases now; keep output-slot leases pinned until Phase 3 publishes.
-                                        leases.releaseGPUWorkLocked()
+                                let cbError = completedCB.error
+                                let finish: @Sendable (Error?) -> Void = { injectedError in
+                                    let effectiveError: Error? = cbError ?? injectedError
+                                    if let self {
+                                        self.stateLock.lock()
+                                        if effectiveError != nil {
+                                            leases.releaseAllLocked()
+                                            self.cancelPendingSingleLocked(
+                                                key: encoded.key,
+                                                material: material,
+                                                generation: encoded.generation,
+                                                model: model,
+                                                slot: slot
+                                            )
+                                        } else {
+                                            // Release GPU-work leases now; keep output-slot leases pinned until Phase 3 publishes.
+                                            leases.releaseGPUWorkLocked()
+                                        }
+                                        self.stateLock.unlock()
                                     }
-                                    self.stateLock.unlock()
+                                    if let error = effectiveError {
+                                        continuation.resume(throwing: VRMCosmeticError.commandEncodingFailed(error.localizedDescription))
+                                    } else {
+                                        continuation.resume(returning: .completed(encoded, leases))
+                                    }
                                 }
-                                if let error = effectiveError {
-                                    continuation.resume(throwing: VRMCosmeticError.commandEncodingFailed(error.localizedDescription))
+                                if let completionHook {
+                                    // Offload test hooks from Metal's completion callback thread
+                                    // (which is serial across queues on iOS Simulator).
+                                    DispatchQueue.global(qos: .userInitiated).async {
+                                        finish(completionHook())
+                                    }
                                 } else {
-                                    continuation.resume(returning: .completed(encoded, leases))
+                                    finish(nil)
                                 }
                             }
                             // Commit BEFORE unlocking stateLock so FIFO submission matches ring acquisition.
@@ -3623,23 +3634,34 @@ public final class VRMTextureLayerStack: @unchecked Sendable {
                             let completionHook = testingOnModelAsyncComplete
                             beforePublishHook = testingBeforeModelAsyncPublish
                             commandBuffer.addCompletedHandler { [weak self] completedCB in
-                                let injectedError = completionHook?(invocationIndex)
-                                let effectiveError: Error? = completedCB.error ?? injectedError
-                                if let self {
-                                    self.stateLock.lock()
-                                    if effectiveError != nil {
-                                        leases.releaseAllLocked()
-                                        self.cancelPendingModelBatchLocked(batch, slot: slot, model: model)
-                                    } else {
-                                        // Release GPU-work leases now; keep output-slot leases pinned until Phase 3 publishes.
-                                        leases.releaseGPUWorkLocked()
+                                let cbError = completedCB.error
+                                let finish: @Sendable (Error?) -> Void = { injectedError in
+                                    let effectiveError: Error? = cbError ?? injectedError
+                                    if let self {
+                                        self.stateLock.lock()
+                                        if effectiveError != nil {
+                                            leases.releaseAllLocked()
+                                            self.cancelPendingModelBatchLocked(batch, slot: slot, model: model)
+                                        } else {
+                                            // Release GPU-work leases now; keep output-slot leases pinned until Phase 3 publishes.
+                                            leases.releaseGPUWorkLocked()
+                                        }
+                                        self.stateLock.unlock()
                                     }
-                                    self.stateLock.unlock()
+                                    if let error = effectiveError {
+                                        continuation.resume(throwing: VRMCosmeticError.commandEncodingFailed(error.localizedDescription))
+                                    } else {
+                                        continuation.resume(returning: .completed(batch, leases, invocationIndex))
+                                    }
                                 }
-                                if let error = effectiveError {
-                                    continuation.resume(throwing: VRMCosmeticError.commandEncodingFailed(error.localizedDescription))
+                                if let completionHook {
+                                    // Offload test hooks from Metal's completion callback thread
+                                    // (which is serial across queues on iOS Simulator).
+                                    DispatchQueue.global(qos: .userInitiated).async {
+                                        finish(completionHook(invocationIndex))
+                                    }
                                 } else {
-                                    continuation.resume(returning: .completed(batch, leases, invocationIndex))
+                                    finish(nil)
                                 }
                             }
                             // Commit BEFORE unlocking stateLock so FIFO submission matches ring acquisition.
