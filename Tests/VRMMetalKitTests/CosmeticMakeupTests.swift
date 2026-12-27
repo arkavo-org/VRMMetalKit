@@ -3570,6 +3570,40 @@ final class CosmeticMakeupTests: XCTestCase {
         }
     }
 
+    func testRenamedFaceSkinMaterialWithVRoidDefaultNotOverruledByEyelineOnSingleMaterialApply() throws {
+        let origSkinMTL = try makeSolidTexture(width: 64, height: 64, rgba: (120, 120, 120, 255), pixelFormat: .rgba8Unorm_srgb)
+        let origEyelineMTL = try makeSolidTexture(width: 64, height: 64, rgba: (30, 30, 30, 255), pixelFormat: .rgba8Unorm_srgb)
+        let redDecal = try makeSolidTexture(width: 16, height: 16, rgba: (255, 0, 0, 255), pixelFormat: .rgba8Unorm_srgb)
+
+        // Model has renamed face skin ("Face_SKIN" — does not match "Face_00_SKIN") AND "Eyeline_00"
+        // (which DOES match vroidDefault.faceMaterialNames). Explicit single-material apply(to: skinMat, in: model)
+        // must still honor skinMat when no region explicitly targets another secondary material matching skinMat.
+        let skinMat = VRMMaterial(name: "Face_SKIN")
+        skinMat.baseColorTexture = VRMTexture(name: "skin", mtlTexture: origSkinMTL)
+        let eyelineMat = VRMMaterial(name: "Eyeline_00")
+        eyelineMat.baseColorTexture = VRMTexture(name: "eyeline", mtlTexture: origEyelineMTL)
+
+        let model = try makeQuadModel(material: skinMat)
+        model.materials = [skinMat, eyelineMat]
+        model.faceLandmarks = .vroidDefault
+
+        let eyeRect = try XCTUnwrap(VRMFaceLandmarks.vroidDefault.rect(for: .leftEye))
+        let eyeLayer = VRMTextureLayer(name: "eye_shadow", texture: redDecal, landmarkRegion: .leftEye)
+        let stack = try VRMTextureLayerStack(device: device, layers: [eyeLayer], faceLandmarks: .vroidDefault)
+
+        try stack.apply(to: skinMat, slot: .baseColor, in: model)
+        let skinOut = try XCTUnwrap(skinMat.baseColorTexture?.mtlTexture)
+        XCTAssertFalse(skinOut === origSkinMTL, "Explicit single-material apply onto renamed Face_SKIN must not be dropped when Eyeline_00 exists")
+        let cx = Int(((eyeRect.minU + eyeRect.maxU) * 0.5) * 64)
+        let cy = Int(((eyeRect.minV + eyeRect.maxV) * 0.5) * 64)
+        let px = readPixel(skinOut, x: cx, y: cy)
+        XCTAssertGreaterThan(px.r, 230, "Untargeted .leftEye layer must composite onto renamed Face_SKIN")
+        XCTAssertTrue(eyelineMat.baseColorTexture?.mtlTexture === origEyelineMTL, "Eyeline_00 must remain untouched")
+
+        stack.clear(from: skinMat, slot: .baseColor, in: model)
+        XCTAssertTrue(skinMat.baseColorTexture?.mtlTexture === origSkinMTL)
+    }
+
     private nonisolated func waitForSemaphore(_ semaphore: DispatchSemaphore, timeout: TimeInterval) -> Bool {
         semaphore.wait(timeout: .now() + timeout) == .success
     }

@@ -1477,6 +1477,7 @@ public final class VRMTextureLayerStack: @unchecked Sendable {
         material: VRMMaterial,
         in model: VRMModel?,
         primaryMaterial: VRMMaterial?,
+        explicitTargetMaterialNames: Set<String>,
         landmarks: VRMFaceLandmarks
     ) -> Bool {
         guard let region = layer.landmarkRegion else {
@@ -1485,8 +1486,25 @@ public final class VRMTextureLayerStack: @unchecked Sendable {
         if let targetMaterialName = landmarks.rect(for: region)?.material {
             return material.name == targetMaterialName
         }
-        if model != nil, let primaryMaterial, primaryMaterial !== material {
-            return false
+        // Untargeted landmark region (`rect.material == nil`):
+        // Skip only when `material` is a known secondary material explicitly targeted by another
+        // valid region in `landmarks` (and not the primary face material). This prevents untargeted
+        // primary skin layers from bleeding onto `FaceMouth_00` when passed directly, while
+        // preserving backward compatibility when callers pass a renamed face-skin material
+        // (e.g. `"Face_SKIN"`) on legacy `vroidDefault` models that also contain `"Eyeline_00"`.
+        if let matName = material.name,
+           explicitTargetMaterialNames.contains(matName) {
+            let isPrimary: Bool
+            if model != nil, let primaryMaterial {
+                isPrimary = (primaryMaterial === material)
+            } else if let primaryName = landmarks.faceMaterialNames.first {
+                isPrimary = (matName == primaryName || matName.contains(primaryName))
+            } else {
+                isPrimary = false
+            }
+            if !isPrimary {
+                return false
+            }
         }
         return true
     }
@@ -1497,13 +1515,20 @@ public final class VRMTextureLayerStack: @unchecked Sendable {
         primaryMaterial: VRMMaterial?,
         landmarks: VRMFaceLandmarks
     ) -> [VRMTextureLayer] {
-        _layers.filter { layer in
+        var explicitTargetNames = Set<String>()
+        for rect in landmarks.regions.values where rect.isValid {
+            if let name = rect.material {
+                explicitTargetNames.insert(name)
+            }
+        }
+        return _layers.filter { layer in
             layer.isVisible && layer.opacity > 0
                 && layerMatchesMaterial(
                     layer,
                     material: material,
                     in: model,
                     primaryMaterial: primaryMaterial,
+                    explicitTargetMaterialNames: explicitTargetNames,
                     landmarks: landmarks
                 )
         }
@@ -1526,6 +1551,8 @@ public final class VRMTextureLayerStack: @unchecked Sendable {
             let target: VRMMaterial?
             if let region = layer.landmarkRegion,
                let targetName = landmarks.rect(for: region)?.material {
+                // Explicit `VRMUVRect.material` matches glTF `material.name` by exact name
+                // (avoiding accidental substring collisions like `"Face"` vs `"FaceMouth_00"`).
                 if let defaultMaterial, defaultMaterial.name == targetName {
                     target = defaultMaterial
                 } else if let found = model.materials.first(where: { $0.name == targetName }) {
@@ -3663,8 +3690,10 @@ public final class VRMTextureLayerStack: @unchecked Sendable {
     }
 
     /// Synchronously composites visible layers onto each targeted material in `model`, routing
-    /// regions with an explicit `VRMUVRect.material` (e.g. `FaceMouth_00` for `.lips`) to their
-    /// respective materials and all other layers to the resolved default face material.
+    /// regions with an explicit `VRMUVRect.material` (matched by exact glTF `material.name`, e.g.
+    /// `"FaceMouth_00"` for `.lips`) to their respective materials and all other layers to the
+    /// resolved default face material (matched via `VRMFaceLandmarks.faceMaterialNames` using
+    /// exact-then-substring matching for legacy VRoid prefixes).
     ///
     /// Previously modified materials on `(model, slot)` that no longer have any matching layers
     /// are automatically restored to their original pre-cosmetic state.

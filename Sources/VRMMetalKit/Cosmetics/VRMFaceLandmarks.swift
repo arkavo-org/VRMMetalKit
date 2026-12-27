@@ -51,7 +51,10 @@ public struct VRMUVRect: Codable, Equatable, Hashable, Sendable {
     public var maxU: Float
     public var maxV: Float
     /// Optional target glTF material name (e.g. `"FaceMouth_00"` for `lips`, `"Face_00_SKIN"` for skin).
-    /// When `nil`, the region targets the avatar's default primary face material.
+    /// Matched against `VRMMaterial.name` by **exact name** to prevent accidental substring collisions
+    /// across distinct materials (e.g. `"Face"` vs `"FaceMouth_00"`). When `nil`, the region targets
+    /// the avatar's default primary face material (resolved via `VRMFaceLandmarks.faceMaterialNames`
+    /// using exact-then-substring matching for legacy VRoid prefixes).
     public var material: String?
     /// Optional vertical UV orientation (`"-v"` or `"+v"`). When `nil`, defaults to ``VRMFaceRegionUp/negV``.
     public var up: VRMFaceRegionUp?
