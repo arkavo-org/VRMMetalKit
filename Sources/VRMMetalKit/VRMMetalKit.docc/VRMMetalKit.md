@@ -156,6 +156,7 @@ Use VRMMetalKit when you need a self-contained, Metal-native avatar runtime on m
 - ``VRMFinishOverride``
 - ``VRMFaceLandmarks``
 - ``VRMFaceLandmarkRegion``
+- ``VRMFaceRegionUp``
 - ``VRMUVRect``
 - ``VRMHairQuality``
 - ``VRMHairQualityProfile``

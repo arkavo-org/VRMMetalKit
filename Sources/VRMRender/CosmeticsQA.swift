@@ -140,15 +140,29 @@ enum CosmeticsQARunner {
         // -----------------------------------------------------------------
         // Panel 2: Face UV Landmarks Calibration Overlay + 2D Atlas Dump
         // -----------------------------------------------------------------
+        let resolvedLandmarks = model.faceLandmarks ?? .vroidDefault
+        let primarySkinMaterial: VRMMaterial? = faceMaterial
+            ?? resolvedLandmarks.faceMaterialNames.lazy.compactMap { name in
+                model.materials.first(where: { $0.name == name })
+                    ?? model.materials.first(where: { ($0.name ?? "").contains(name) })
+            }.first
         let landmarkStack = try VRMTextureLayerStack(
             device: device,
-            faceLandmarks: model.faceLandmarks ?? .vroidDefault
+            faceLandmarks: resolvedLandmarks
         )
-        if let faceMat = faceMaterial {
+        var exportedLandmarkLipsAtlas = false
+        if faceMaterial != nil || model.faceLandmarks != nil {
             landmarkStack.layers = try makeLandmarkOverlayLayers(device: device)
-            try landmarkStack.apply(to: faceMat, slot: .baseColor, in: model, commandQueue: queue)
-            if let atlasTex = landmarkStack.lastOutputTexture {
+            try landmarkStack.apply(to: model, slot: .baseColor, defaultMaterial: faceMaterial, commandQueue: queue)
+            if let atlasTex = primarySkinMaterial?.baseColorTexture?.mtlTexture ?? landmarkStack.lastOutputTexture {
                 try exportTexture(atlasTex, to: outURL.appendingPathComponent("02_landmarks_atlas.png").path, device: device)
+            }
+            if let lipsMatName = resolvedLandmarks.rect(for: .lips)?.material,
+               lipsMatName != primarySkinMaterial?.name,
+               let lipsMat = model.materials.first(where: { $0.name == lipsMatName }),
+               let lipsAtlasTex = lipsMat.baseColorTexture?.mtlTexture {
+                try exportTexture(lipsAtlasTex, to: outURL.appendingPathComponent("02_lips_atlas.png").path, device: device)
+                exportedLandmarkLipsAtlas = true
             }
         }
         let p2 = try await renderPanel(
@@ -156,32 +170,46 @@ enum CosmeticsQARunner {
             size: panelSize, eye: portraitEye, target: portraitTarget,
             fovDegrees: 34, filename: "02_landmarks_uv.png", outURL: outURL,
             title: "2. Face UV Landmarks",
-            subtitle: "vroidDefault calibration overlay"
+            subtitle: model.faceLandmarks != nil ? "ARKAVO_vrm_cosmetics calibration overlay" : "vroidDefault calibration overlay"
         )
         panels.append(p2)
-        print("✓ [2/6] \(p2.filename) + 02_landmarks_atlas.png")
-        if let faceMat = faceMaterial {
-            landmarkStack.clear(from: faceMat, slot: .baseColor, in: model)
-        }
+        print("✓ [2/6] \(p2.filename) + 02_landmarks_atlas.png\(exportedLandmarkLipsAtlas ? " + 02_lips_atlas.png" : "")")
+        landmarkStack.clear(from: model, slot: .baseColor)
 
         // -----------------------------------------------------------------
         // Panel 3: Layered GPU Makeup + Per-Pixel Specular Gloss Finish
         // -----------------------------------------------------------------
         let makeupStack = try VRMTextureLayerStack(
             device: device,
-            faceLandmarks: model.faceLandmarks ?? .vroidDefault
+            faceLandmarks: resolvedLandmarks
         )
         var finishSummary = "no face mat"
-        if let faceMat = faceMaterial {
+        var exportedLipsAtlas = false
+        if faceMaterial != nil || model.faceLandmarks != nil {
             makeupStack.layers = try makeEditorialMakeupLayers(device: device)
-            try makeupStack.apply(to: faceMat, slot: .baseColor, in: model, commandQueue: queue)
-            if let atlasTex = makeupStack.lastOutputTexture {
+            try makeupStack.apply(to: model, slot: .baseColor, defaultMaterial: faceMaterial, commandQueue: queue)
+            if let atlasTex = primarySkinMaterial?.baseColorTexture?.mtlTexture ?? makeupStack.lastOutputTexture {
                 try exportTexture(atlasTex, to: outURL.appendingPathComponent("03_makeup_atlas.png").path, device: device)
             }
-            if let finTex = makeupStack.lastFinishTexture {
+            if primarySkinMaterial?.hasCosmeticFinishMap == true,
+               let finTex = primarySkinMaterial?.metallicRoughnessTexture?.mtlTexture {
+                try exportTexture(finTex, to: outURL.appendingPathComponent("03_finish_map.png").path, device: device)
+            } else if primarySkinMaterial == nil, let finTex = makeupStack.lastFinishTexture {
                 try exportTexture(finTex, to: outURL.appendingPathComponent("03_finish_map.png").path, device: device)
             }
-            let linkedSync = (faceMat.mtoon?.shadeMultiplyTexture?.mtlTexture === faceMat.baseColorTexture?.mtlTexture)
+            if let lipsMatName = resolvedLandmarks.rect(for: .lips)?.material,
+               lipsMatName != primarySkinMaterial?.name,
+               let lipsMat = model.materials.first(where: { $0.name == lipsMatName }),
+               let lipsAtlasTex = lipsMat.baseColorTexture?.mtlTexture {
+                try exportTexture(lipsAtlasTex, to: outURL.appendingPathComponent("03_lips_atlas.png").path, device: device)
+                exportedLipsAtlas = true
+            }
+            let linkedSync: Bool
+            if let primarySkinMaterial {
+                linkedSync = (primarySkinMaterial.mtoon?.shadeMultiplyTexture?.mtlTexture === primarySkinMaterial.baseColorTexture?.mtlTexture)
+            } else {
+                linkedSync = false
+            }
             finishSummary = "\(makeupStack.layers.count) layers • gloss lips + glitter • shadeSync=\(linkedSync)"
         }
         // Slightly front-angled key light to catch specular lip gloss & metallic cheek star
@@ -195,7 +223,7 @@ enum CosmeticsQARunner {
             subtitle: finishSummary
         )
         panels.append(p3)
-        print("✓ [3/6] \(p3.filename) (\(finishSummary))")
+        print("✓ [3/6] \(p3.filename) (\(finishSummary))\(exportedLipsAtlas ? " + 03_lips_atlas.png" : "")")
         configureStudioLights(renderer: renderer, faceForwardZ: faceForwardZ)
 
         // -----------------------------------------------------------------
@@ -319,9 +347,7 @@ enum CosmeticsQARunner {
         model.detach(ribbonHandle)
         model.detach(glassesHandle)
         model.detach(haloHandle)
-        if let faceMat = faceMaterial {
-            makeupStack.clear(from: faceMat, slot: .baseColor, in: model)
-        }
+        makeupStack.clear(from: model, slot: .baseColor)
         try renderer.commitSpringBoneChanges(warmupNewChainSteps: 0)
 
         // Stitch 3x2 labeled contact sheet

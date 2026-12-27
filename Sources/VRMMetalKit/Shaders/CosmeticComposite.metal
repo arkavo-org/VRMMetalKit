@@ -40,7 +40,13 @@ struct CosmeticLayerParams {
     float finishRoughness;
     uint32_t hasFinish;
     float sinNegRot;
+    uint32_t flipV;
+    uint32_t pad0;
+    uint32_t pad1;
+    uint32_t pad2;
 };
+
+static_assert(sizeof(CosmeticLayerParams) == 96, "CosmeticLayerParams must stay 16-byte aligned (96 bytes)");
 
 struct CosmeticFusedStackParams {
     CosmeticBaseCopyParams base;
@@ -50,6 +56,8 @@ struct CosmeticFusedStackParams {
     uint32_t pad1;
     CosmeticLayerParams layers[4];
 };
+
+static_assert(sizeof(CosmeticFusedStackParams) == 448, "CosmeticFusedStackParams must stay 16-byte aligned (448 bytes)");
 
 struct CosmeticFinalizeParams {
     uint32_t encodeSRGB;
@@ -80,8 +88,15 @@ static inline bool computeLayerSampleUV(
     float2 dstUV = (float2(gid) + 0.5f) / float2(dims);
     float2 rectSize = max(params.rectSize, float2(1e-6f));
     float2 localUV = (dstUV - params.rectMin) / rectSize;
+    if (params.flipV != 0u) {
+        localUV.y = 1.0f - localUV.y;
+    }
 
     // Strict landmark/region bounds clip before UV transform
+    if (localUV.x < 0.0f || localUV.x > 1.0f || localUV.y < 0.0f || localUV.y > 1.0f) {
+        return false;
+    }
+
     float2 centered = localUV - float2(0.5f) - params.uvOffset;
     float c = params.cosNegRot;
     float s = params.sinNegRot;
