@@ -32,12 +32,29 @@ public enum VRMFaceLandmarkRegion: String, CaseIterable, Codable, Hashable, Send
     case forehead
 }
 
-/// Normalized UV rectangle `[minU, maxU] x [minV, maxV]` in `[0, 1]^2` texture space.
+/// Vertical UV direction pointing upward ("toward the forehead") within a face landmark region.
+///
+/// - ``negV`` (`"-v"`): Decreasing `V` is up (`minV` = top / forehead, `maxV` = bottom / chin).
+///   This is the standard glTF / Metal / VRoid top-down convention and the default when omitted.
+/// - ``posV`` (`"+v"`): Increasing `V` is up (`maxV` = top / upper eyelid, `minV` = bottom / under-eye).
+///   Used by `VRMAuthorKit` (`native-anime-v1`) `Face_00_SKIN` regions whose UV unwrap runs bottom-up.
+public enum VRMFaceRegionUp: String, Codable, Equatable, Hashable, Sendable {
+    case negV = "-v"
+    case posV = "+v"
+}
+
+/// Normalized UV rectangle `[minU, maxU] x [minV, maxV]` in `[0, 1]^2` texture space,
+/// with optional per-region glTF target material and vertical UV orientation metadata.
 public struct VRMUVRect: Codable, Equatable, Hashable, Sendable {
     public var minU: Float
     public var minV: Float
     public var maxU: Float
     public var maxV: Float
+    /// Optional target glTF material name (e.g. `"FaceMouth_00"` for `lips`, `"Face_00_SKIN"` for skin).
+    /// When `nil`, the region targets the avatar's default primary face material.
+    public var material: String?
+    /// Optional vertical UV orientation (`"-v"` or `"+v"`). When `nil`, defaults to ``VRMFaceRegionUp/negV``.
+    public var up: VRMFaceRegionUp?
 
     /// Full `[0, 1]^2` texture atlas rectangle.
     public static let full = VRMUVRect(minU: 0, minV: 0, maxU: 1, maxV: 1)
@@ -47,7 +64,43 @@ public struct VRMUVRect: Codable, Equatable, Hashable, Sendable {
         self.minV = minV
         self.maxU = maxU
         self.maxV = maxV
+        self.material = nil
+        self.up = nil
     }
+
+    public init(
+        minU: Float,
+        minV: Float,
+        maxU: Float,
+        maxV: Float,
+        material: String?,
+        up: VRMFaceRegionUp? = nil
+    ) {
+        self.minU = minU
+        self.minV = minV
+        self.maxU = maxU
+        self.maxV = maxV
+        self.material = material
+        self.up = up
+    }
+
+    public init(
+        minU: Float,
+        minV: Float,
+        maxU: Float,
+        maxV: Float,
+        up: VRMFaceRegionUp?
+    ) {
+        self.minU = minU
+        self.minV = minV
+        self.maxU = maxU
+        self.maxV = maxV
+        self.material = nil
+        self.up = up
+    }
+
+    /// Effective vertical orientation for this region, defaulting to ``VRMFaceRegionUp/negV`` when ``up`` is `nil`.
+    public var effectiveUp: VRMFaceRegionUp { up ?? .negV }
 
     public var sizeU: Float { max(0, maxU - minU) }
     public var sizeV: Float { max(0, maxV - minV) }
@@ -108,8 +161,14 @@ public struct VRMFaceLandmarks: Codable, Equatable, Sendable {
         return rect
     }
 
-    /// Default landmark preset calibrated to the standard VRoid Studio / `native-anime-v1`
-    /// face UV layout (`(0, 0)` top-left, `(1, 1)` bottom-right; avatar left is `U > 0.5`).
+    /// Returns the target glTF material name for `region`, falling back to `faceMaterialNames.first`
+    /// when the region is absent, invalid, or does not specify an explicit `"material"` override.
+    public func materialName(for region: VRMFaceLandmarkRegion) -> String? {
+        rect(for: region)?.material ?? faceMaterialNames.first
+    }
+
+    /// Default landmark preset calibrated to the standard VRoid Studio face UV layout
+    /// (`(0, 0)` top-left, `(1, 1)` bottom-right, `up: "-v"`; avatar left is `U > 0.5`).
     public static let vroidDefault = VRMFaceLandmarks(
         schemaVersion: currentSchemaVersion,
         faceMaterialNames: defaultFaceMaterialNames,
@@ -201,7 +260,28 @@ public struct VRMFaceLandmarks: Codable, Equatable, Sendable {
            let minV = floatValue(dict["minV"]),
            let maxU = floatValue(dict["maxU"]),
            let maxV = floatValue(dict["maxV"]) {
-            return VRMUVRect(minU: minU, minV: minV, maxU: maxU, maxV: maxV)
+            let material: String?
+            if let rawMaterial = dict["material"] as? String {
+                let trimmed = rawMaterial.trimmingCharacters(in: .whitespacesAndNewlines)
+                material = trimmed.isEmpty ? nil : trimmed
+            } else {
+                material = nil
+            }
+            let up: VRMFaceRegionUp?
+            if let rawUp = dict["up"] as? String {
+                let normalizedUp = rawUp.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                up = VRMFaceRegionUp(rawValue: normalizedUp)
+            } else {
+                up = nil
+            }
+            return VRMUVRect(
+                minU: minU,
+                minV: minV,
+                maxU: maxU,
+                maxV: maxV,
+                material: material,
+                up: up
+            )
         }
         if let array = value as? [Any], array.count >= 4,
            let minU = floatValue(array[0]),
