@@ -44,10 +44,17 @@ final class SpringBoneTorsoFitTests: XCTestCase {
 
     private func fit(_ shells: [Shell]) throws -> (radius: Float, shift: Float)? {
         let model = try VRMBuilder().setSkeleton(.defaultHumanoid).build()
-        for node in model.nodes where node.parent == nil { node.updateWorldTransform() }
         let humanoid = try XCTUnwrap(model.humanoid)
         let bones = [VRMHumanoidBone.spine, .chest, .upperChest].compactMap { humanoid.getBoneNode($0) }
+        // VRMBuilder creates nodes with local translations but leaves them
+        // unlinked. The two 15 cm segments must form a 30 cm torso.
+        for (parent, child) in zip(bones, bones.dropFirst()) where model.nodes[child].parent == nil {
+            model.nodes[child].parent = model.nodes[parent]
+            model.nodes[parent].children.append(model.nodes[child])
+        }
+        for node in model.nodes where node.parent == nil { node.updateWorldTransform() }
         let bottom = model.nodes[bones[0]].worldPosition, top = model.nodes[try XCTUnwrap(bones.last)].worldPosition
+        XCTAssertEqual(simd_distance(top, bottom), 0.30, accuracy: 0.0001)
         let skin = VRMSkin(name: "Body")
         skin.joints = bones.map { model.nodes[$0] }
         skin.inverseBindMatrices = skin.joints.map { simd_inverse($0.worldMatrix) }
