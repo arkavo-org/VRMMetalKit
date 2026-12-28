@@ -34,14 +34,27 @@ final class SpringBoneTorsoFitTests: XCTestCase {
         /// Part of the spine to upper chest span that the shell covers.
         var span: ClosedRange<Float> = 0...1
         var rings = 9
+        var width: Float?
+        var blended = false
     }
 
     private func torsoRadius(_ shells: [Shell]) throws -> Float? {
+        try fit(shells)?.radius
+    }
+
+    private func fit(_ shells: [Shell]) throws -> (radius: Float, shift: Float)? {
         let model = try VRMBuilder().setSkeleton(.defaultHumanoid).build()
-        for node in model.nodes where node.parent == nil { node.updateWorldTransform() }
         let humanoid = try XCTUnwrap(model.humanoid)
         let bones = [VRMHumanoidBone.spine, .chest, .upperChest].compactMap { humanoid.getBoneNode($0) }
+        // VRMBuilder creates nodes with local translations but leaves them
+        // unlinked. The two 15 cm segments must form a 30 cm torso.
+        for (parent, child) in zip(bones, bones.dropFirst()) where model.nodes[child].parent == nil {
+            model.nodes[child].parent = model.nodes[parent]
+            model.nodes[parent].children.append(model.nodes[child])
+        }
+        for node in model.nodes where node.parent == nil { node.updateWorldTransform() }
         let bottom = model.nodes[bones[0]].worldPosition, top = model.nodes[try XCTUnwrap(bones.last)].worldPosition
+        XCTAssertEqual(simd_distance(top, bottom), 0.30, accuracy: 0.0001)
         let skin = VRMSkin(name: "Body")
         skin.joints = bones.map { model.nodes[$0] }
         skin.inverseBindMatrices = skin.joints.map { simd_inverse($0.worldMatrix) }
@@ -58,9 +71,13 @@ final class SpringBoneTorsoFitTests: XCTestCase {
                     let angle = Float(step) / 16 * 2 * .pi
                     var vertex = VRMVertex()
                     vertex.position = simd_mix(bottom, top, SIMD3(repeating: along))
-                        + SIMD3(cos(angle), 0, sin(angle)) * shell.radius
+                        + SIMD3(cos(angle) * (shell.width ?? shell.radius), 0, sin(angle) * shell.radius)
                     vertex.joints = SIMD4(along < 0.5 ? 0 : UInt32(bones.count - 1), 0, 0, 0)
                     vertex.weights = [1, 0, 0, 0]
+                    if shell.blended {
+                        vertex.joints = [0, 1, 0, 0]
+                        vertex.weights = [0.5, 0.5, 0, 0]
+                    }
                     vertices.append(vertex)
                 }
             }
@@ -82,11 +99,43 @@ final class SpringBoneTorsoFitTests: XCTestCase {
         model.nodes.append(node)
 
         guard let collider = SpringBoneBreastCollider.computeTorsoCollider(model: model).first else { return nil }
-        guard case .capsule(_, let radius, _) = collider.shape else {
+        guard case .capsule(let offset, let radius, let tail) = collider.shape else {
             XCTFail("Expected a capsule")
             return nil
         }
-        return radius
+        let left = try XCTUnwrap(humanoid.getBoneNode(.leftUpperArm))
+        let right = try XCTUnwrap(humanoid.getBoneNode(.rightUpperArm))
+        let forward = simd_normalize(simd_cross(model.nodes[left].worldPosition - model.nodes[right].worldPosition, top - bottom))
+        let spine = model.nodes[bones[0]].worldMatrix
+        let delta = spine * SIMD4<Float>(offset, 0)
+        let shift = simd_dot(forward, SIMD3(delta.x, delta.y, delta.z))
+        let end = spine * SIMD4<Float>(tail, 1)
+        XCTAssertEqual(simd_distance(SIMD3(end.x, end.y, end.z), top + shift * forward), 0, accuracy: 0.0001)
+        return (radius, shift)
+    }
+
+    func testBroadTorsoPreservesFrontReachWithoutProjectingWidthBehindBack() throws {
+        let shell = Shell(radius: 0.12, material: "Body_00_SKIN", width: 0.20)
+        let fitted = try XCTUnwrap(try fit([shell]))
+        XCTAssertEqual(fitted.radius + fitted.shift, 0.20, accuracy: 0.001)
+        XCTAssertEqual(fitted.radius - fitted.shift, 0.129, accuracy: 0.001)
+        let wider = try XCTUnwrap(try fit([Shell(radius: 0.12, material: "Skin", width: 0.22)]))
+        XCTAssertEqual(wider.radius - wider.shift, fitted.radius - fitted.shift, accuracy: 0.001)
+    }
+
+    func testBlendedBackBoundsRearReachAndPartialSkinDoesNot() throws {
+        let shirt = Shell(radius: 0.20, material: "Shirt")
+        let skin = Shell(radius: 0.12, material: "Skin", blended: true)
+        let fitWithSkin = try XCTUnwrap(try fit([shirt, skin]))
+        XCTAssertEqual(fitWithSkin.radius - fitWithSkin.shift, 0.129, accuracy: 0.001)
+        let partial = try XCTUnwrap(try fit([shirt, Shell(radius: 0.05, material: "Skin", span: 0.8...1)]))
+        XCTAssertEqual(partial.shift, 0, accuracy: 0.0001)
+    }
+
+    func testNarrowingInsideTheSkeletalCapsuleKeepsLateralProtection() throws {
+        let narrow = try XCTUnwrap(try fit([Shell(radius: 0.09, material: "Skin", width: 0.17)]))
+        XCTAssertEqual(narrow.radius, 0.17, accuracy: 0.001)
+        XCTAssertEqual(narrow.shift, 0, accuracy: 0.0001)
     }
 
     func testThickClothesBarelyChangeTheTorsoRadius() throws {

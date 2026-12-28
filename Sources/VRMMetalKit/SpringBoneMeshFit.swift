@@ -253,6 +253,8 @@ enum SpringBoneMeshFit {
         var torsoSpineNode: Int?
         var torsoSuperiorNode: Int?
         var torsoDists: [Float] = []
+        var forward: SIMD3<Float>?
+        var rearSkin: [(depth: Float, along: Float)] = []
         /// Distances and positions along the spine axis for vertices drawn with a skin material.
         var torsoSkin: [(dist: Float, along: Float)] = []
         var leftHandVertices: [SIMD3<Float>] = []
@@ -327,6 +329,15 @@ enum SpringBoneMeshFit {
             if axisLenSq > 1e-6 {
                 result.torsoSpineNode = spineNode
                 result.torsoSuperiorNode = superiorNode
+                // Derive the anatomical front from the skeleton. Bone-local axes
+                // need not agree with the model axes on imported rigs.
+                if let left = humanoid.getBoneNode(.leftUpperArm),
+                   let right = humanoid.getBoneNode(.rightUpperArm),
+                   model.nodes.indices.contains(left), model.nodes.indices.contains(right) {
+                    let lateral = model.nodes[left].worldPosition - model.nodes[right].worldPosition
+                    let forward = simd_cross(lateral, axis)
+                    if simd_length_squared(forward) > 1e-10 { result.forward = simd_normalize(forward) }
+                }
                 torsoP0 = p0
                 torsoAxis = axis
                 torsoAxisLenSq = axisLenSq
@@ -528,13 +539,25 @@ enum SpringBoneMeshFit {
         let attribute = attributes.contents().bindMemory(to: VRMAttributeVertex.self, capacity: count)
         for i in 0..<count where drawn[i] {
             let j = attribute[i].joints, w = attribute[i].weights
-            guard let dominant = (0..<4).first(where: { w[$0] > 0.5 }),
-                  Int(j[dominant]) < isTorsoSlot.count, isTorsoSlot[Int(j[dominant])] else { continue }
+            // The back is often blended across spine, chest and upperChest
+            // with no individual influence above half.
+            var torsoWeight: Float = 0
+            var dominant = false
+            for slot in 0..<4 where Int(j[slot]) < isTorsoSlot.count && isTorsoSlot[Int(j[slot])] {
+                torsoWeight += w[slot]
+                dominant = dominant || w[slot] > 0.5
+            }
+            guard torsoWeight > 0.5 else { continue }
             let world = skinVertex(position[i].position, Int(j.x), Int(j.y), Int(j.z), Int(j.w),
                                    w.x, w.y, w.z, w.w, skinMatrices)
             guard world.x.isFinite, world.y.isFinite, world.z.isFinite else { continue }
             let along = max(0, min(1, simd_dot(world - torsoP0, torsoAxis) / torsoAxisLenSq))
-            result.torsoSkin.append((simd_length(world - (torsoP0 + along * torsoAxis)), along))
+            let delta = world - (torsoP0 + along * torsoAxis)
+            if dominant { result.torsoSkin.append((simd_length(delta), along)) }
+            if let forward = result.forward {
+                let rear = -simd_dot(delta, forward)
+                if rear > 0 { result.rearSkin.append((rear, along)) }
+            }
         }
     }
 
@@ -818,8 +841,30 @@ enum SpringBoneMeshFit {
         let p0 = model.nodes[spineNode].worldPosition
         let p1 = model.nodes[superiorNode].worldPosition
         let inv = simd_inverse(model.nodes[spineNode].worldMatrix)
-        let o0 = inv * SIMD4<Float>(p0, 1)
-        let o1 = inv * SIMD4<Float>(p1, 1)
+        // A radial percentile includes the chest and lateral width. Bound
+        // only the rear extent by actual back depth plus the clothing allowance.
+        // Moving the centre by the radius reduction preserves anterior reach.
+        var shift = SIMD3<Float>.zero
+        let rearQuarters = Set(scan.rearSkin.map { min(3, Int($0.along * 4)) })
+        if let forward = scan.forward, scan.rearSkin.count >= 16, rearQuarters.count >= 3,
+           let humanoid = model.humanoid,
+           let core = SpringBoneBoneGeometry.limbCapsule(
+               fromBone: .spine, toBone: humanoid.getBoneNode(.upperChest) == nil ? .chest : .upperChest,
+               radiusFraction: SpringBoneColliderAugmentor.Ratios().torsoRadiusFractionOfLength,
+               humanoid: humanoid, model: model),
+           case let .capsule(_, coreRadius, _) = core.shape {
+            let depth = (percentile(scan.rearSkin.map(\.depth)) + clothingAllowance) * radiusScale
+            // At the spine's lateral plane the shifted circle reaches
+            // sqrt(front * rear). Keep the original wrap around the sides
+            // if the fitted shell would narrow inside the skeletal capsule.
+            if depth < radius, radius * depth >= coreRadius * coreRadius {
+                let reduction = (radius - depth) * 0.5
+                shift = forward * reduction
+                radius -= reduction
+            }
+        }
+        let o0 = inv * SIMD4<Float>(p0 + shift, 1)
+        let o1 = inv * SIMD4<Float>(p1 + shift, 1)
         let offset = SIMD3<Float>(o0.x, o0.y, o0.z)
         let tail = SIMD3<Float>(o1.x, o1.y, o1.z)
         guard offset.x.isFinite, tail.x.isFinite else { return [] }
