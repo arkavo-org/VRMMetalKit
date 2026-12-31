@@ -431,7 +431,9 @@ extension HandClearanceEnvelope {
             buildPlanes(head: head)
             prepareTips()
 
-            let attachments = model.attachments.filter { !$0.isHidden && !$0.pivotNode.isEffectivelyHidden }
+            // Same rule as the renderer. Hidden nodes, pivots included, are recorded by `scan`, so
+            // showing them again is noticed.
+            let attachments = model.attachments.filter { !$0.isHidden }
             facePrimitivesOnly = hasNamedFace()
             scan(nodes: model.nodes, meshes: model.meshes, skins: model.skins, materials: model.materials, isHost: true)
             for attachment in attachments {

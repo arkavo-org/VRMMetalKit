@@ -456,6 +456,40 @@ final class VRMHandClearanceTests: XCTestCase {
         XCTAssertLessThan(correction(sut), 0.001)
     }
 
+    func testGeometryHiddenAtTheFirstCallCountsOnceShown() throws {
+        let rig = try makeRig()
+        let body = try XCTUnwrap(rig.model.nodes.last)
+        let belt = VRMMesh(name: "Belt")
+        belt.primitives = [try makePrimitive(Tube(
+            material: "Belt", bottom: -0.15, top: 0.08, radius: 0.18, center: .zero, joint: { _ in 0 }))]
+        belt.primitives[0].hasJoints = false
+        belt.primitives[0].hasWeights = false
+        let handle = try rig.model.attach(VRMCosmeticAsset(
+            name: "Belt", specVersion: .v1_0, nodes: [VRMNode(index: 0, name: "Belt", mesh: 0)], meshes: [belt],
+            materials: [], textures: [], skins: [], rootNodeIndices: [0], humanoid: nil, springBone: nil,
+            faceLandmarks: nil, pbrFallbackMaterialIndices: [], estimatedBufferBytes: 0), to: .hips)
+        let pivot = try XCTUnwrap(rig.model.attachments.first { $0.handle == handle }).pivotNode
+        func correction(_ sut: VRMHandClearanceController) -> Float {
+            sut.reset()
+            sut.apply(to: rig.model, deltaTime: frame)
+            return simd_length(sut.leftCorrection)
+        }
+
+        // These flags are set on the nodes, so no model revision changes.
+        body.isHidden = true
+        pivot.isHidden = true
+        let sut = controller()
+        rig.reachLeft(to: [0.10, 1.08, 0.08], fingers: [-1, 0, 0])
+        XCTAssertEqual(correction(sut), 0)
+        body.isHidden = false
+        XCTAssertGreaterThan(correction(sut), 0.01, "body shown")
+
+        rig.reachLeft(to: [0.15, 0.93, 0.02], fingers: [0, -1, 0])
+        XCTAssertLessThan(correction(sut), 0.001)
+        pivot.isHidden = false
+        XCTAssertGreaterThan(correction(sut), 0.02, "attachment pivot shown")
+    }
+
     // MARK: - Over time
 
     func testStaticPoseDoesNotDriftAndTheAnimatedPoseComesBack() throws {
