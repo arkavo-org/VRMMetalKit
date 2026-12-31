@@ -224,6 +224,8 @@ Use VRMMetalKit when you need a self-contained, Metal-native avatar runtime on m
 - ``IKLayer/GroundingMode``
 - ``TwoBoneIKSolver``
 - ``TwoBoneIKSolver/SolveResult``
+- ``VRMHandClearanceController``
+- ``VRMHandClearanceController/Configuration``
 - ``ConstraintSolver``
 - ``FootContactDetector``
 - ``FootContactDetector/Config``
